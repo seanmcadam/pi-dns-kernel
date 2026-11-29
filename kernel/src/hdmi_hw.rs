@@ -68,9 +68,15 @@ impl EarlyLog {
         }
     }
 
-    fn hex(&mut self, value: u32) {
+    fn hex8(&mut self, value: u32) {
         let mut tmp = [0u8; 8];
-        let n = minfmt::push_hex(&mut tmp, 0, value as u64, 1);
+        let n = minfmt::push_hex(&mut tmp, 0, value as u64, 8);
+        self.push(core::str::from_utf8(&tmp[..n]).unwrap_or("00000000"));
+    }
+
+    fn hex16(&mut self, value: u64) {
+        let mut tmp = [0u8; 16];
+        let n = minfmt::push_hex(&mut tmp, 0, value, 16);
         self.push(core::str::from_utf8(&tmp[..n]).unwrap_or("0"));
     }
 
@@ -541,9 +547,9 @@ pub fn boot_warm_recovery() -> bool {
     // Warm reboot detected - log with actual values (early, before heap init)
     let mut log = EarlyLog::new();
     log.push("hdmi warm reboot detected pwr0=0x");
-    log.hex(pwr0);
+    log.hex8(pwr0);
     log.push(" pwr1=0x");
-    log.hex(pwr1);
+    log.hex8(pwr1);
     log.save();
 
     let state = WarmRebootState {
@@ -576,20 +582,54 @@ pub fn boot_warm_recovery() -> bool {
         crate::logger::save_early("hdmi port1 hpd timeout");
     }
 
-    // Log post-recovery state
+    // Log post-recovery state with addresses for verification (LOW and HI aliases)
     let post_pwr0 = read(LOW.phy0 + PHY_POWER);
     let post_pwr1 = read(LOW.phy1 + PHY_POWER);
-    let post_hpd0 = read(LOW.hdmi0 + HOTPLUG);
-    let post_hpd1 = read(LOW.hdmi1 + HOTPLUG);
+    let post_hpd0_low = read(LOW.hdmi0 + HOTPLUG);
+    let post_hpd1_low = read(LOW.hdmi1 + HOTPLUG);
+    let post_hpd0_hi = read(HI.hdmi0 + HOTPLUG);
+    let post_hpd1_hi = read(HI.hdmi1 + HOTPLUG);
+
     let mut log = EarlyLog::new();
-    log.push("hdmi post-recover pwr0=0x");
-    log.hex(post_pwr0);
-    log.push(" pwr1=0x");
-    log.hex(post_pwr1);
-    log.push(" hpd0=0x");
-    log.hex(post_hpd0);
-    log.push(" hpd1=0x");
-    log.hex(post_hpd1);
+    log.push("hdmi post-recover pwr0@0x");
+    log.hex16(LOW.phy0 + PHY_POWER);
+    log.push("=0x");
+    log.hex8(post_pwr0);
+    log.save();
+
+    let mut log = EarlyLog::new();
+    log.push("hdmi post-recover pwr1@0x");
+    log.hex16(LOW.phy1 + PHY_POWER);
+    log.push("=0x");
+    log.hex8(post_pwr1);
+    log.save();
+
+    let mut log = EarlyLog::new();
+    log.push("hdmi post-recover hpd0 low@0x");
+    log.hex16(LOW.hdmi0 + HOTPLUG);
+    log.push("=0x");
+    log.hex8(post_hpd0_low);
+    log.save();
+
+    let mut log = EarlyLog::new();
+    log.push("hdmi post-recover hpd0 hi@0x");
+    log.hex16(HI.hdmi0 + HOTPLUG);
+    log.push("=0x");
+    log.hex8(post_hpd0_hi);
+    log.save();
+
+    let mut log = EarlyLog::new();
+    log.push("hdmi post-recover hpd1 low@0x");
+    log.hex16(LOW.hdmi1 + HOTPLUG);
+    log.push("=0x");
+    log.hex8(post_hpd1_low);
+    log.save();
+
+    let mut log = EarlyLog::new();
+    log.push("hdmi post-recover hpd1 hi@0x");
+    log.hex16(HI.hdmi1 + HOTPLUG);
+    log.push("=0x");
+    log.hex8(post_hpd1_hi);
     log.save();
 
     true
@@ -626,6 +666,19 @@ fn reset_warm_reboot_phy(state: &WarmRebootState) {
         // 4. Write known-good power value (0x400 for port0, never 0x7ff)
         let _ = write(LOW.phy0 + PHY_RESET, PHY_RESET_HOLD);
         let _ = write(LOW.phy0 + PHY_POWER, PHY_POWER_PORT0);
+
+        // Log write for verification
+        let mut log = EarlyLog::new();
+        log.push("hdmi phy0 write reset@0x");
+        log.hex16(LOW.phy0 + PHY_RESET);
+        log.push("=0x");
+        log.hex8(PHY_RESET_HOLD);
+        log.push(" pwr@0x");
+        log.hex16(LOW.phy0 + PHY_POWER);
+        log.push("=0x");
+        log.hex8(PHY_POWER_PORT0);
+        log.save();
+
         wait_ms(5); // Wait for PHY to stabilize
 
         // 5. Deassert DVP reset
@@ -665,6 +718,19 @@ fn reset_warm_reboot_phy(state: &WarmRebootState) {
         // Port 1 cold boot value is 0x10, not 0x400
         let _ = write(LOW.phy1 + PHY_RESET, PHY_RESET_HOLD);
         let _ = write(LOW.phy1 + PHY_POWER, PHY_POWER_PORT1);
+
+        // Log write for verification
+        let mut log = EarlyLog::new();
+        log.push("hdmi phy1 write reset@0x");
+        log.hex16(LOW.phy1 + PHY_RESET);
+        log.push("=0x");
+        log.hex8(PHY_RESET_HOLD);
+        log.push(" pwr@0x");
+        log.hex16(LOW.phy1 + PHY_POWER);
+        log.push("=0x");
+        log.hex8(PHY_POWER_PORT1);
+        log.save();
+
         wait_ms(5); // Wait for PHY to stabilize
 
         let pa = LOW.dvp_clk + DVP_SW_INIT;
@@ -695,8 +761,8 @@ fn wait_for_hpd_recovery(state: &WarmRebootState) -> HpdRecovery {
         wait_ms(POLL_MS);
 
         if state.port0_bad && !port0_recovered {
-            let hpd = read(LOW.hdmi0 + HOTPLUG);
-            if connected(hpd) {
+            // Check both LOW and HI aliases (same as snapshot/active_ports)
+            if port_connected_low_or_hi(LOW.hdmi0 + HOTPLUG, HI.hdmi0 + HOTPLUG) {
                 port0_recovered = true;
             }
         } else {
@@ -704,8 +770,8 @@ fn wait_for_hpd_recovery(state: &WarmRebootState) -> HpdRecovery {
         }
 
         if state.port1_bad && !port1_recovered {
-            let hpd = read(LOW.hdmi1 + HOTPLUG);
-            if connected(hpd) {
+            // Check both LOW and HI aliases (same as snapshot/active_ports)
+            if port_connected_low_or_hi(LOW.hdmi1 + HOTPLUG, HI.hdmi1 + HOTPLUG) {
                 port1_recovered = true;
             }
         } else {
@@ -727,6 +793,14 @@ fn use_hi_port(low: u32, hi: u32) -> bool {
 
 fn connected(value: u32) -> bool {
     value != MISS && value & 1 != 0
+}
+
+/// Check if a port is connected via LOW or HI alias (same logic as active_ports).
+/// Returns true if HPD bit is set in either alias.
+fn port_connected_low_or_hi(low_addr: u64, hi_addr: u64) -> bool {
+    let low = read(low_addr);
+    let hi = read(hi_addr);
+    connected(low) || connected(hi)
 }
 
 fn pipe_live(snap: &Snap) -> bool {
@@ -1146,11 +1220,11 @@ mod tests {
         // Test EarlyLog formatting (stack-only, no heap)
         let mut log = EarlyLog::new();
         log.push("hdmi test pwr0=0x");
-        log.hex(0x7ff);
+        log.hex8(0x7ff);
         log.push(" pwr1=0x");
-        log.hex(0x400);
+        log.hex8(0x400);
         let text = core::str::from_utf8(&log.buf[..log.n]).unwrap();
-        assert!(text.contains("hdmi test pwr0=0x7ff"));
-        assert!(text.contains("pwr1=0x400"));
+        assert!(text.contains("hdmi test pwr0=0x000007ff"));
+        assert!(text.contains("pwr1=0x00000400"));
     }
 }
