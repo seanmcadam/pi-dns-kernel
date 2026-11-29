@@ -573,8 +573,23 @@ fn block_save(request: &HttpRequest) -> HttpResponse {
 
 fn update_block_config(config: &mut String, enabled: bool, refresh: u64, urls: &[&str], allow: &[&str]) {
     if let Some(start) = config.find("\"block\"") {
-        if let Some(rel_end) = config[start..].find('}') {
-            let end = start + rel_end + 1;
+        let mut depth = 0;
+        let mut in_block = false;
+        let mut end = start;
+        for (i, ch) in config[start..].char_indices() {
+            if ch == '{' {
+                depth += 1;
+                in_block = true;
+            } else if ch == '}' {
+                depth -= 1;
+                if in_block && depth == 0 {
+                    end = start + i + 1;
+                    break;
+                }
+            }
+        }
+        
+        if end > start {
             let before = config[..start].to_string();
             let after = config[end..].to_string();
             
