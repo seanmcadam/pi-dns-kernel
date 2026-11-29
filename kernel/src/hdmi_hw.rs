@@ -45,15 +45,16 @@ use hdmi_decision::{decide_boot_action, BootDecision};
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 /// Stack-only early logging before heap init. No allocation.
+/// Buffer increased to 256 to avoid truncation of long hex address lines.
 struct EarlyLog {
-    buf: [u8; 120],
+    buf: [u8; 256],
     n: usize,
 }
 
 impl EarlyLog {
     fn new() -> Self {
         Self {
-            buf: [0; 120],
+            buf: [0; 256],
             n: 0,
         }
     }
@@ -122,13 +123,23 @@ const PHY_RESET: u64 = 0x00;
 const PHY_POWER: u64 = 0x04;
 /// Lane resets. Linux `vc5_hdmi_reset_phy` writes this and leaves it.
 const PHY_RESET_HOLD: u32 = 0x0f;
+/// PHY PLL control bits. Linux vc5 sets these after clearing lane resets.
+/// Cold boot phy1 reads 0x30 on hardware (PLL_RESETB | PLLDIV_RESETB).
+const PHY_PLL_RESETB: u32 = 1 << 5;
+const PHY_PLLDIV_RESETB: u32 = 1 << 4;
+const PHY_PLL_READY: u32 = PHY_PLL_RESETB | PHY_PLLDIV_RESETB;
 /// Linux `HDMI_TX_PHY_POWERDOWN_CTL` bit 10. A working picture reads this
 /// alone (`0x400`). The failed post-reboot word `0x7ff` is never written.
 const PHY_POWERDOWN: u32 = 1 << 10;
+/// RNG power down bit (Linux vc5_hdmi_phy_init writes this first)
+const PHY_RNDGEN_PWRDN: u32 = 1 << 4;
 /// Port 0 cold boot PHY power value (observed on hardware)
 const PHY_POWER_PORT0: u32 = 0x400;
 /// Port 1 cold boot PHY power value (observed on hardware: 0x10, not 0x400)
 const PHY_POWER_PORT1: u32 = 0x10;
+
+const DVP_CTL: u64 = 0x1c;
+const DVP_HT_CLOCK_STOP_PIXEL: u32 = 1 << 16;
 
 const VID_CTL0: u64 = 0x44;
 const VID_CTL1: u64 = 0x48;
@@ -642,53 +653,73 @@ fn reset_warm_reboot_phy(state: &WarmRebootState) {
     enable_hsm();
 
     if state.port0_bad {
-        // Port 0: Aggressive reset sequence
-        // 1. Gate DVP clock
+        // Port 0 recovery: Clear controller state, reset PHY with PLL init, restore power
+
+        // Log pre-recovery state
+        let pre_clock_stop = read(LOW.hdmi0 + CLOCK_STOP);
+        let pre_dvp_ctl = read(LOW.hdmi0 + DVP_CTL);
+        let mut log = EarlyLog::new();
+        log.push("hdmi phy0 pre: clk_stop=0x");
+        log.hex8(pre_clock_stop);
+        log.push(" dvp_ctl=0x");
+        log.hex8(pre_dvp_ctl);
+        log.save();
+
+        // 1. Clear CLOCK_STOP (enable pixel clock, needed for HPD detection)
+        let _ = write(
+            LOW.hdmi0 + CLOCK_STOP,
+            pre_clock_stop & !DVP_HT_CLOCK_STOP_PIXEL,
+        );
+        wait_ms(2);
+
+        // 2. Clear DVP_CTL (disable controller before PHY reset)
+        let _ = write(LOW.hdmi0 + DVP_CTL, 0);
+        wait_ms(2);
+
+        // 3. Gate DVP clock0 (stop pixel clock to PHY during reset)
         let pa = LOW.dvp_clk + DVP_MISC;
         if let Some(raw) = read_ok(pa) {
             let _ = write(pa, raw | DVP_CLK0);
         }
         wait_ms(2);
 
-        // 2. Assert DVP reset
+        // 4. Assert DVP software reset 0
         let pa = LOW.dvp_clk + DVP_SW_INIT;
         if let Some(raw) = read_ok(pa) {
             let _ = write(pa, raw | DVP_RST0);
         }
         wait_ms(2);
 
-        // 3. Reset PHY PLL and power (multiple pulses)
-        pulse_phy(LOW.phy0);
-        wait_ms(5);
-        pulse_phy(LOW.phy0);
+        // 5. PHY reset sequence: power down RNG, clear lane resets, set PLL ready
+        let _ = write(LOW.phy0 + PHY_POWER, PHY_RNDGEN_PWRDN);
+        wait_ms(2);
+        let _ = write(LOW.phy0 + PHY_RESET, 0); // Clear all resets
+        wait_ms(2);
+        let _ = write(LOW.phy0 + PHY_RESET, PHY_PLL_READY); // Set PLL_RESETB | PLLDIV_RESETB (0x30)
         wait_ms(5);
 
-        // 4. Write known-good power value (0x400 for port0, never 0x7ff)
-        let _ = write(LOW.phy0 + PHY_RESET, PHY_RESET_HOLD);
+        // 6. Write known-good power value (0x400 for port0, never 0x7ff)
         let _ = write(LOW.phy0 + PHY_POWER, PHY_POWER_PORT0);
 
-        // Log write for verification
+        // Log PHY writes
         let mut log = EarlyLog::new();
-        log.push("hdmi phy0 write reset@0x");
-        log.hex16(LOW.phy0 + PHY_RESET);
-        log.push("=0x");
-        log.hex8(PHY_RESET_HOLD);
-        log.push(" pwr@0x");
-        log.hex16(LOW.phy0 + PHY_POWER);
-        log.push("=0x");
+        log.push("hdmi phy0 reset=0x");
+        log.hex8(PHY_PLL_READY);
+        log.push(" pwr=0x");
         log.hex8(PHY_POWER_PORT0);
+        log.push(" (cold phy1=0x30)");
         log.save();
 
-        wait_ms(5); // Wait for PHY to stabilize
+        wait_ms(5); // Wait for PHY PLL to stabilize
 
-        // 5. Deassert DVP reset
+        // 7. Deassert DVP software reset 0
         let pa = LOW.dvp_clk + DVP_SW_INIT;
         if let Some(raw) = read_ok(pa) {
             let _ = write(pa, raw & !DVP_RST0);
         }
         wait_ms(2);
 
-        // 6. Ungate DVP clock
+        // 8. Ungate DVP clock0 (restore pixel clock)
         let pa = LOW.dvp_clk + DVP_MISC;
         if let Some(raw) = read_ok(pa) {
             let _ = write(pa, raw & !DVP_CLK0);
@@ -697,53 +728,78 @@ fn reset_warm_reboot_phy(state: &WarmRebootState) {
     }
 
     if state.port1_bad {
-        // Port 1: Same aggressive reset sequence
+        // Port 1 recovery: Same sequence as port 0
+
+        // Log pre-recovery state
+        let pre_clock_stop = read(LOW.hdmi1 + CLOCK_STOP);
+        let pre_dvp_ctl = read(LOW.hdmi1 + DVP_CTL);
+        let mut log = EarlyLog::new();
+        log.push("hdmi phy1 pre: clk_stop=0x");
+        log.hex8(pre_clock_stop);
+        log.push(" dvp_ctl=0x");
+        log.hex8(pre_dvp_ctl);
+        log.save();
+
+        // 1. Clear CLOCK_STOP (enable pixel clock)
+        let _ = write(
+            LOW.hdmi1 + CLOCK_STOP,
+            pre_clock_stop & !DVP_HT_CLOCK_STOP_PIXEL,
+        );
+        wait_ms(2);
+
+        // 2. Clear DVP_CTL (disable controller)
+        let _ = write(LOW.hdmi1 + DVP_CTL, 0);
+        wait_ms(2);
+
+        // 3. Gate DVP clock1
         let pa = LOW.dvp_clk + DVP_MISC;
         if let Some(raw) = read_ok(pa) {
             let _ = write(pa, raw | DVP_CLK1);
         }
         wait_ms(2);
 
+        // 4. Assert DVP software reset 1
         let pa = LOW.dvp_clk + DVP_SW_INIT;
         if let Some(raw) = read_ok(pa) {
             let _ = write(pa, raw | DVP_RST1);
         }
         wait_ms(2);
 
-        pulse_phy(LOW.phy1);
-        wait_ms(5);
-        pulse_phy(LOW.phy1);
+        // 5. PHY reset sequence: power down RNG, clear lane resets, set PLL ready
+        let _ = write(LOW.phy1 + PHY_POWER, PHY_RNDGEN_PWRDN);
+        wait_ms(2);
+        let _ = write(LOW.phy1 + PHY_RESET, 0);
+        wait_ms(2);
+        let _ = write(LOW.phy1 + PHY_RESET, PHY_PLL_READY); // 0x30
         wait_ms(5);
 
-        // Port 1 cold boot value is 0x10, not 0x400
-        let _ = write(LOW.phy1 + PHY_RESET, PHY_RESET_HOLD);
+        // 6. Write known-good power value (0x10 for port1, not 0x400)
         let _ = write(LOW.phy1 + PHY_POWER, PHY_POWER_PORT1);
 
-        // Log write for verification
+        // Log PHY writes
         let mut log = EarlyLog::new();
-        log.push("hdmi phy1 write reset@0x");
-        log.hex16(LOW.phy1 + PHY_RESET);
-        log.push("=0x");
-        log.hex8(PHY_RESET_HOLD);
-        log.push(" pwr@0x");
-        log.hex16(LOW.phy1 + PHY_POWER);
-        log.push("=0x");
+        log.push("hdmi phy1 reset=0x");
+        log.hex8(PHY_PLL_READY);
+        log.push(" pwr=0x");
         log.hex8(PHY_POWER_PORT1);
+        log.push(" (cold phy1=0x30)");
         log.save();
 
-        wait_ms(5); // Wait for PHY to stabilize
+        wait_ms(5);
 
+        // 7. Deassert DVP software reset 1
         let pa = LOW.dvp_clk + DVP_SW_INIT;
         if let Some(raw) = read_ok(pa) {
             let _ = write(pa, raw & !DVP_RST1);
         }
         wait_ms(2);
 
+        // 8. Ungate DVP clock1
         let pa = LOW.dvp_clk + DVP_MISC;
         if let Some(raw) = read_ok(pa) {
             let _ = write(pa, raw & !DVP_CLK1);
         }
-        wait_ms(5); // Wait for clock to stabilize and HPD detection to initialize
+        wait_ms(5);
     }
 }
 
