@@ -12,5 +12,9 @@ path = "src/lib.rs"
 ntp = { path = "../ntp" }
 minfmt = { path = "../minfmt" }
 
+[features]
+default = []
+board-pi4 = []
+
 [dev-dependencies]
 smoltcp = { workspace = true }

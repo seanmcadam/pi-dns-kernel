@@ -447,13 +447,13 @@ pub fn boot_recover() -> Ports {
     ports
 }
 
+use fault_log::hdmi_decision::{decide_boot_action, BootDecision};
+
 /// Warm reboot PHY detection result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WarmRebootState {
     pub port0_bad: bool,
     pub port1_bad: bool,
-    pub pwr0: u32,
-    pub pwr1: u32,
 }
 
 /// HPD recovery result after warm reboot reset.
@@ -463,51 +463,24 @@ pub struct HpdRecovery {
     pub port1: bool,
 }
 
-/// Boot decision based on PHY power and HPD state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BootDecision {
-    /// Cold boot: PHY power is good (0x400 or similar), proceed read-only
-    ColdBoot,
-    /// Warm reboot: PHY power is 0x7ff, needs recovery on port 0
-    WarmRebootPort0,
-    /// Warm reboot: PHY power is 0x7ff, needs recovery on port 1
-    WarmRebootPort1,
-    /// Warm reboot: PHY power is 0x7ff, needs recovery on both ports
-    WarmRebootBoth,
-}
-
-/// Pure decision function: determines boot action from PHY power values.
-/// This is the core logic that decides cold boot vs warm reboot recovery.
-/// Returns the boot decision based solely on the PHY power register values.
-pub fn decide_boot_action(pwr0: u32, pwr1: u32) -> BootDecision {
-    const BAD_POWER: u32 = 0x7ff;
-    const MISS: u32 = 0xffff_ffff;
-
-    let port0_bad = pwr0 != MISS && pwr0 == BAD_POWER;
-    let port1_bad = pwr1 != MISS && pwr1 == BAD_POWER;
-
-    match (port0_bad, port1_bad) {
-        (true, true) => BootDecision::WarmRebootBoth,
-        (true, false) => BootDecision::WarmRebootPort0,
-        (false, true) => BootDecision::WarmRebootPort1,
-        (false, false) => BootDecision::ColdBoot,
-    }
-}
-
 /// Detect 0x7ff PHY power state WITHOUT depending on HPD.
 /// After warm reboot, PHY stuck at 0x7ff causes HPD=0, so we check
 /// the PHY registers directly on BOTH ports regardless of HPD.
 pub fn detect_warm_reboot_phy_state() -> WarmRebootState {
-    const BAD_POWER: u32 = 0x7ff;
-
     let pwr0 = read(LOW.phy0 + PHY_POWER);
     let pwr1 = read(LOW.phy1 + PHY_POWER);
 
+    let decision = decide_boot_action(pwr0, pwr1);
+
     WarmRebootState {
-        port0_bad: pwr0 != MISS && pwr0 == BAD_POWER,
-        port1_bad: pwr1 != MISS && pwr1 == BAD_POWER,
-        pwr0,
-        pwr1,
+        port0_bad: matches!(
+            decision,
+            BootDecision::WarmRebootPort0 | BootDecision::WarmRebootBoth
+        ),
+        port1_bad: matches!(
+            decision,
+            BootDecision::WarmRebootPort1 | BootDecision::WarmRebootBoth
+        ),
     }
 }
 
@@ -539,8 +512,6 @@ pub fn boot_warm_recovery() -> bool {
             decision,
             BootDecision::WarmRebootPort1 | BootDecision::WarmRebootBoth
         ),
-        pwr0,
-        pwr1,
     };
 
     // Aggressive PHY+controller reset
