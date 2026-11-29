@@ -592,8 +592,11 @@ pub fn list_text(out: &mut [u8]) -> usize {
 }
 
 /// Delete `CRASH000.TXT` through `CRASH007.TXT` and clear the published
-/// count and last-crash text. The loop streak and the safe flag stay, so
-/// a crash loop is not forgotten. HTTP task only.
+/// count and last-crash text. Also clears the runtime safe mode flag and
+/// the loop state, allowing the kernel to leave safe mode on the next boot
+/// (or immediately if already running). The user explicitly cleared the
+/// crashes, so the board is no longer in a suspected crash-loop state.
+/// HTTP task only.
 ///
 /// Called from a syscall that already holds `FD`. This takes `FS` and the
 /// crash publish lock. It does not take the supervisor lock: that lock is
@@ -603,9 +606,21 @@ pub fn clear() -> i64 {
         return -3;
     }
     let raw = slot();
+    // Clear the loop state entirely (streak, safe flag, and sequence)
+    crash_rec::store_loop(
+        raw,
+        crash_rec::LoopState {
+            streak: 0,
+            safe: 0,
+            seq: 0,
+        },
+    );
     if crash_rec::drop_record(raw) {
         clean(raw.as_ptr() as u64, crash_rec::SLOT);
     }
+    // Clear runtime safe mode flag immediately
+    RUNTIME_SAFE.store(false, Ordering::Release);
+
     let mut failed = false;
     let mut seq = 1u32;
     while seq <= crash_rec::KEEP {

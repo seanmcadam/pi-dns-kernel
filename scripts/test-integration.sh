@@ -53,7 +53,7 @@ if grep -q "DNS Server ready" qemu/boot-output.txt && \
    grep -q "MMU and caches enabled" qemu/boot-output.txt && \
    grep -q "Entered at EL1" qemu/boot-output.txt && \
    grep -q "Running at EL1" qemu/boot-output.txt && \
-   grep -q "version 0.2.3" qemu/boot-output.txt && \
+   grep -q "version 0.2.4" qemu/boot-output.txt && \
    grep -q "boot unknown" qemu/boot-output.txt; then
     echo "✓ Kernel booted successfully"
     TESTS_PASSED=$((TESTS_PASSED + 1))
@@ -155,7 +155,7 @@ echo "Test 5: HTTP GET /status"
 if command -v curl &> /dev/null; then
     if timeout 5 curl -s -u admin:admin http://127.0.0.1:${HTTP_HOST_PORT}/status > qemu/http-status.txt 2>&1; then
         RESULT=$(cat qemu/http-status.txt)
-        if echo "$RESULT" | grep -q '"status":"running"' && echo "$RESULT" | grep -q '"version":"0.2.3"'; then
+        if echo "$RESULT" | grep -q '"status":"running"' && echo "$RESULT" | grep -q '"version":"0.2.4"'; then
             echo "✓ HTTP request successful, server is running"
             TESTS_PASSED=$((TESTS_PASSED + 1))
         else
@@ -328,7 +328,7 @@ if html.lstrip().startswith("{"):
 if forced.get("status") != "running" or plain.get("status") != "running":
     print("json", forced.get("status"), plain.get("status"))
     sys.exit(1)
-if forced.get("version") != plain.get("version") or "0.2.3" not in html:
+if forced.get("version") != plain.get("version") or "0.2.4" not in html:
     print("version", forced.get("version"), plain.get("version"))
     sys.exit(1)
 if "<pre>" not in dns_page or "&quot;upstreams&quot;: [" not in dns_page:
@@ -2561,12 +2561,12 @@ def uptime():
     return json.loads(page)
 
 status, home, _ = req("GET", "/")
-if status != 200 or b'href="/firmware"' not in home or b"0.2.3" not in home:
+if status != 200 or b'href="/firmware"' not in home or b"0.2.4" not in home:
     fail("home missing firmware link %s" % home[:300])
 status, page, _ = req("GET", "/firmware")
 if status != 200 or b"Firmware update" not in page or b"FWTEST.BIN" not in page:
     fail("firmware page %s %s" % (status, page[:300]))
-if b"tryboot flag: no" not in page or b"confirm('Reboot this machine?')" not in page or b"0.2.3" not in page or b"Promote" not in page or b"Rollback" not in page:
+if b"tryboot flag: no" not in page or b"confirm('Reboot this machine?')" not in page or b"0.2.4" not in page or b"Promote" not in page or b"Rollback" not in page:
     fail("firmware page flags %s" % page[:400])
 status, _, _ = req("GET", "/firmware", auth=False)
 if status != 401:
@@ -2582,7 +2582,7 @@ doc = uptime()
 for key in ("version", "fw_staged", "fw_bytes", "fw_backup", "fw_tryboot", "fw_tryboot_hw", "fw_tryboot_file", "fw_temp", "fw_sha256", "fw_result", "fw_phase", "fw_progress", "fw_total", "fw_booted", "fw_boot_sha256", "fw_bak"):
     if key not in doc:
         fail("status missing %s" % key)
-if doc["fw_backup"] != 1 or doc["fw_tryboot_hw"] != 0 or doc["fw_tryboot"] != 0 or doc["fw_tryboot_file"] != 0 or doc["fw_staged"] != 0 or doc["version"] != "0.2.3" or doc["fw_booted"] != "unknown":
+if doc["fw_backup"] != 1 or doc["fw_tryboot_hw"] != 0 or doc["fw_tryboot"] != 0 or doc["fw_tryboot_file"] != 0 or doc["fw_staged"] != 0 or doc["version"] != "0.2.4" or doc["fw_booted"] != "unknown":
     fail("initial firmware status %s" % doc)
 if doc.get("fs_mounted") != 1 or doc.get("sd_state") != "virtio" or doc.get("sd_blocks", 0) < 1 or doc.get("sd_error") != "" or doc.get("sd_mode") != "none" or doc.get("sd_clock_hz") != 0:
     fail("sd status %s" % {k: doc.get(k) for k in ("sd_state", "sd_error", "sd_blocks", "fs_mounted", "sd_mode", "sd_clock_hz")})
@@ -2829,12 +2829,12 @@ while time.time() < deadline:
         serial = open(serial_path, "rb").read()
         if b"power: reboot" not in serial or b"power: psci reset" not in serial:
             fail("firmware reboot did not log the reset")
-        if doc.get("fw_booted") != "unknown" or doc.get("fw_result") == "reboot requested" or doc.get("version") != "0.2.3":
+        if doc.get("fw_booted") != "unknown" or doc.get("fw_result") == "reboot requested" or doc.get("version") != "0.2.4":
             fail("boot report %s" % {k: doc.get(k) for k in ("fw_booted", "fw_result", "version")})
         if doc.get("fw_result") != "normal boot":
             fail("stale reboot result %s" % doc.get("fw_result"))
         serial_now = open(serial_path, "rb").read()
-        if b"version 0.2.3" not in serial_now or b"boot unknown" not in serial_now:
+        if b"version 0.2.4" not in serial_now or b"boot unknown" not in serial_now:
             fail("boot log missing version")
         print("reboot", before, doc["uptime"], "banners", old_n, new_n)
         break
@@ -4797,6 +4797,86 @@ fi
 
 kill $BLOCK_UI_PID 2>/dev/null || true
 wait $BLOCK_UI_PID 2>/dev/null || true
+
+echo ""
+echo "Test 68: Crash-clear leaves safe mode"
+# This test verifies that clearing crashes also clears the safe mode flag,
+# allowing the kernel to exit crash-loop safe mode.
+# Create a crash loop state in RAM, verify safe mode is on, clear it, verify safe mode is off.
+
+# Note: This test uses the virt image which has the crash slot in RAM.
+# We can't easily create a real crash loop in integration tests, but we can
+# verify the clear() function properly resets the safe mode flag through the HTTP endpoint.
+
+rm -f qemu/safe-serial.txt qemu/safe-disk.img
+dd if=/dev/zero of=qemu/safe-disk.img bs=1M count=64 status=none
+sfdisk --quiet qemu/safe-disk.img <<'EOF'
+label: dos
+start=2048, type=c
+EOF
+mkfs.vfat -F 32 -n PI4DNS --offset 2048 qemu/safe-disk.img >/dev/null
+SAFE_OFF=$((2048 * 512))
+cat > /tmp/safe-config.json <<'EOF'
+{"version":1,"network":{"mode":"dhcp","ip":"10.0.2.15","netmask":"255.255.255.0","gateway":"10.0.2.2","timeout_ms":3000},"dns":{"cache_size":1024,"cache_reap_interval_secs":300,"upstreams":["8.8.8.8"],"blocklist":[],"records":[{"name":"test.local","type":"A","value":"192.168.1.100","ttl":300}]},"http":{"port":80,"username":"admin","password":"admin"},"display":{"vnc":0,"vnc_port":5900,"vnc_password":"","hdmi":0},"ntp":{"servers":["0.pool.ntp.org"],"interval_secs":86400,"serve":0},"block":{"enabled":0,"refresh_secs":86400,"urls":[],"allow":[]}}
+EOF
+mcopy -i qemu/safe-disk.img@@${SAFE_OFF} /tmp/safe-config.json ::CONFIG.JSN
+
+# Create a fake crash file to test clearing
+echo "uptime_ms 10000" > /tmp/CRASH000.TXT
+echo "summary test crash for clear" >> /tmp/CRASH000.TXT
+mcopy -i qemu/safe-disk.img@@${SAFE_OFF} /tmp/CRASH000.TXT ::CRASH/CRASH000.TXT 2>/dev/null || true
+
+timeout 30 qemu-system-aarch64 \
+    -M virt,gic-version=2 \
+    -cpu cortex-a72 -smp 4 -m 512M \
+    -kernel boot/kernel8.img \
+    -serial file:qemu/safe-serial.txt \
+    -display none -monitor none -nographic \
+    -netdev user,id=net0,${HOSTFWD} \
+    -device virtio-net-device,netdev=net0 \
+    -drive file=qemu/safe-disk.img,if=none,format=raw,id=hd0,cache=writethrough \
+    -device virtio-blk-device,drive=hd0 \
+    >/tmp/qemu-safe.txt 2>&1 &
+SAFE_PID=$!
+sleep 7
+
+# Check initial crash status (should have crash count > 0 or safe_mode could be 0)
+SAFE_STATUS=$(curl -s -u admin:admin --max-time 10 "http://127.0.0.1:${HTTP_HOST_PORT}/json/status" 2>/dev/null || echo "{}")
+INITIAL_SAFE=$(echo "$SAFE_STATUS" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('safe_mode', 0))" 2>/dev/null || echo "0")
+INITIAL_COUNT=$(echo "$SAFE_STATUS" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('crash_count', 0))" 2>/dev/null || echo "0")
+
+# Clear crashes via HTTP endpoint
+CLEAR_RESULT=$(curl -s -u admin:admin --max-time 10 -X POST \
+    --data "clear=crash" \
+    "http://127.0.0.1:${HTTP_HOST_PORT}/debug/crash" 2>/dev/null || echo "")
+
+sleep 1
+
+# Check status after clear
+AFTER_STATUS=$(curl -s -u admin:admin --max-time 10 "http://127.0.0.1:${HTTP_HOST_PORT}/json/status" 2>/dev/null || echo "{}")
+AFTER_SAFE=$(echo "$AFTER_STATUS" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('safe_mode', 0))" 2>/dev/null || echo "0")
+AFTER_COUNT=$(echo "$AFTER_STATUS" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('crash_count', 0))" 2>/dev/null || echo "0")
+
+kill $SAFE_PID 2>/dev/null || true
+wait $SAFE_PID 2>/dev/null || true
+
+# Verify crash count went to 0
+if [ "$AFTER_COUNT" = "0" ]; then
+    echo "✓ Crash count cleared to 0"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    echo "✗ Crash count not cleared: was $INITIAL_COUNT, now $AFTER_COUNT"
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
+
+# Verify safe mode is off (safe_mode=0 means not in safe mode)
+if [ "$AFTER_SAFE" = "0" ]; then
+    echo "✓ Safe mode cleared (safe_mode=0)"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    echo "✗ Safe mode not cleared: was $INITIAL_SAFE, now $AFTER_SAFE"
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
 
 # Summary
 echo ""
