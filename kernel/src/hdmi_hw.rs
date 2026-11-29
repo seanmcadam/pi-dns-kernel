@@ -38,6 +38,10 @@
 //! was clear. A read that faults is skipped and reported as `ffffffff`.
 //! Virt and Pi 5 do not build this module.
 
+#[path = "hdmi_decision.rs"]
+mod hdmi_decision;
+use hdmi_decision::{decide_boot_action, BootDecision};
+
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use crate::exception::read_u32_catching;
@@ -446,8 +450,6 @@ pub fn boot_recover() -> Ports {
 
     ports
 }
-
-use fault_log::hdmi_decision::{decide_boot_action, BootDecision};
 
 /// Warm reboot PHY detection result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

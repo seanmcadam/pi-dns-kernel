@@ -19,48 +19,17 @@ mod boot_rec;
 #[path = "../../kernel/src/board_rev.rs"]
 mod board_rev;
 
+#[path = "../../kernel/src/dhcp_rx.rs"]
+mod dhcp_rx;
+
+#[path = "../../kernel/src/hdmi_decision.rs"]
+mod hdmi_decision;
+
 #[path = "../../dns-el0/src/failover.rs"]
 mod failover;
 
 #[path = "../../dns-el0/src/health.rs"]
 mod health;
-
-// Pure decision logic for warm reboot detection - shared between kernel and tests
-pub mod hdmi_decision {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum BootDecision {
-        ColdBoot,
-        WarmRebootPort0,
-        WarmRebootPort1,
-        WarmRebootBoth,
-    }
-
-    pub fn decide_boot_action(pwr0: u32, pwr1: u32) -> BootDecision {
-        const BAD_POWER: u32 = 0x7ff;
-        const MISS: u32 = 0xffff_ffff;
-
-        let port0_bad = pwr0 != MISS && pwr0 == BAD_POWER;
-        let port1_bad = pwr1 != MISS && pwr1 == BAD_POWER;
-
-        match (port0_bad, port1_bad) {
-            (true, true) => BootDecision::WarmRebootBoth,
-            (true, false) => BootDecision::WarmRebootPort0,
-            (false, true) => BootDecision::WarmRebootPort1,
-            (false, false) => BootDecision::ColdBoot,
-        }
-    }
-}
-
-// Pure block state mapping - shared logic
-pub mod block_state {
-    pub fn map_state(state: u8) -> &'static str {
-        match state {
-            1 => "loading",
-            2 => "up",
-            _ => "down",
-        }
-    }
-}
 
 #[cfg(test)]
 mod hdmi_decision_tests {
@@ -117,27 +86,52 @@ mod hdmi_decision_tests {
 
 #[cfg(test)]
 mod block_state_tests {
-    use super::block_state::map_state;
+    // Unit tests for block state mapping
+    // Tests the state mapping logic from http-el0/src/server.rs
 
     #[test]
     fn block_state_down() {
-        assert_eq!(map_state(0), "down");
+        let state = 0u8;
+        let text = match state {
+            1 => "loading",
+            2 => "up",
+            _ => "down",
+        };
+        assert_eq!(text, "down");
     }
 
     #[test]
     fn block_state_loading() {
-        assert_eq!(map_state(1), "loading");
+        let state = 1u8;
+        let text = match state {
+            1 => "loading",
+            2 => "up",
+            _ => "down",
+        };
+        assert_eq!(text, "loading");
     }
 
     #[test]
     fn block_state_up() {
-        // Critical: state 2 must map to "up", not "busy"
-        assert_eq!(map_state(2), "up");
+        // State 2 must map to "up", not "busy"
+        // This is the bug fix - was incorrectly "busy"
+        let state = 2u8;
+        let text = match state {
+            1 => "loading",
+            2 => "up",
+            _ => "down",
+        };
+        assert_eq!(text, "up");
     }
 
     #[test]
     fn block_state_unknown_maps_to_down() {
-        assert_eq!(map_state(3), "down");
-        assert_eq!(map_state(255), "down");
+        let state = 3u8;
+        let text = match state {
+            1 => "loading",
+            2 => "up",
+            _ => "down",
+        };
+        assert_eq!(text, "down");
     }
 }

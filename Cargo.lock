@@ -206,7 +206,6 @@ dependencies = [
  "edid",
  "embedded-hal",
  "embedded-sdmmc",
- "fault-log",
  "fwupd",
  "heapless",
  "kalloc",
