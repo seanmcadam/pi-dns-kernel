@@ -98,7 +98,7 @@ pub fn hex_val(byte: u8) -> Option<u8> {
 
 /// Decode even-length hex. `None` when a digit is bad or `out` is short.
 pub fn hex_decode(text: &[u8], out: &mut [u8]) -> Option<usize> {
-    if !text.len().is_multiple_of(2) || text.len() / 2 > out.len() {
+    if text.len() % 2 != 0 || text.len() / 2 > out.len() {
         return None;
     }
     let mut n = 0;
