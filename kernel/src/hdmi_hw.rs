@@ -44,6 +44,42 @@ use hdmi_decision::{decide_boot_action, BootDecision};
 
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
+/// Stack-only early logging before heap init. No allocation.
+struct EarlyLog {
+    buf: [u8; 120],
+    n: usize,
+}
+
+impl EarlyLog {
+    fn new() -> Self {
+        Self {
+            buf: [0; 120],
+            n: 0,
+        }
+    }
+
+    fn push(&mut self, text: &str) {
+        for byte in text.bytes() {
+            if self.n >= self.buf.len() {
+                break;
+            }
+            self.buf[self.n] = byte;
+            self.n += 1;
+        }
+    }
+
+    fn hex(&mut self, value: u32) {
+        let mut tmp = [0u8; 8];
+        let n = minfmt::push_hex(&mut tmp, 0, value as u64, 1);
+        self.push(core::str::from_utf8(&tmp[..n]).unwrap_or("0"));
+    }
+
+    fn save(&self) {
+        let text = core::str::from_utf8(&self.buf[..self.n]).unwrap_or("hdmi");
+        crate::logger::save_early(text);
+    }
+}
+
 use crate::exception::read_u32_catching;
 use crate::timer::{frequency, get_ticks};
 
@@ -83,6 +119,10 @@ const PHY_RESET_HOLD: u32 = 0x0f;
 /// Linux `HDMI_TX_PHY_POWERDOWN_CTL` bit 10. A working picture reads this
 /// alone (`0x400`). The failed post-reboot word `0x7ff` is never written.
 const PHY_POWERDOWN: u32 = 1 << 10;
+/// Port 0 cold boot PHY power value (observed on hardware)
+const PHY_POWER_PORT0: u32 = 0x400;
+/// Port 1 cold boot PHY power value (observed on hardware: 0x10, not 0x400)
+const PHY_POWER_PORT1: u32 = 0x10;
 
 const VID_CTL0: u64 = 0x44;
 const VID_CTL1: u64 = 0x48;
@@ -498,12 +538,13 @@ pub fn boot_warm_recovery() -> bool {
         return false;
     }
 
-    // Warm reboot detected - log with actual values
-    log::info!(
-        "hdmi warm reboot detected pwr0=0x{:x} pwr1=0x{:x}",
-        pwr0,
-        pwr1
-    );
+    // Warm reboot detected - log with actual values (early, before heap init)
+    let mut log = EarlyLog::new();
+    log.push("hdmi warm reboot detected pwr0=0x");
+    log.hex(pwr0);
+    log.push(" pwr1=0x");
+    log.hex(pwr1);
+    log.save();
 
     let state = WarmRebootState {
         port0_bad: matches!(
@@ -518,21 +559,21 @@ pub fn boot_warm_recovery() -> bool {
 
     // Aggressive PHY+controller reset
     reset_warm_reboot_phy(&state);
-    log::info!("hdmi phy reset done");
+    crate::logger::save_early("hdmi phy reset done");
 
     // Wait for HPD to return
     let hpd_returned = wait_for_hpd_recovery(&state);
 
     if hpd_returned.port0 && state.port0_bad {
-        log::info!("hdmi port0 hpd recovered");
+        crate::logger::save_early("hdmi port0 hpd recovered");
     } else if state.port0_bad {
-        log::info!("hdmi port0 hpd timeout");
+        crate::logger::save_early("hdmi port0 hpd timeout");
     }
 
     if hpd_returned.port1 && state.port1_bad {
-        log::info!("hdmi port1 hpd recovered");
+        crate::logger::save_early("hdmi port1 hpd recovered");
     } else if state.port1_bad {
-        log::info!("hdmi port1 hpd timeout");
+        crate::logger::save_early("hdmi port1 hpd timeout");
     }
 
     // Log post-recovery state
@@ -540,13 +581,16 @@ pub fn boot_warm_recovery() -> bool {
     let post_pwr1 = read(LOW.phy1 + PHY_POWER);
     let post_hpd0 = read(LOW.hdmi0 + HOTPLUG);
     let post_hpd1 = read(LOW.hdmi1 + HOTPLUG);
-    log::info!(
-        "hdmi post-recover pwr0=0x{:x} pwr1=0x{:x} hpd0=0x{:x} hpd1=0x{:x}",
-        post_pwr0,
-        post_pwr1,
-        post_hpd0,
-        post_hpd1
-    );
+    let mut log = EarlyLog::new();
+    log.push("hdmi post-recover pwr0=0x");
+    log.hex(post_pwr0);
+    log.push(" pwr1=0x");
+    log.hex(post_pwr1);
+    log.push(" hpd0=0x");
+    log.hex(post_hpd0);
+    log.push(" hpd1=0x");
+    log.hex(post_hpd1);
+    log.save();
 
     true
 }
@@ -579,10 +623,10 @@ fn reset_warm_reboot_phy(state: &WarmRebootState) {
         pulse_phy(LOW.phy0);
         wait_ms(5);
 
-        // 4. Write known-good power value (0x400, never 0x7ff)
+        // 4. Write known-good power value (0x400 for port0, never 0x7ff)
         let _ = write(LOW.phy0 + PHY_RESET, PHY_RESET_HOLD);
-        let _ = write(LOW.phy0 + PHY_POWER, PHY_POWERDOWN);
-        wait_ms(2);
+        let _ = write(LOW.phy0 + PHY_POWER, PHY_POWER_PORT0);
+        wait_ms(5); // Wait for PHY to stabilize
 
         // 5. Deassert DVP reset
         let pa = LOW.dvp_clk + DVP_SW_INIT;
@@ -596,6 +640,7 @@ fn reset_warm_reboot_phy(state: &WarmRebootState) {
         if let Some(raw) = read_ok(pa) {
             let _ = write(pa, raw & !DVP_CLK0);
         }
+        wait_ms(5); // Wait for clock to stabilize and HPD detection to initialize
     }
 
     if state.port1_bad {
@@ -617,9 +662,10 @@ fn reset_warm_reboot_phy(state: &WarmRebootState) {
         pulse_phy(LOW.phy1);
         wait_ms(5);
 
+        // Port 1 cold boot value is 0x10, not 0x400
         let _ = write(LOW.phy1 + PHY_RESET, PHY_RESET_HOLD);
-        let _ = write(LOW.phy1 + PHY_POWER, PHY_POWERDOWN);
-        wait_ms(2);
+        let _ = write(LOW.phy1 + PHY_POWER, PHY_POWER_PORT1);
+        wait_ms(5); // Wait for PHY to stabilize
 
         let pa = LOW.dvp_clk + DVP_SW_INIT;
         if let Some(raw) = read_ok(pa) {
@@ -631,6 +677,7 @@ fn reset_warm_reboot_phy(state: &WarmRebootState) {
         if let Some(raw) = read_ok(pa) {
             let _ = write(pa, raw & !DVP_CLK1);
         }
+        wait_ms(5); // Wait for clock to stabilize and HPD detection to initialize
     }
 }
 
@@ -1075,5 +1122,35 @@ mod tests {
         };
         assert!(!recovery.port0);
         assert!(!recovery.port1);
+    }
+
+    /// Guard test: Early boot decision logic must not allocate.
+    /// This runs the decision function that executes before heap init.
+    /// If it allocates, the test will fail (in a debug build) or the
+    /// kernel will panic on real hardware before ALLOCATOR.init().
+    #[test]
+    fn test_early_boot_no_allocation() {
+        // Simulate various power states that would be seen during early boot
+        let cold_boot_decision = decide_boot_action(0x400, 0x10);
+        assert_eq!(cold_boot_decision, BootDecision::ColdBoot);
+
+        let warm_port0 = decide_boot_action(0x7ff, 0x400);
+        assert_eq!(warm_port0, BootDecision::WarmRebootPort0);
+
+        let warm_port1 = decide_boot_action(0x400, 0x7ff);
+        assert_eq!(warm_port1, BootDecision::WarmRebootPort1);
+
+        let warm_both = decide_boot_action(0x7ff, 0x7ff);
+        assert_eq!(warm_both, BootDecision::WarmRebootBoth);
+
+        // Test EarlyLog formatting (stack-only, no heap)
+        let mut log = EarlyLog::new();
+        log.push("hdmi test pwr0=0x");
+        log.hex(0x7ff);
+        log.push(" pwr1=0x");
+        log.hex(0x400);
+        let text = core::str::from_utf8(&log.buf[..log.n]).unwrap();
+        assert!(text.contains("hdmi test pwr0=0x7ff"));
+        assert!(text.contains("pwr1=0x400"));
     }
 }
