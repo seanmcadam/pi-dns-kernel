@@ -4601,7 +4601,7 @@ EOF
 mkfs.vfat -F 32 -n PI4DNS --offset 2048 qemu/block-ui-disk.img >/dev/null
 BLOCK_UI_OFF=$((2048 * 512))
 cat > /tmp/block-ui-config.json <<'EOF'
-{"version":1,"network":{"mode":"dhcp","ip":"10.0.2.15","netmask":"255.255.255.0","gateway":"10.0.2.2","timeout_ms":3000},"dns":{"cache_size":1024,"cache_reap_interval_secs":300,"upstreams":["8.8.8.8"],"blocklist":[],"records":[{"name":"test.local","type":"A","value":"192.168.1.100","ttl":300}]},"http":{"port":80,"username":"admin","password":"admin"},"display":{"vnc":0,"vnc_port":5900,"vnc_password":"","hdmi":0},"ntp":{"servers":[],"interval_secs":86400,"serve":0},"block":{"enabled":0,"refresh_secs":86400,"urls":[],"allow":[]}}
+{"version":1,"network":{"mode":"dhcp","ip":"10.0.2.15","netmask":"255.255.255.0","gateway":"10.0.2.2","timeout_ms":3000},"dns":{"cache_size":1024,"cache_reap_interval_secs":300,"upstreams":["8.8.8.8"],"blocklist":[],"records":[{"name":"test.local","type":"A","value":"192.168.1.100","ttl":300}]},"http":{"port":80,"username":"admin","password":"admin"},"display":{"vnc":0,"vnc_port":5900,"vnc_password":"","hdmi":0},"ntp":{"servers":["0.pool.ntp.org"],"interval_secs":86400,"serve":0},"block":{"enabled":0,"refresh_secs":86400,"urls":[],"allow":[]}}
 EOF
 mcopy -i qemu/block-ui-disk.img@@${BLOCK_UI_OFF} /tmp/block-ui-config.json ::CONFIG.JSN
 timeout 50 qemu-system-aarch64 \
