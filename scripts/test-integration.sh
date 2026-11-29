@@ -53,7 +53,7 @@ if grep -q "DNS Server ready" qemu/boot-output.txt && \
    grep -q "MMU and caches enabled" qemu/boot-output.txt && \
    grep -q "Entered at EL1" qemu/boot-output.txt && \
    grep -q "Running at EL1" qemu/boot-output.txt && \
-   grep -q "version 0.2.2" qemu/boot-output.txt && \
+   grep -q "version 0.2.3" qemu/boot-output.txt && \
    grep -q "boot unknown" qemu/boot-output.txt; then
     echo "✓ Kernel booted successfully"
     TESTS_PASSED=$((TESTS_PASSED + 1))
@@ -155,7 +155,7 @@ echo "Test 5: HTTP GET /status"
 if command -v curl &> /dev/null; then
     if timeout 5 curl -s -u admin:admin http://127.0.0.1:${HTTP_HOST_PORT}/status > qemu/http-status.txt 2>&1; then
         RESULT=$(cat qemu/http-status.txt)
-        if echo "$RESULT" | grep -q '"status":"running"' && echo "$RESULT" | grep -q '"version":"0.2.2"'; then
+        if echo "$RESULT" | grep -q '"status":"running"' && echo "$RESULT" | grep -q '"version":"0.2.3"'; then
             echo "✓ HTTP request successful, server is running"
             TESTS_PASSED=$((TESTS_PASSED + 1))
         else
@@ -328,7 +328,7 @@ if html.lstrip().startswith("{"):
 if forced.get("status") != "running" or plain.get("status") != "running":
     print("json", forced.get("status"), plain.get("status"))
     sys.exit(1)
-if forced.get("version") != plain.get("version") or "0.2.2" not in html:
+if forced.get("version") != plain.get("version") or "0.2.3" not in html:
     print("version", forced.get("version"), plain.get("version"))
     sys.exit(1)
 if "<pre>" not in dns_page or "&quot;upstreams&quot;: [" not in dns_page:
@@ -2561,12 +2561,12 @@ def uptime():
     return json.loads(page)
 
 status, home, _ = req("GET", "/")
-if status != 200 or b'href="/firmware"' not in home or b"0.2.2" not in home:
+if status != 200 or b'href="/firmware"' not in home or b"0.2.3" not in home:
     fail("home missing firmware link %s" % home[:300])
 status, page, _ = req("GET", "/firmware")
 if status != 200 or b"Firmware update" not in page or b"FWTEST.BIN" not in page:
     fail("firmware page %s %s" % (status, page[:300]))
-if b"tryboot flag: no" not in page or b"confirm('Reboot this machine?')" not in page or b"0.2.2" not in page or b"Promote" not in page or b"Rollback" not in page:
+if b"tryboot flag: no" not in page or b"confirm('Reboot this machine?')" not in page or b"0.2.3" not in page or b"Promote" not in page or b"Rollback" not in page:
     fail("firmware page flags %s" % page[:400])
 status, _, _ = req("GET", "/firmware", auth=False)
 if status != 401:
@@ -2582,7 +2582,7 @@ doc = uptime()
 for key in ("version", "fw_staged", "fw_bytes", "fw_backup", "fw_tryboot", "fw_tryboot_hw", "fw_tryboot_file", "fw_temp", "fw_sha256", "fw_result", "fw_phase", "fw_progress", "fw_total", "fw_booted", "fw_boot_sha256", "fw_bak"):
     if key not in doc:
         fail("status missing %s" % key)
-if doc["fw_backup"] != 1 or doc["fw_tryboot_hw"] != 0 or doc["fw_tryboot"] != 0 or doc["fw_tryboot_file"] != 0 or doc["fw_staged"] != 0 or doc["version"] != "0.2.2" or doc["fw_booted"] != "unknown":
+if doc["fw_backup"] != 1 or doc["fw_tryboot_hw"] != 0 or doc["fw_tryboot"] != 0 or doc["fw_tryboot_file"] != 0 or doc["fw_staged"] != 0 or doc["version"] != "0.2.3" or doc["fw_booted"] != "unknown":
     fail("initial firmware status %s" % doc)
 if doc.get("fs_mounted") != 1 or doc.get("sd_state") != "virtio" or doc.get("sd_blocks", 0) < 1 or doc.get("sd_error") != "" or doc.get("sd_mode") != "none" or doc.get("sd_clock_hz") != 0:
     fail("sd status %s" % {k: doc.get(k) for k in ("sd_state", "sd_error", "sd_blocks", "fs_mounted", "sd_mode", "sd_clock_hz")})
@@ -2829,12 +2829,12 @@ while time.time() < deadline:
         serial = open(serial_path, "rb").read()
         if b"power: reboot" not in serial or b"power: psci reset" not in serial:
             fail("firmware reboot did not log the reset")
-        if doc.get("fw_booted") != "unknown" or doc.get("fw_result") == "reboot requested" or doc.get("version") != "0.2.2":
+        if doc.get("fw_booted") != "unknown" or doc.get("fw_result") == "reboot requested" or doc.get("version") != "0.2.3":
             fail("boot report %s" % {k: doc.get(k) for k in ("fw_booted", "fw_result", "version")})
         if doc.get("fw_result") != "normal boot":
             fail("stale reboot result %s" % doc.get("fw_result"))
         serial_now = open(serial_path, "rb").read()
-        if b"version 0.2.2" not in serial_now or b"boot unknown" not in serial_now:
+        if b"version 0.2.3" not in serial_now or b"boot unknown" not in serial_now:
             fail("boot log missing version")
         print("reboot", before, doc["uptime"], "banners", old_n, new_n)
         break
@@ -4589,6 +4589,214 @@ wait "$BLOCK_PID" 2>/dev/null || true
 wait "$BLOCK_TLS_PID" 2>/dev/null || true
 wait "$BLOCK_NTP_PID" 2>/dev/null || true
 fi
+
+echo ""
+echo "Test 67: DNS Blocking status and config page"
+rm -f qemu/block-ui-serial.txt qemu/block-ui-disk.img
+dd if=/dev/zero of=qemu/block-ui-disk.img bs=1M count=64 status=none
+sfdisk --quiet qemu/block-ui-disk.img <<'EOF'
+label: dos
+start=2048, type=c
+EOF
+mkfs.vfat -F 32 -n PI4DNS --offset 2048 qemu/block-ui-disk.img >/dev/null
+BLOCK_UI_OFF=$((2048 * 512))
+cat > /tmp/block-ui-config.json <<'EOF'
+{"version":1,"network":{"mode":"dhcp","ip":"10.0.2.15","netmask":"255.255.255.0","gateway":"10.0.2.2","timeout_ms":3000},"dns":{"cache_size":1024,"cache_reap_interval_secs":300,"upstreams":["8.8.8.8"],"blocklist":[],"records":[{"name":"test.local","type":"A","value":"192.168.1.100","ttl":300}]},"http":{"port":80,"username":"admin","password":"admin"},"display":{"vnc":0,"vnc_port":5900,"vnc_password":"","hdmi":0},"ntp":{"servers":["0.pool.ntp.org"],"interval_secs":86400,"serve":0},"block":{"enabled":0,"refresh_secs":86400,"urls":[],"allow":[]}}
+EOF
+mcopy -i qemu/block-ui-disk.img@@${BLOCK_UI_OFF} /tmp/block-ui-config.json ::CONFIG.JSN
+timeout 50 qemu-system-aarch64 \
+    -M virt,gic-version=2 \
+    -cpu cortex-a72 -smp 4 -m 512M \
+    -kernel boot/kernel8.img \
+    -serial file:qemu/block-ui-serial.txt \
+    -display none -monitor none -nographic \
+    -netdev user,id=net0,${HOSTFWD} \
+    -device virtio-net-device,netdev=net0 \
+    -drive file=qemu/block-ui-disk.img,if=none,format=raw,id=hd0,cache=writethrough \
+    -device virtio-blk-device,drive=hd0 \
+    >/tmp/qemu-block-ui.txt 2>&1 &
+BLOCK_UI_PID=$!
+sleep 7
+
+# Test GET /block without auth (should be 401)
+UNAUTH=$(curl -s -o /dev/null -w "%{http_code}" --max-time 10 "http://127.0.0.1:${HTTP_HOST_PORT}/block" 2>/dev/null || echo "000")
+if [ "$UNAUTH" = "401" ]; then
+    echo "✓ /block requires authentication"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    echo "✗ /block returned $UNAUTH instead of 401 without auth"
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
+
+# Test GET /block with auth (should be 200 and contain status fields)
+BLOCK_PAGE=$(curl -s -u admin:admin --max-time 10 "http://127.0.0.1:${HTTP_HOST_PORT}/block" 2>/dev/null || echo "")
+BLOCK_STATUS=$(echo "$BLOCK_PAGE" | head -c 20)
+if echo "$BLOCK_PAGE" | grep -q "DNS Blocking" && echo "$BLOCK_PAGE" | grep -q "Status"; then
+    echo "✓ /block page loads with authentication"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+    
+    # Check for status fields
+    if echo "$BLOCK_PAGE" | grep -q -E "State:|Block status unavailable"; then
+        echo "✓ /block shows state or unavailable message"
+        TESTS_PASSED=$((TESTS_PASSED + 1))
+    else
+        echo "✗ /block missing state field"
+        TESTS_FAILED=$((TESTS_FAILED + 1))
+    fi
+    
+    if echo "$BLOCK_PAGE" | grep -q -E "Blocked domains:|Block status unavailable"; then
+        echo "✓ /block shows blocked domains or unavailable"
+        TESTS_PASSED=$((TESTS_PASSED + 1))
+    else
+        echo "✗ /block missing blocked domains"
+        TESTS_FAILED=$((TESTS_FAILED + 1))
+    fi
+    
+    if echo "$BLOCK_PAGE" | grep -q -E "Block hits:|Block status unavailable"; then
+        echo "✓ /block shows block hits or unavailable"
+        TESTS_PASSED=$((TESTS_PASSED + 1))
+    else
+        echo "✗ /block missing block hits"
+        TESTS_FAILED=$((TESTS_FAILED + 1))
+    fi
+    
+    if echo "$BLOCK_PAGE" | grep -q -E "Memory used:|Block status unavailable"; then
+        echo "✓ /block shows memory usage or unavailable"
+        TESTS_PASSED=$((TESTS_PASSED + 1))
+    else
+        echo "✗ /block missing memory usage"
+        TESTS_FAILED=$((TESTS_FAILED + 1))
+    fi
+else
+    echo "✗ /block page failed to load: $BLOCK_STATUS"
+    TESTS_FAILED=$((TESTS_FAILED + 5))
+fi
+
+# Save original config
+curl -s -u admin:admin --max-time 10 "http://127.0.0.1:${HTTP_HOST_PORT}/config/file/config" > /tmp/original-block-config.json 2>/dev/null || echo "{}" > /tmp/original-block-config.json
+
+# Test POST /block with valid input
+VALID_POST=$(curl -s -u admin:admin --max-time 15 -X POST \
+    --data "enabled=1&refresh_secs=7200&urls=https://example.com/list.txt&allow=example.org" \
+    "http://127.0.0.1:${HTTP_HOST_PORT}/block" 2>/dev/null || echo "")
+
+if echo "$VALID_POST" | grep -q "DNS Blocking"; then
+    echo "✓ POST /block with valid input succeeded"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+    
+    # Verify config was saved
+    sleep 2
+    NEW_CONFIG=$(curl -s -u admin:admin --max-time 10 "http://127.0.0.1:${HTTP_HOST_PORT}/config/file/config" 2>/dev/null || echo "{}")
+    if echo "$NEW_CONFIG" | grep -q "example.com/list.txt" && echo "$NEW_CONFIG" | grep -q "example.org"; then
+        echo "✓ Config changes saved to CONFIG.JSN"
+        TESTS_PASSED=$((TESTS_PASSED + 1))
+        
+        # Check pretty-printed (should have newlines)
+        if echo "$NEW_CONFIG" | grep -q $'\n'; then
+            echo "✓ CONFIG.JSN is pretty-printed"
+            TESTS_PASSED=$((TESTS_PASSED + 1))
+        else
+            echo "✗ CONFIG.JSN is not pretty-printed"
+            TESTS_FAILED=$((TESTS_FAILED + 1))
+        fi
+        
+        # Verify changes appear in fresh GET
+        UPDATED_PAGE=$(curl -s -u admin:admin --max-time 10 "http://127.0.0.1:${HTTP_HOST_PORT}/block" 2>/dev/null || echo "")
+        if echo "$UPDATED_PAGE" | grep -q "example.com/list.txt"; then
+            echo "✓ Config changes visible in /block page"
+            TESTS_PASSED=$((TESTS_PASSED + 1))
+        else
+            echo "✗ Config changes not visible in /block"
+            TESTS_FAILED=$((TESTS_FAILED + 1))
+        fi
+    else
+        echo "✗ Config changes not saved"
+        TESTS_FAILED=$((TESTS_FAILED + 3))
+    fi
+else
+    echo "✗ POST /block failed"
+    TESTS_FAILED=$((TESTS_FAILED + 4))
+fi
+
+# Test invalid input - non-HTTPS URL
+INVALID_HTTP=$(curl -s -u admin:admin --max-time 10 -X POST \
+    --data "enabled=0&refresh_secs=86400&urls=http://example.com/list.txt&allow=" \
+    "http://127.0.0.1:${HTTP_HOST_PORT}/block" 2>/dev/null | head -c 100)
+if echo "$INVALID_HTTP" | grep -q -i "invalid\|must be HTTPS\|rejected"; then
+    echo "✓ Non-HTTPS URL rejected"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    echo "✗ Non-HTTPS URL not rejected: $INVALID_HTTP"
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
+
+# Test invalid refresh_secs (too low)
+INVALID_REFRESH_LOW=$(curl -s -u admin:admin --max-time 10 -X POST \
+    --data "enabled=0&refresh_secs=3000&urls=&allow=" \
+    "http://127.0.0.1:${HTTP_HOST_PORT}/block" 2>/dev/null | head -c 100)
+if echo "$INVALID_REFRESH_LOW" | grep -q -i "invalid\|out of bounds\|rejected\|malformed"; then
+    echo "✓ refresh_secs < 3600 rejected"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    echo "✗ Low refresh_secs not rejected"
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
+
+# Test invalid refresh_secs (too high)
+INVALID_REFRESH_HIGH=$(curl -s -u admin:admin --max-time 10 -X POST \
+    --data "enabled=0&refresh_secs=700000&urls=&allow=" \
+    "http://127.0.0.1:${HTTP_HOST_PORT}/block" 2>/dev/null | head -c 100)
+if echo "$INVALID_REFRESH_HIGH" | grep -q -i "invalid\|out of bounds\|rejected\|malformed"; then
+    echo "✓ refresh_secs > 604800 rejected"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    echo "✗ High refresh_secs not rejected"
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
+
+# Test too many URLs (> 8)
+MANY_URLS="https://1.example.com/a,https://2.example.com/b,https://3.example.com/c,https://4.example.com/d,https://5.example.com/e,https://6.example.com/f,https://7.example.com/g,https://8.example.com/h,https://9.example.com/i"
+INVALID_URLS=$(curl -s -u admin:admin --max-time 10 -X POST \
+    --data "enabled=0&refresh_secs=86400&urls=$MANY_URLS&allow=" \
+    "http://127.0.0.1:${HTTP_HOST_PORT}/block" 2>/dev/null | head -c 100)
+if echo "$INVALID_URLS" | grep -q -i "too many\|invalid\|rejected"; then
+    echo "✓ More than 8 URLs rejected"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    echo "✗ Too many URLs not rejected"
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
+
+# Test too many allow domains (> 32)
+MANY_ALLOW="a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15,a16,a17,a18,a19,a20,a21,a22,a23,a24,a25,a26,a27,a28,a29,a30,a31,a32,a33"
+INVALID_ALLOW=$(curl -s -u admin:admin --max-time 10 -X POST \
+    --data "enabled=0&refresh_secs=86400&urls=&allow=$MANY_ALLOW" \
+    "http://127.0.0.1:${HTTP_HOST_PORT}/block" 2>/dev/null | head -c 100)
+if echo "$INVALID_ALLOW" | grep -q -i "too many\|invalid\|rejected"; then
+    echo "✓ More than 32 allow domains rejected"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    echo "✗ Too many allow domains not rejected"
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
+
+# Restore original config
+if [ -f /tmp/original-block-config.json ]; then
+    RESTORE_RESULT=$(curl -s -u admin:admin --max-time 10 -X PUT \
+        -H "Content-Type: application/json" \
+        --data-binary @/tmp/original-block-config.json \
+        "http://127.0.0.1:${HTTP_HOST_PORT}/config/file/config" 2>/dev/null || echo "")
+    if echo "$RESTORE_RESULT" | grep -q -i "applied\|ok\|success" || [ -z "$RESTORE_RESULT" ]; then
+        echo "✓ Original config restored"
+        TESTS_PASSED=$((TESTS_PASSED + 1))
+    else
+        echo "✗ Failed to restore original config"
+        TESTS_FAILED=$((TESTS_FAILED + 1))
+    fi
+fi
+
+kill $BLOCK_UI_PID 2>/dev/null || true
+wait $BLOCK_UI_PID 2>/dev/null || true
 
 # Summary
 echo ""

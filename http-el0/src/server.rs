@@ -3,7 +3,7 @@
 //! visible to the DNS task on its next lookup and is saved by the kernel.
 
 use alloc::format;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 use http_server::{parse_basic_auth, HttpMethod, HttpRequest, HttpResponse, ParseError};
@@ -26,7 +26,7 @@ static WAITING: [AtomicU32; HTTP_WORKERS] = [
 ];
 
 use crate::syscall::{
-    sys, AUTH, BOOT, BOARD, CACHE_ENTRIES, CACHE_PLANT, CLOCK, CONFIG_ADD, CONFIG_READ,
+    sys, AUTH, BLOCK, BOOT, BOARD, CACHE_ENTRIES, CACHE_PLANT, CLOCK, CONFIG_ADD, CONFIG_READ,
     CONFIG_RECORDS, CONFIG_REMOVE, CONFIG_SET_CACHE, CONFIG_WRITE, CRASH, CSRF, DEBUG_CRASH,
     DEBUG_SPIN, DEBUG_STATUS, DISPLAY_IO, DISPLAY_SET, EAGAIN, EXIT, FAULT_GUARD, FAULT_TEXT, HEAP,
     HDMI_CONSOLE, HTTP_HOLD, HTTP_INFO, LOG_FILE, LOG_FILL, LOG_RECENT, LOG_RELOAD, NET_ARM,
@@ -229,6 +229,7 @@ fn handle(request: &HttpRequest) -> HttpResponse {
         "/logs" => handle_logs(),
         "/log-config" => handle_log_config(request),
         "/dns-config" => handle_dns_config(request),
+        "/block" => handle_block(request),
         "/display" => handle_display(request),
         "/vnc" => handle_vnc(request),
         "/power" => handle_power(request),
@@ -362,6 +363,251 @@ fn dns_config_page() -> HttpResponse {
 </body></html>"#
     );
     html_response(&html)
+}
+
+fn handle_block(request: &HttpRequest) -> HttpResponse {
+    match request.method {
+        HttpMethod::GET => block_page(),
+        HttpMethod::POST => block_save(request),
+        _ => HttpResponse::new(405, "Method Not Allowed"),
+    }
+}
+
+fn block_page() -> HttpResponse {
+    let status = block_status();
+    let config = read_config_file(0).unwrap_or_default();
+    let current = json_block(&config);
+    let html = format!(
+        r#"<!DOCTYPE html>
+<html><body>
+<h1>DNS Blocking</h1>
+<p>Downloaded domain block lists. Configure block URLs, enable/disable, and set refresh interval.</p>
+<h2>Status</h2>
+{status}
+<h2>Configuration</h2>
+<p>File <code>CONFIG.JSN</code>, field <code>block</code>. Schema version 1.</p>
+<p>enabled: 0 (off) or 1 (on). refresh_secs: 3600..=604800 (default 86400). urls: up to 8 HTTPS URLs, max 160 bytes each. allow: up to 32 domain suffixes, max 253 bytes each.</p>
+<p>Current:</p>
+{current}
+<form method="POST" action="/block">
+<label>enabled <input type="number" name="enabled" min="0" max="1" required></label>
+<label>refresh_secs <input type="number" name="refresh_secs" min="3600" max="604800" required></label>
+<label>urls (comma-separated) <input name="urls" size="80"></label>
+<label>allow (comma-separated) <input name="allow" size="80"></label>
+<button type="submit">Save</button>
+</form>
+<p><a href="/">Home</a></p>
+<p><a href="/config/file/config">Download CONFIG.JSN</a></p>
+</body></html>"#
+    );
+    html_response(&html)
+}
+
+fn block_status() -> String {
+    let mut buf = [0u8; 4096];
+    let n = sys(BLOCK, 4, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0, 0);
+    if n < 48 {
+        return String::from("<p>Block status unavailable</p>");
+    }
+    let n = n as usize;
+    let state = buf[0];
+    let state_text = match state {
+        0 => "not running",
+        1 => "idle",
+        2 => "busy",
+        _ => "unknown",
+    };
+    
+    let mut domains_bytes = [0u8; 8];
+    domains_bytes.copy_from_slice(&buf[8..16]);
+    let domains = u64::from_le_bytes(domains_bytes);
+    
+    let mut blocked_bytes = [0u8; 8];
+    blocked_bytes.copy_from_slice(&buf[16..24]);
+    let blocked = u64::from_le_bytes(blocked_bytes);
+    
+    let mut used_bytes = [0u8; 8];
+    used_bytes.copy_from_slice(&buf[24..32]);
+    let used = u64::from_le_bytes(used_bytes);
+    
+    let mut size_bytes = [0u8; 8];
+    size_bytes.copy_from_slice(&buf[32..40]);
+    let size = u64::from_le_bytes(size_bytes);
+    
+    let url_count = buf[40];
+    
+    let mut html = format!(
+        "<p><b>State:</b> {state_text}</p>\n\
+         <p><b>Blocked domains:</b> {domains}</p>\n\
+         <p><b>Block hits:</b> {blocked}</p>\n\
+         <p><b>Memory used:</b> {used} of {size} bytes</p>\n"
+    );
+    
+    if url_count > 0 {
+        html.push_str("<h3>Block Lists</h3>\n<table border='1'>\n\
+                       <tr><th>File</th><th>URL</th><th>Entries</th><th>Last Update</th><th>Next Refresh</th><th>Error</th></tr>\n");
+        
+        let mut off = 48;
+        let mut i = 0;
+        while i < url_count && off + 36 <= n {
+            let name = &buf[off..off + 12];
+            let name = core::str::from_utf8(name).unwrap_or("").trim_end_matches('\0');
+            let url_len = buf[off + 12] as usize;
+            let err_len = buf[off + 13] as usize;
+            
+            let mut entries_bytes = [0u8; 4];
+            entries_bytes.copy_from_slice(&buf[off + 16..off + 20]);
+            let entries = u32::from_le_bytes(entries_bytes);
+            
+            let mut mtime_bytes = [0u8; 8];
+            mtime_bytes.copy_from_slice(&buf[off + 20..off + 28]);
+            let mtime = i64::from_le_bytes(mtime_bytes);
+            
+            let mut next_bytes = [0u8; 8];
+            next_bytes.copy_from_slice(&buf[off + 28..off + 36]);
+            let next = i64::from_le_bytes(next_bytes);
+            
+            off += 36;
+            
+            let url = if off + url_len <= n {
+                let url_bytes = &buf[off..off + url_len];
+                off += url_len;
+                core::str::from_utf8(url_bytes).unwrap_or("")
+            } else {
+                ""
+            };
+            
+            let err = if off + err_len <= n {
+                let err_bytes = &buf[off..off + err_len];
+                off += err_len;
+                core::str::from_utf8(err_bytes).unwrap_or("")
+            } else {
+                ""
+            };
+            
+            let mtime_str = if mtime > 0 {
+                format!("Unix {mtime}")
+            } else {
+                String::from("never")
+            };
+            
+            let next_str = if next > 0 {
+                format!("Unix {next}")
+            } else {
+                String::from("pending")
+            };
+            
+            let err_cell = if err.is_empty() {
+                String::from("OK")
+            } else {
+                format!("<span style='color:red'>{}</span>", err)
+            };
+            
+            html.push_str(&format!(
+                "<tr><td>{name}</td><td>{url}</td><td>{entries}</td><td>{mtime_str}</td><td>{next_str}</td><td>{err_cell}</td></tr>\n"
+            ));
+            
+            i += 1;
+        }
+        html.push_str("</table>\n");
+    }
+    
+    html
+}
+
+fn block_save(request: &HttpRequest) -> HttpResponse {
+    let body = core::str::from_utf8(&request.body).unwrap_or("");
+    let enabled = form_value(body, "enabled")
+        .and_then(|text| text.parse::<u64>().ok())
+        .unwrap_or(0);
+    let refresh = form_value(body, "refresh_secs")
+        .and_then(|text| text.parse::<u64>().ok())
+        .unwrap_or(86400);
+    let urls_text = form_value(body, "urls").unwrap_or("");
+    let allow_text = form_value(body, "allow").unwrap_or("");
+    
+    if refresh < 3600 || refresh > 604800 {
+        return bad_json("refresh_secs out of bounds (must be 3600-604800)");
+    }
+    
+    let Some(mut config) = read_config_file(0) else {
+        return HttpResponse::internal_error();
+    };
+    
+    let urls: Vec<&str> = urls_text.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    let allow: Vec<&str> = allow_text.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    
+    if urls.len() > 8 || allow.len() > 32 {
+        return bad_json("too many URLs or allow entries");
+    }
+    
+    for url in &urls {
+        if url.len() > 160 || !url.starts_with("https://") {
+            return bad_json("invalid URL (must be HTTPS, max 160 bytes)");
+        }
+    }
+    
+    for name in &allow {
+        if name.len() > 253 {
+            return bad_json("allow name too long (max 253 bytes)");
+        }
+    }
+    
+    update_block_config(&mut config, enabled != 0, refresh, &urls, &allow);
+    
+    let rc = sys(
+        CONFIG_WRITE,
+        0,
+        config.as_ptr() as u64,
+        config.len() as u64,
+        0,
+        0,
+        0,
+    );
+    if rc < 0 {
+        return HttpResponse::internal_error();
+    }
+    
+    block_page()
+}
+
+fn update_block_config(config: &mut String, enabled: bool, refresh: u64, urls: &[&str], allow: &[&str]) {
+    if let Some(start) = config.find("\"block\"") {
+        let mut depth = 0;
+        let mut in_block = false;
+        let mut end = start;
+        for (i, ch) in config[start..].char_indices() {
+            if ch == '{' {
+                depth += 1;
+                in_block = true;
+            } else if ch == '}' {
+                depth -= 1;
+                if in_block && depth == 0 {
+                    end = start + i + 1;
+                    break;
+                }
+            }
+        }
+        
+        if end > start {
+            let before = config[..start].to_string();
+            let after = config[end..].to_string();
+            
+            let enabled_val = if enabled { 1 } else { 0 };
+            let urls_json: Vec<String> = urls.iter().map(|u| format!("\"{}\"", u)).collect();
+            let allow_json: Vec<String> = allow.iter().map(|a| format!("\"{}\"", a)).collect();
+            
+            let block_obj = format!(
+                "\"block\":{{\"enabled\":{},\"refresh_secs\":{},\"urls\":[{}],\"allow\":[{}]}}",
+                enabled_val,
+                refresh,
+                urls_json.join(","),
+                allow_json.join(",")
+            );
+            
+            *config = format!("{}{}{}", before, block_obj, after);
+        }
+    }
 }
 
 fn handle_display(request: &HttpRequest) -> HttpResponse {
@@ -970,6 +1216,7 @@ fn handle_index() -> HttpResponse {
         <li><a href="/log-config">Log configuration</a></li>
         <li><a href="/display">Display</a></li>
         <li><a href="/dns-config">DNS cache</a></li>
+        <li><a href="/block">DNS Blocking</a></li>
         <li><a href="/config/file/config">Download CONFIG.JSN</a></li>
         <li><a href="/config/file/log">Download LOG.JSN</a></li>
     </ul>
