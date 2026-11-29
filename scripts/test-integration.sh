@@ -4592,7 +4592,18 @@ fi
 
 echo ""
 echo "Test 67: DNS Blocking status and config page"
-rm -f qemu/block-ui-serial.txt
+rm -f qemu/block-ui-serial.txt qemu/block-ui-disk.img
+dd if=/dev/zero of=qemu/block-ui-disk.img bs=1M count=64 status=none
+sfdisk --quiet qemu/block-ui-disk.img <<'EOF'
+label: dos
+start=2048, type=c
+EOF
+mkfs.vfat -F 32 -n PI4DNS --offset 2048 qemu/block-ui-disk.img >/dev/null
+BLOCK_UI_OFF=$((2048 * 512))
+cat > /tmp/block-ui-config.json <<'EOF'
+{"version":1,"network":{"mode":"dhcp","ip":"10.0.2.15","netmask":"255.255.255.0","gateway":"10.0.2.2","timeout_ms":3000},"dns":{"cache_size":1024,"cache_reap_interval_secs":300,"upstreams":["8.8.8.8"],"blocklist":[],"records":[{"name":"test.local","type":"A","value":"192.168.1.100","ttl":300}]},"http":{"port":80,"username":"admin","password":"admin"},"display":{"vnc":0,"vnc_port":5900,"vnc_password":"","hdmi":0},"ntp":{"servers":[],"interval_secs":86400,"serve":0},"block":{"enabled":0,"refresh_secs":86400,"urls":[],"allow":[]}}
+EOF
+mcopy -i qemu/block-ui-disk.img@@${BLOCK_UI_OFF} /tmp/block-ui-config.json ::CONFIG.JSN
 timeout 50 qemu-system-aarch64 \
     -M virt,gic-version=2 \
     -cpu cortex-a72 -smp 4 -m 512M \
@@ -4601,6 +4612,8 @@ timeout 50 qemu-system-aarch64 \
     -display none -monitor none -nographic \
     -netdev user,id=net0,${HOSTFWD} \
     -device virtio-net-device,netdev=net0 \
+    -drive file=qemu/block-ui-disk.img,if=none,format=raw,id=hd0,cache=writethrough \
+    -device virtio-blk-device,drive=hd0 \
     >/tmp/qemu-block-ui.txt 2>&1 &
 BLOCK_UI_PID=$!
 sleep 7
