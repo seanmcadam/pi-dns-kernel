@@ -1454,7 +1454,7 @@ label: dos
 start=2048, type=c
 EOF
 mkfs.vfat -F 32 -n PI4DNS --offset 2048 qemu/json-disk.img >/dev/null
-printf 'record=legacy.local A 9.8.7.6 300\nmode=static\nip=10.0.2.15\nnetmask=255.255.255.0\ngateway=10.0.2.3\n' \
+printf 'record=legacy.local A 9.8.7.6 300\nmode=static\nip=10.0.2.15\nnetmask=255.255.255.0\ngateway=10.0.2.2\n' \
     > /tmp/legacy-config.txt
 mcopy -i qemu/json-disk.img@@${DISK_OFF} /tmp/legacy-config.txt ::CONFIG.TXT
 timeout 180 qemu-system-aarch64 \
@@ -1954,7 +1954,7 @@ while time.time() < deadline:
         elif line.startswith(b"top-src"):
             srcs = line
     if (b"alpha.console.local=3" in names and b"beta.console.local=1" in names
-            and b"A=" in types and b"10.0.2.3=" in srcs):
+            and b"A=" in types and b"10.0.2.2=" in srcs):
         print("top", names.decode(), types.decode(), srcs.decode())
         break
     time.sleep(0.25)
@@ -2195,7 +2195,7 @@ if status != 200:
     fail("config download %s" % status)
 doc = json.loads(kept)
 doc["dns"]["probe_interval_secs"] = 1
-doc["dns"]["upstreams"] = ["192.0.2.3", "10.0.2.3"]
+doc["dns"]["upstreams"] = ["192.0.2.2", "10.0.2.3"]
 body = json.dumps(doc, separators=(",", ":"))
 status, applied = req("POST", "/config/file/config", body, {"Content-Type": "application/json"})
 if status != 200 or b"applied" not in applied:
@@ -2208,7 +2208,7 @@ while time.time() < deadline:
     if status == 200:
         seen = json.loads(page).get("upstreams") or []
         by_ip = {item["ip"]: item["up"] for item in seen}
-        if by_ip.get("192.0.2.3") is False and by_ip.get("10.0.2.3") is True:
+        if by_ip.get("192.0.2.2") is False and by_ip.get("10.0.2.3") is True:
             break
     time.sleep(0.4)
 else:
@@ -2241,7 +2241,7 @@ if status != 200 or b"applied" not in restored:
 if ok < 18:
     fail("load lost %s of 20" % (20 - ok))
 log = open("qemu/json-a.txt", errors="replace").read()
-if "dns upstream down 192.0.2.3" not in log:
+if "dns upstream down 192.0.2.2" not in log:
     fail("dead server was not logged down")
 print("dead upstream left the rotation")
 PY
@@ -2285,7 +2285,7 @@ status, kept = req("GET", "/config/file/config")
 if status != 200:
     fail("config download %s" % status)
 doc = json.loads(kept)
-doc["dns"]["upstreams"] = ["192.0.2.3"]
+doc["dns"]["upstreams"] = ["192.0.2.2"]
 doc["dns"]["probe_interval_secs"] = 5
 body = json.dumps(doc, separators=(",", ":"))
 status, applied = req("POST", "/config/file/config", body, {"Content-Type": "application/json"})
@@ -4057,7 +4057,7 @@ EOF
 mkfs.vfat -F 32 -n PI4DNS --offset 2048 qemu/ntp-disk.img >/dev/null
 NTP_OFF=$((2048 * 512))
 cat > /tmp/ntp-config.json <<EOF
-{"version":1,"network":{"mode":"dhcp","ip":"10.0.2.15","netmask":"255.255.255.0","gateway":"10.0.2.3","timeout_ms":3000},"dns":{"cache_size":1024,"cache_reap_interval_secs":5,"upstreams":["8.8.8.8","10.0.2.3"],"blocklist":[],"records":[{"name":"test.local","type":"A","value":"192.168.1.100","ttl":300}]},"http":{"port":80,"username":"admin","password":"admin"},"display":{"vnc":0,"vnc_port":5900,"vnc_password":"","hdmi":0},"ntp":{"servers":["10.0.2.3:${NTP_STUB_PORT}"],"interval_secs":30,"serve":1}}
+{"version":1,"network":{"mode":"dhcp","ip":"10.0.2.15","netmask":"255.255.255.0","gateway":"10.0.2.2","timeout_ms":3000},"dns":{"cache_size":1024,"cache_reap_interval_secs":5,"upstreams":["8.8.8.8","10.0.2.3"],"blocklist":[],"records":[{"name":"test.local","type":"A","value":"192.168.1.100","ttl":300}]},"http":{"port":80,"username":"admin","password":"admin"},"display":{"vnc":0,"vnc_port":5900,"vnc_password":"","hdmi":0},"ntp":{"servers":["10.0.2.2:${NTP_STUB_PORT}"],"interval_secs":30,"serve":1}}
 EOF
 mcopy -i qemu/ntp-disk.img@@${NTP_OFF} /tmp/ntp-config.json ::CONFIG.JSN
 NTP_FWD="hostfwd=udp::${NTP_DNS_PORT}-:53,hostfwd=tcp::${NTP_HTTP_PORT}-:80,hostfwd=udp::${NTP_HOST_PORT}-:123"
@@ -4107,7 +4107,7 @@ for _ in range(40):
             print("dns", looked)
             sys.exit(1)
         dns_ok = True
-        if doc.get("time_synced") == 1 and "10.0.2.3" in doc.get("ntp_server", ""):
+        if doc.get("time_synced") == 1 and "10.0.2.2" in doc.get("ntp_server", ""):
             break
     time.sleep(0.5)
 else:
@@ -4174,7 +4174,7 @@ BLOCK_NTP_PORT=18126
 BLOCK_HTTP_PORT=18082
 BLOCK_DNS_PORT=18055
 openssl req -x509 -newkey rsa:2048 -keyout /tmp/block-key.pem -out /tmp/block-cert.pem \
-    -days 3650 -nodes -subj "/CN=10.0.2.3" >/dev/null 2>&1
+    -days 3650 -nodes -subj "/CN=10.0.2.2" >/dev/null 2>&1
 openssl x509 -in /tmp/block-cert.pem -outform DER -out /tmp/TESTCA.DER
 rm -f /tmp/block-tls-ready /tmp/block-ntp-ready
 python3 - "$BLOCK_TLS_PORT" <<'PY' &
@@ -4245,7 +4245,7 @@ EOF
 mkfs.vfat -F 32 -n PI4DNS --offset 2048 qemu/block-disk.img >/dev/null
 BLOCK_OFF=$((2048 * 512))
 cat > /tmp/block-config.json <<EOF
-{"version":1,"network":{"mode":"dhcp","ip":"10.0.2.15","netmask":"255.255.255.0","gateway":"10.0.2.3","timeout_ms":3000},"dns":{"cache_size":1024,"cache_reap_interval_secs":5,"upstreams":["8.8.8.8","10.0.2.3"],"blocklist":[],"records":[{"name":"test.local","type":"A","value":"192.168.1.100","ttl":300}]},"http":{"port":80,"username":"admin","password":"admin"},"display":{"vnc":0,"vnc_port":5900,"vnc_password":"","hdmi":0},"ntp":{"servers":["10.0.2.3:${BLOCK_NTP_PORT}"],"interval_secs":30,"serve":0},"block":{"enabled":1,"refresh_secs":86400,"urls":["https://10.0.2.3:${BLOCK_TLS_PORT}/list.txt"],"allow":["plain.example"]}}
+{"version":1,"network":{"mode":"dhcp","ip":"10.0.2.15","netmask":"255.255.255.0","gateway":"10.0.2.2","timeout_ms":3000},"dns":{"cache_size":1024,"cache_reap_interval_secs":5,"upstreams":["8.8.8.8","10.0.2.3"],"blocklist":[],"records":[{"name":"test.local","type":"A","value":"192.168.1.100","ttl":300}]},"http":{"port":80,"username":"admin","password":"admin"},"display":{"vnc":0,"vnc_port":5900,"vnc_password":"","hdmi":0},"ntp":{"servers":["10.0.2.2:${BLOCK_NTP_PORT}"],"interval_secs":30,"serve":0},"block":{"enabled":1,"refresh_secs":86400,"urls":["https://10.0.2.2:${BLOCK_TLS_PORT}/list.txt"],"allow":["plain.example"]}}
 EOF
 mcopy -i qemu/block-disk.img@@${BLOCK_OFF} /tmp/block-config.json ::CONFIG.JSN
 mcopy -i qemu/block-disk.img@@${BLOCK_OFF} /tmp/TESTCA.DER ::TESTCA.DER
@@ -4254,7 +4254,7 @@ mcopy -i qemu/block-disk.img@@${BLOCK_OFF} /tmp/TESTCA.DER ::TESTCA.DER
 python3 - "$BLOCK_TLS_PORT" <<'PY'
 import sys
 port = sys.argv[1]
-url = "https://10.0.2.3:%s/list.txt" % port
+url = "https://10.0.2.2:%s/list.txt" % port
 h = 0x811C9DC5
 for byte in url.encode():
     h ^= byte
