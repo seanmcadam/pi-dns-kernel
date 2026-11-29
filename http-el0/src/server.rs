@@ -526,6 +526,10 @@ fn block_save(request: &HttpRequest) -> HttpResponse {
     let urls_text = form_value(body, "urls").unwrap_or("");
     let allow_text = form_value(body, "allow").unwrap_or("");
     
+    if refresh < 3600 || refresh > 604800 {
+        return bad_json("refresh_secs out of bounds (must be 3600-604800)");
+    }
+    
     let Some(mut config) = read_config_file(0) else {
         return HttpResponse::internal_error();
     };
@@ -571,24 +575,22 @@ fn update_block_config(config: &mut String, enabled: bool, refresh: u64, urls: &
     if let Some(start) = config.find("\"block\"") {
         if let Some(rel_end) = config[start..].find('}') {
             let end = start + rel_end + 1;
-            let before = config[..start].trim_end_matches(',').trim_end().to_string();
-            let after = config[end..].trim_start().trim_start_matches(',').to_string();
+            let before = config[..start].to_string();
+            let after = config[end..].to_string();
             
             let enabled_val = if enabled { 1 } else { 0 };
             let urls_json: Vec<String> = urls.iter().map(|u| format!("\"{}\"", u)).collect();
             let allow_json: Vec<String> = allow.iter().map(|a| format!("\"{}\"", a)).collect();
             
             let block_obj = format!(
-                "\"block\": {{\"enabled\": {}, \"refresh_secs\": {}, \"urls\": [{}], \"allow\": [{}]}}",
+                "\"block\":{{\"enabled\":{},\"refresh_secs\":{},\"urls\":[{}],\"allow\":[{}]}}",
                 enabled_val,
                 refresh,
-                urls_json.join(", "),
-                allow_json.join(", ")
+                urls_json.join(","),
+                allow_json.join(",")
             );
             
-            let needs_comma = !before.ends_with('{') && !after.starts_with('}');
-            *config = format!("{}{}{}{}", before, if needs_comma { ", " } else { "" }, block_obj, if needs_comma && !after.is_empty() { ", " } else { "" });
-            config.push_str(&after);
+            *config = format!("{}{}{}", before, block_obj, after);
         }
     }
 }
