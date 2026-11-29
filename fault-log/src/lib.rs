@@ -29,118 +29,121 @@ mod failover;
 mod health;
 
 #[cfg(test)]
-mod unit_tests {
-    // Unit tests for HDMI warm reboot detection logic
-    // Tests the state machine and decision logic factored from kernel/src/hdmi_hw.rs
-
-    #[test]
-    fn hdmi_warm_reboot_port0_bad() {
-        // Port 0 at 0x7ff (bad), port 1 at 0x400 (good)
-        let pwr0 = 0x7ffu32;
-        let pwr1 = 0x400u32;
-        assert_eq!(pwr0, 0x7ff);
-        assert_ne!(pwr1, 0x7ff);
+mod hdmi_decision_tests {
+    // Real unit tests for HDMI warm reboot decision logic.
+    // This is a pure copy of the kernel's decide_boot_action logic for testing.
+    
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum BootDecision {
+        ColdBoot,
+        WarmRebootPort0,
+        WarmRebootPort1,
+        WarmRebootBoth,
     }
-
-    #[test]
-    fn hdmi_warm_reboot_port1_bad() {
-        // Port 1 at 0x7ff (bad), port 0 at 0x400 (good)
-        let pwr0 = 0x400u32;
-        let pwr1 = 0x7ffu32;
-        assert_ne!(pwr0, 0x7ff);
-        assert_eq!(pwr1, 0x7ff);
+    
+    fn decide_boot_action(pwr0: u32, pwr1: u32) -> BootDecision {
+        const BAD_POWER: u32 = 0x7ff;
+        const MISS: u32 = 0xffff_ffff;
+        
+        let port0_bad = pwr0 != MISS && pwr0 == BAD_POWER;
+        let port1_bad = pwr1 != MISS && pwr1 == BAD_POWER;
+        
+        match (port0_bad, port1_bad) {
+            (true, true) => BootDecision::WarmRebootBoth,
+            (true, false) => BootDecision::WarmRebootPort0,
+            (false, true) => BootDecision::WarmRebootPort1,
+            (false, false) => BootDecision::ColdBoot,
+        }
     }
-
+    
     #[test]
-    fn hdmi_warm_reboot_both_bad() {
-        // Both ports at 0x7ff (warm reboot detected)
-        let pwr0 = 0x7ffu32;
-        let pwr1 = 0x7ffu32;
-        assert_eq!(pwr0, 0x7ff);
-        assert_eq!(pwr1, 0x7ff);
+    fn cold_boot_both_ports_good() {
+        // Cold boot: both ports at 0x400 (known-good power value)
+        let decision = decide_boot_action(0x400, 0x400);
+        assert_eq!(decision, BootDecision::ColdBoot);
     }
-
+    
     #[test]
-    fn hdmi_cold_boot_both_good() {
-        // Cold boot: both ports at 0x400 (good)
-        let pwr0 = 0x400u32;
-        let pwr1 = 0x400u32;
-        assert_ne!(pwr0, 0x7ff);
-        assert_ne!(pwr1, 0x7ff);
+    fn cold_boot_port0_good_port1_off() {
+        // Cold boot: port 0 at 0x400, port 1 at 0x10 (off)
+        let decision = decide_boot_action(0x400, 0x10);
+        assert_eq!(decision, BootDecision::ColdBoot);
     }
-
+    
     #[test]
-    fn hdmi_hpd_recovery_timeout() {
-        // Simulate HPD recovery timeout (500ms = 50 * 10ms)
-        let max_polls = 50u32;
-        let poll_ms = 10u64;
-        let total_ms = u64::from(max_polls) * poll_ms;
-        assert_eq!(total_ms, 500);
+    fn warm_reboot_port0_bad() {
+        // Warm reboot: port 0 at 0x7ff (stale), port 1 good
+        let decision = decide_boot_action(0x7ff, 0x400);
+        assert_eq!(decision, BootDecision::WarmRebootPort0);
     }
-
+    
     #[test]
-    fn hdmi_edid_retry_count() {
-        // Warm reboot gets 3 EDID attempts, cold boot gets 1
-        let warm_attempts = 3;
-        let cold_attempts = 1;
-        assert!(warm_attempts > cold_attempts);
+    fn warm_reboot_port1_bad() {
+        // Warm reboot: port 1 at 0x7ff (stale), port 0 good
+        let decision = decide_boot_action(0x400, 0x7ff);
+        assert_eq!(decision, BootDecision::WarmRebootPort1);
     }
-
+    
     #[test]
-    fn hdmi_phy_power_good_value() {
-        // Known-good PHY power value from hardware
-        let good_power = 0x400u32;
-        let bad_power = 0x7ffu32;
-        assert_eq!(good_power, 1 << 10); // Bit 10 set
-        assert_ne!(good_power, bad_power);
+    fn warm_reboot_both_ports_bad() {
+        // Warm reboot: both ports at 0x7ff (both stale)
+        let decision = decide_boot_action(0x7ff, 0x7ff);
+        assert_eq!(decision, BootDecision::WarmRebootBoth);
     }
-
-    // Unit tests for block state mapping
-    // Tests the state mapping logic from http-el0/src/server.rs
-
+    
     #[test]
-    fn block_state_down() {
-        let state = 0u8;
-        let text = match state {
+    fn warm_reboot_port0_bad_port1_off() {
+        // Warm reboot: port 0 at 0x7ff, port 1 at 0x10 (off)
+        let decision = decide_boot_action(0x7ff, 0x10);
+        assert_eq!(decision, BootDecision::WarmRebootPort0);
+    }
+    
+    #[test]
+    fn cold_boot_read_fault() {
+        // Read fault (0xffffffff) is not warm reboot
+        let decision = decide_boot_action(0xffffffff, 0x400);
+        assert_eq!(decision, BootDecision::ColdBoot);
+    }
+    
+    #[test]
+    fn cold_boot_both_read_fault() {
+        // Both ports read fault - treat as cold boot
+        let decision = decide_boot_action(0xffffffff, 0xffffffff);
+        assert_eq!(decision, BootDecision::ColdBoot);
+    }
+}
+
+#[cfg(test)]
+mod block_state_tests {
+    // Unit tests for block state mapping from http-el0/src/server.rs
+
+    fn map_block_state(state: u8) -> &'static str {
+        match state {
             1 => "loading",
             2 => "up",
             _ => "down",
-        };
-        assert_eq!(text, "down");
+        }
+    }
+
+    #[test]
+    fn block_state_down() {
+        assert_eq!(map_block_state(0), "down");
     }
 
     #[test]
     fn block_state_loading() {
-        let state = 1u8;
-        let text = match state {
-            1 => "loading",
-            2 => "up",
-            _ => "down",
-        };
-        assert_eq!(text, "loading");
+        assert_eq!(map_block_state(1), "loading");
     }
 
     #[test]
     fn block_state_up() {
-        // State 2 must map to "up", not "busy"
-        // This is the bug fix - was incorrectly "busy"
-        let state = 2u8;
-        let text = match state {
-            1 => "loading",
-            2 => "up",
-            _ => "down",
-        };
-        assert_eq!(text, "up");
+        // Critical: state 2 must map to "up", not "busy"
+        assert_eq!(map_block_state(2), "up");
     }
 
     #[test]
     fn block_state_unknown_maps_to_down() {
-        let state = 3u8;
-        let text = match state {
-            1 => "loading",
-            2 => "up",
-            _ => "down",
-        };
-        assert_eq!(text, "down");
+        assert_eq!(map_block_state(3), "down");
+        assert_eq!(map_block_state(255), "down");
     }
 }
