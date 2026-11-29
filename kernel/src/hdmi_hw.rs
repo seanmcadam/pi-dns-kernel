@@ -372,13 +372,93 @@ pub fn boot_recover() -> Ports {
     if mask == 0 {
         return sample(0, 0);
     }
+
+    // Check if PHY is in bad warm-reboot state (power=0x7ff, hot-plug gone).
+    // This happens after software reboot, watchdog reset, or tryboot without
+    // a power cycle. The mailbox state is stale and normal detection fails.
+    let needs_warm_reboot_recovery = check_warm_reboot_state(mask);
+
+    if needs_warm_reboot_recovery {
+        // Extra reset cycle for warm reboot: force PHY reset before quiesce.
+        // This clears the stale 0x7ff power state and re-enables hot-plug.
+        force_phy_reset(mask);
+        wait_ms(50); // Allow PHY and hot-plug to stabilize
+    }
+
     let mut ports = quiesce();
     wait_ms(20);
-    if let Some((w, h)) = read_edid(mask) {
-        ports.edid_w = w;
-        ports.edid_h = h;
+
+    // Try EDID read with retries for warm reboot recovery.
+    // The first attempt may fail due to timing if hot-plug just came back.
+    let mut edid_attempts = 0;
+    let max_attempts = if needs_warm_reboot_recovery { 3 } else { 1 };
+
+    while edid_attempts < max_attempts {
+        if let Some((w, h)) = read_edid(mask) {
+            ports.edid_w = w;
+            ports.edid_h = h;
+            break;
+        }
+        edid_attempts += 1;
+        if edid_attempts < max_attempts {
+            wait_ms(100); // Wait before retry
+        }
     }
+
     ports
+}
+
+/// Detect warm reboot state: PHY power is 0x7ff instead of expected 0x400.
+/// This indicates stale mailbox/VC state after software reboot without power cycle.
+/// Returns true if any active port's PHY is in the bad 0x7ff state.
+fn check_warm_reboot_state(mask: u8) -> bool {
+    const BAD_POWER: u32 = 0x7ff;
+
+    if mask & 1 != 0 {
+        let block = block_for(0);
+        if let Some(pwr) = read_ok(block.phy0 + PHY_POWER) {
+            if pwr == BAD_POWER {
+                return true;
+            }
+        }
+    }
+
+    if mask & 2 != 0 {
+        let block = block_for(1);
+        if let Some(pwr) = read_ok(block.phy1 + PHY_POWER) {
+            if pwr == BAD_POWER {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// Force PHY reset for warm reboot recovery.
+/// Aggressively resets the PHY to clear stale 0x7ff power state.
+/// This helps restore hot-plug detection after warm reboot.
+fn force_phy_reset(mask: u8) {
+    enable_hsm();
+
+    if mask & 1 != 0 {
+        let block = block_for(0);
+        // Pulse reset multiple times to ensure stale state is cleared
+        pulse_phy(block.phy0);
+        wait_ms(5);
+        pulse_phy(block.phy0);
+        phy_ready(block.phy0);
+        pulse_dvp_bit(&block, DVP_RST0);
+    }
+
+    if mask & 2 != 0 {
+        let block = block_for(1);
+        pulse_phy(block.phy1);
+        wait_ms(5);
+        pulse_phy(block.phy1);
+        phy_ready(block.phy1);
+        pulse_dvp_bit(&block, DVP_RST1);
+    }
 }
 
 fn use_hi_port(low: u32, hi: u32) -> bool {
