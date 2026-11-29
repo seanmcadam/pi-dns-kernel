@@ -1281,10 +1281,19 @@ pub fn paint_pinned_row(row: u32, text: &str) {
 }
 
 fn bring_up() -> bool {
-    // Read-only. A cold boot that already has a picture keeps this as
-    // `hdmi_regs`. Nothing in this function writes the HDMI register
-    // file, the PHY, the DVP, a power domain, or a blank tag.
+    // Initial snapshot - read-only
     record_regs(false);
+
+    // Check for warm reboot (PHY power = 0x7ff) and recover if needed.
+    // This runs BEFORE any mailbox queries, so the firmware sees the
+    // monitor after PHY reset.
+    let warm_recovery_attempted = crate::hdmi_hw::boot_warm_recovery();
+
+    if warm_recovery_attempted {
+        // Re-snapshot after warm reboot recovery to pick up new HPD state
+        record_regs(false);
+    }
+
     log_display_mbox();
     // The firmware already chose a mode for the rainbow. With the dtb
     // loaded and no vc4-kms overlay, that scanout is the one to keep.
@@ -1296,6 +1305,9 @@ fn bring_up() -> bool {
     let mut attempt = 0u32;
     loop {
         TRY_N.store(attempt, Ordering::Relaxed);
+        if warm_recovery_attempted && attempt > 0 {
+            save_line(&alloc::format!("hdmi mailbox retry t{}", attempt));
+        }
         if let Some(fallback) = take_size(attempt) {
             set_diag("kept");
             HDMI_STATE.store(
@@ -1316,6 +1328,10 @@ fn bring_up() -> bool {
             | display_console::HdmiStep::Stop => break,
         }
         attempt = attempt.saturating_add(1);
+        // For warm reboot, retry mailbox queries up to 3 times
+        if warm_recovery_attempted && attempt >= 3 {
+            break;
+        }
     }
     save_line("hdmi none");
     false

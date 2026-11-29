@@ -22,6 +22,9 @@ mod board_rev;
 #[path = "../../kernel/src/dhcp_rx.rs"]
 mod dhcp_rx;
 
+#[path = "../../kernel/src/hdmi_decision.rs"]
+mod hdmi_decision;
+
 #[path = "../../dns-el0/src/failover.rs"]
 mod failover;
 
@@ -29,72 +32,60 @@ mod failover;
 mod health;
 
 #[cfg(test)]
-mod unit_tests {
-    // Unit tests for HDMI warm reboot detection logic
-    // Tests the state machine and decision logic factored from kernel/src/hdmi_hw.rs
+mod hdmi_decision_tests {
+    use super::hdmi_decision::{decide_boot_action, BootDecision};
 
     #[test]
-    fn hdmi_warm_reboot_port0_bad() {
-        // Port 0 at 0x7ff (bad), port 1 at 0x400 (good)
-        let pwr0 = 0x7ffu32;
-        let pwr1 = 0x400u32;
-        assert_eq!(pwr0, 0x7ff);
-        assert_ne!(pwr1, 0x7ff);
+    fn cold_boot_both_ports_good() {
+        let decision = decide_boot_action(0x400, 0x400);
+        assert_eq!(decision, BootDecision::ColdBoot);
     }
 
     #[test]
-    fn hdmi_warm_reboot_port1_bad() {
-        // Port 1 at 0x7ff (bad), port 0 at 0x400 (good)
-        let pwr0 = 0x400u32;
-        let pwr1 = 0x7ffu32;
-        assert_ne!(pwr0, 0x7ff);
-        assert_eq!(pwr1, 0x7ff);
+    fn cold_boot_port0_good_port1_off() {
+        let decision = decide_boot_action(0x400, 0x10);
+        assert_eq!(decision, BootDecision::ColdBoot);
     }
 
     #[test]
-    fn hdmi_warm_reboot_both_bad() {
-        // Both ports at 0x7ff (warm reboot detected)
-        let pwr0 = 0x7ffu32;
-        let pwr1 = 0x7ffu32;
-        assert_eq!(pwr0, 0x7ff);
-        assert_eq!(pwr1, 0x7ff);
+    fn warm_reboot_port0_bad() {
+        let decision = decide_boot_action(0x7ff, 0x400);
+        assert_eq!(decision, BootDecision::WarmRebootPort0);
     }
 
     #[test]
-    fn hdmi_cold_boot_both_good() {
-        // Cold boot: both ports at 0x400 (good)
-        let pwr0 = 0x400u32;
-        let pwr1 = 0x400u32;
-        assert_ne!(pwr0, 0x7ff);
-        assert_ne!(pwr1, 0x7ff);
+    fn warm_reboot_port1_bad() {
+        let decision = decide_boot_action(0x400, 0x7ff);
+        assert_eq!(decision, BootDecision::WarmRebootPort1);
     }
 
     #[test]
-    fn hdmi_hpd_recovery_timeout() {
-        // Simulate HPD recovery timeout (500ms = 50 * 10ms)
-        let max_polls = 50u32;
-        let poll_ms = 10u64;
-        let total_ms = u64::from(max_polls) * poll_ms;
-        assert_eq!(total_ms, 500);
+    fn warm_reboot_both_ports_bad() {
+        let decision = decide_boot_action(0x7ff, 0x7ff);
+        assert_eq!(decision, BootDecision::WarmRebootBoth);
     }
 
     #[test]
-    fn hdmi_edid_retry_count() {
-        // Warm reboot gets 3 EDID attempts, cold boot gets 1
-        let warm_attempts = 3;
-        let cold_attempts = 1;
-        assert!(warm_attempts > cold_attempts);
+    fn warm_reboot_port0_bad_port1_off() {
+        let decision = decide_boot_action(0x7ff, 0x10);
+        assert_eq!(decision, BootDecision::WarmRebootPort0);
     }
 
     #[test]
-    fn hdmi_phy_power_good_value() {
-        // Known-good PHY power value from hardware
-        let good_power = 0x400u32;
-        let bad_power = 0x7ffu32;
-        assert_eq!(good_power, 1 << 10); // Bit 10 set
-        assert_ne!(good_power, bad_power);
+    fn cold_boot_read_fault() {
+        let decision = decide_boot_action(0xffffffff, 0x400);
+        assert_eq!(decision, BootDecision::ColdBoot);
     }
 
+    #[test]
+    fn cold_boot_both_read_fault() {
+        let decision = decide_boot_action(0xffffffff, 0xffffffff);
+        assert_eq!(decision, BootDecision::ColdBoot);
+    }
+}
+
+#[cfg(test)]
+mod block_state_tests {
     // Unit tests for block state mapping
     // Tests the state mapping logic from http-el0/src/server.rs
 

@@ -38,6 +38,10 @@
 //! was clear. A read that faults is skipped and reported as `ffffffff`.
 //! Virt and Pi 5 do not build this module.
 
+#[path = "hdmi_decision.rs"]
+mod hdmi_decision;
+use hdmi_decision::{decide_boot_action, BootDecision};
+
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use crate::exception::read_u32_catching;
@@ -448,14 +452,14 @@ pub fn boot_recover() -> Ports {
 }
 
 /// Warm reboot PHY detection result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WarmRebootState {
     pub port0_bad: bool,
     pub port1_bad: bool,
-    pub pwr0: u32,
-    pub pwr1: u32,
 }
 
 /// HPD recovery result after warm reboot reset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HpdRecovery {
     pub port0: bool,
     pub port1: bool,
@@ -465,17 +469,86 @@ pub struct HpdRecovery {
 /// After warm reboot, PHY stuck at 0x7ff causes HPD=0, so we check
 /// the PHY registers directly on BOTH ports regardless of HPD.
 pub fn detect_warm_reboot_phy_state() -> WarmRebootState {
-    const BAD_POWER: u32 = 0x7ff;
-
     let pwr0 = read(LOW.phy0 + PHY_POWER);
     let pwr1 = read(LOW.phy1 + PHY_POWER);
 
+    let decision = decide_boot_action(pwr0, pwr1);
+
     WarmRebootState {
-        port0_bad: pwr0 != MISS && pwr0 == BAD_POWER,
-        port1_bad: pwr1 != MISS && pwr1 == BAD_POWER,
-        pwr0,
-        pwr1,
+        port0_bad: matches!(
+            decision,
+            BootDecision::WarmRebootPort0 | BootDecision::WarmRebootBoth
+        ),
+        port1_bad: matches!(
+            decision,
+            BootDecision::WarmRebootPort1 | BootDecision::WarmRebootBoth
+        ),
     }
+}
+
+/// Boot-time warm reboot recovery. Called from the boot path after snapshot.
+/// Returns true if warm reboot was detected and recovery was attempted.
+pub fn boot_warm_recovery() -> bool {
+    let pwr0 = read(LOW.phy0 + PHY_POWER);
+    let pwr1 = read(LOW.phy1 + PHY_POWER);
+
+    let decision = decide_boot_action(pwr0, pwr1);
+
+    if decision == BootDecision::ColdBoot {
+        return false;
+    }
+
+    // Warm reboot detected - log with actual values
+    log::info!(
+        "hdmi warm reboot detected pwr0=0x{:x} pwr1=0x{:x}",
+        pwr0,
+        pwr1
+    );
+
+    let state = WarmRebootState {
+        port0_bad: matches!(
+            decision,
+            BootDecision::WarmRebootPort0 | BootDecision::WarmRebootBoth
+        ),
+        port1_bad: matches!(
+            decision,
+            BootDecision::WarmRebootPort1 | BootDecision::WarmRebootBoth
+        ),
+    };
+
+    // Aggressive PHY+controller reset
+    reset_warm_reboot_phy(&state);
+    log::info!("hdmi phy reset done");
+
+    // Wait for HPD to return
+    let hpd_returned = wait_for_hpd_recovery(&state);
+
+    if hpd_returned.port0 && state.port0_bad {
+        log::info!("hdmi port0 hpd recovered");
+    } else if state.port0_bad {
+        log::info!("hdmi port0 hpd timeout");
+    }
+
+    if hpd_returned.port1 && state.port1_bad {
+        log::info!("hdmi port1 hpd recovered");
+    } else if state.port1_bad {
+        log::info!("hdmi port1 hpd timeout");
+    }
+
+    // Log post-recovery state
+    let post_pwr0 = read(LOW.phy0 + PHY_POWER);
+    let post_pwr1 = read(LOW.phy1 + PHY_POWER);
+    let post_hpd0 = read(LOW.hdmi0 + HOTPLUG);
+    let post_hpd1 = read(LOW.hdmi1 + HOTPLUG);
+    log::info!(
+        "hdmi post-recover pwr0=0x{:x} pwr1=0x{:x} hpd0=0x{:x} hpd1=0x{:x}",
+        post_pwr0,
+        post_pwr1,
+        post_hpd0,
+        post_hpd1
+    );
+
+    true
 }
 
 /// Aggressive PHY and controller reset for warm reboot recovery.
