@@ -1306,7 +1306,11 @@ fn bring_up() -> bool {
     loop {
         TRY_N.store(attempt, Ordering::Relaxed);
         if warm_recovery_attempted && attempt > 0 {
-            save_line(&alloc::format!("hdmi mailbox retry t{}", attempt));
+            // Stack-only retry message - no allocation before heap init
+            let mut msg = Line::new();
+            msg.push("hdmi mailbox retry t");
+            msg.dec(attempt as u64);
+            save_line(msg.text());
         }
         if let Some(fallback) = take_size(attempt) {
             set_diag("kept");
