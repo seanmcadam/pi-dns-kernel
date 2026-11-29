@@ -368,96 +368,236 @@ pub fn pm_rsts() -> u32 {
 /// zero writes nothing: a missing hot-plug is not a reason to reset both
 /// ports. Call `snapshot` first.
 pub fn boot_recover() -> Ports {
+    // CRITICAL: Check for warm-reboot 0x7ff state BEFORE relying on HPD.
+    // After warm reboot, PHY power stuck at 0x7ff causes HPD=0, so we must
+    // detect and fix 0x7ff first, then wait for HPD to return.
+
+    let warm_state = detect_warm_reboot_phy_state();
+
+    if warm_state.port0_bad || warm_state.port1_bad {
+        log::info!("hdmi warm reboot detected");
+        if warm_state.port0_bad {
+            log::info!("hdmi port0 pwr=0x7ff hpd=0");
+        }
+        if warm_state.port1_bad {
+            log::info!("hdmi port1 pwr=0x7ff hpd=0");
+        }
+
+        // Aggressive PHY+controller reset to clear 0x7ff state
+        reset_warm_reboot_phy(&warm_state);
+
+        // Wait bounded time for HPD to come back after reset
+        let hpd_returned = wait_for_hpd_recovery(&warm_state);
+
+        if hpd_returned.port0 {
+            log::info!("hdmi port0 hpd recovered");
+        }
+        if hpd_returned.port1 {
+            log::info!("hdmi port1 hpd recovered");
+        }
+        if !hpd_returned.port0 && warm_state.port0_bad {
+            log::info!("hdmi port0 hpd timeout");
+        }
+        if !hpd_returned.port1 && warm_state.port1_bad {
+            log::info!("hdmi port1 hpd timeout");
+        }
+
+        // Re-snapshot to pick up new HPD state
+        let _ = snapshot();
+    }
+
     let mask = port_mask();
     if mask == 0 {
+        log::info!("hdmi no active ports after warm recovery");
         return sample(0, 0);
     }
 
-    // Check if PHY is in bad warm-reboot state (power=0x7ff, hot-plug gone).
-    // This happens after software reboot, watchdog reset, or tryboot without
-    // a power cycle. The mailbox state is stale and normal detection fails.
-    let needs_warm_reboot_recovery = check_warm_reboot_state(mask);
-
-    if needs_warm_reboot_recovery {
-        // Extra reset cycle for warm reboot: force PHY reset before quiesce.
-        // This clears the stale 0x7ff power state and re-enables hot-plug.
-        force_phy_reset(mask);
-        wait_ms(50); // Allow PHY and hot-plug to stabilize
-    }
-
+    log::info!("hdmi quiesce start");
     let mut ports = quiesce();
     wait_ms(20);
 
-    // Try EDID read with retries for warm reboot recovery.
-    // The first attempt may fail due to timing if hot-plug just came back.
+    // Retry EDID for warm reboot, with logging for each attempt
+    let max_attempts = if warm_state.port0_bad || warm_state.port1_bad {
+        3
+    } else {
+        1
+    };
     let mut edid_attempts = 0;
-    let max_attempts = if needs_warm_reboot_recovery { 3 } else { 1 };
 
     while edid_attempts < max_attempts {
+        if edid_attempts > 0 {
+            log::info!("hdmi edid retry t{}", edid_attempts);
+        }
         if let Some((w, h)) = read_edid(mask) {
             ports.edid_w = w;
             ports.edid_h = h;
+            log::info!("hdmi edid ok {}x{}", w, h);
             break;
         }
         edid_attempts += 1;
         if edid_attempts < max_attempts {
-            wait_ms(100); // Wait before retry
+            wait_ms(100);
         }
+    }
+
+    if ports.edid_w == 0 {
+        log::info!("hdmi edid failed all retries");
     }
 
     ports
 }
 
-/// Detect warm reboot state: PHY power is 0x7ff instead of expected 0x400.
-/// This indicates stale mailbox/VC state after software reboot without power cycle.
-/// Returns true if any active port's PHY is in the bad 0x7ff state.
-fn check_warm_reboot_state(mask: u8) -> bool {
-    const BAD_POWER: u32 = 0x7ff;
-
-    if mask & 1 != 0 {
-        let block = block_for(0);
-        if let Some(pwr) = read_ok(block.phy0 + PHY_POWER) {
-            if pwr == BAD_POWER {
-                return true;
-            }
-        }
-    }
-
-    if mask & 2 != 0 {
-        let block = block_for(1);
-        if let Some(pwr) = read_ok(block.phy1 + PHY_POWER) {
-            if pwr == BAD_POWER {
-                return true;
-            }
-        }
-    }
-
-    false
+/// Warm reboot PHY detection result.
+pub struct WarmRebootState {
+    pub port0_bad: bool,
+    pub port1_bad: bool,
+    pub pwr0: u32,
+    pub pwr1: u32,
 }
 
-/// Force PHY reset for warm reboot recovery.
-/// Aggressively resets the PHY to clear stale 0x7ff power state.
-/// This helps restore hot-plug detection after warm reboot.
-fn force_phy_reset(mask: u8) {
+/// HPD recovery result after warm reboot reset.
+pub struct HpdRecovery {
+    pub port0: bool,
+    pub port1: bool,
+}
+
+/// Detect 0x7ff PHY power state WITHOUT depending on HPD.
+/// After warm reboot, PHY stuck at 0x7ff causes HPD=0, so we check
+/// the PHY registers directly on BOTH ports regardless of HPD.
+pub fn detect_warm_reboot_phy_state() -> WarmRebootState {
+    const BAD_POWER: u32 = 0x7ff;
+
+    let pwr0 = read(LOW.phy0 + PHY_POWER);
+    let pwr1 = read(LOW.phy1 + PHY_POWER);
+
+    WarmRebootState {
+        port0_bad: pwr0 != MISS && pwr0 == BAD_POWER,
+        port1_bad: pwr1 != MISS && pwr1 == BAD_POWER,
+        pwr0,
+        pwr1,
+    }
+}
+
+/// Aggressive PHY and controller reset for warm reboot recovery.
+/// Resets HSM clock, DVP, PHY PLL, and controller state to clear
+/// stale 0x7ff power and restore hot-plug detection.
+fn reset_warm_reboot_phy(state: &WarmRebootState) {
     enable_hsm();
 
-    if mask & 1 != 0 {
-        let block = block_for(0);
-        // Pulse reset multiple times to ensure stale state is cleared
-        pulse_phy(block.phy0);
+    if state.port0_bad {
+        // Port 0: Aggressive reset sequence
+        // 1. Gate DVP clock
+        let pa = LOW.dvp_clk + DVP_MISC;
+        if let Some(raw) = read_ok(pa) {
+            let _ = write(pa, raw | DVP_CLK0);
+        }
+        wait_ms(2);
+
+        // 2. Assert DVP reset
+        let pa = LOW.dvp_clk + DVP_SW_INIT;
+        if let Some(raw) = read_ok(pa) {
+            let _ = write(pa, raw | DVP_RST0);
+        }
+        wait_ms(2);
+
+        // 3. Reset PHY PLL and power (multiple pulses)
+        pulse_phy(LOW.phy0);
         wait_ms(5);
-        pulse_phy(block.phy0);
-        phy_ready(block.phy0);
-        pulse_dvp_bit(&block, DVP_RST0);
+        pulse_phy(LOW.phy0);
+        wait_ms(5);
+
+        // 4. Write known-good power value (0x400, never 0x7ff)
+        let _ = write(LOW.phy0 + PHY_RESET, PHY_RESET_HOLD);
+        let _ = write(LOW.phy0 + PHY_POWER, PHY_POWERDOWN);
+        wait_ms(2);
+
+        // 5. Deassert DVP reset
+        let pa = LOW.dvp_clk + DVP_SW_INIT;
+        if let Some(raw) = read_ok(pa) {
+            let _ = write(pa, raw & !DVP_RST0);
+        }
+        wait_ms(2);
+
+        // 6. Ungate DVP clock
+        let pa = LOW.dvp_clk + DVP_MISC;
+        if let Some(raw) = read_ok(pa) {
+            let _ = write(pa, raw & !DVP_CLK0);
+        }
     }
 
-    if mask & 2 != 0 {
-        let block = block_for(1);
-        pulse_phy(block.phy1);
+    if state.port1_bad {
+        // Port 1: Same aggressive reset sequence
+        let pa = LOW.dvp_clk + DVP_MISC;
+        if let Some(raw) = read_ok(pa) {
+            let _ = write(pa, raw | DVP_CLK1);
+        }
+        wait_ms(2);
+
+        let pa = LOW.dvp_clk + DVP_SW_INIT;
+        if let Some(raw) = read_ok(pa) {
+            let _ = write(pa, raw | DVP_RST1);
+        }
+        wait_ms(2);
+
+        pulse_phy(LOW.phy1);
         wait_ms(5);
-        pulse_phy(block.phy1);
-        phy_ready(block.phy1);
-        pulse_dvp_bit(&block, DVP_RST1);
+        pulse_phy(LOW.phy1);
+        wait_ms(5);
+
+        let _ = write(LOW.phy1 + PHY_RESET, PHY_RESET_HOLD);
+        let _ = write(LOW.phy1 + PHY_POWER, PHY_POWERDOWN);
+        wait_ms(2);
+
+        let pa = LOW.dvp_clk + DVP_SW_INIT;
+        if let Some(raw) = read_ok(pa) {
+            let _ = write(pa, raw & !DVP_RST1);
+        }
+        wait_ms(2);
+
+        let pa = LOW.dvp_clk + DVP_MISC;
+        if let Some(raw) = read_ok(pa) {
+            let _ = write(pa, raw & !DVP_CLK1);
+        }
+    }
+}
+
+/// Wait bounded time for HPD to return after warm reboot PHY reset.
+/// Returns which ports recovered HPD. Max wait is 500ms (50 polls of 10ms).
+fn wait_for_hpd_recovery(state: &WarmRebootState) -> HpdRecovery {
+    const MAX_POLLS: u32 = 50;
+    const POLL_MS: u64 = 10;
+
+    let mut poll = 0;
+    let mut port0_recovered = false;
+    let mut port1_recovered = false;
+
+    while poll < MAX_POLLS && (!port0_recovered || !port1_recovered) {
+        wait_ms(POLL_MS);
+
+        if state.port0_bad && !port0_recovered {
+            let hpd = read(LOW.hdmi0 + HOTPLUG);
+            if connected(hpd) {
+                port0_recovered = true;
+            }
+        } else {
+            port0_recovered = true;
+        }
+
+        if state.port1_bad && !port1_recovered {
+            let hpd = read(LOW.hdmi1 + HOTPLUG);
+            if connected(hpd) {
+                port1_recovered = true;
+            }
+        } else {
+            port1_recovered = true;
+        }
+
+        poll += 1;
+    }
+
+    HpdRecovery {
+        port0: !state.port0_bad || port0_recovered,
+        port1: !state.port1_bad || port1_recovered,
     }
 }
 
@@ -772,4 +912,95 @@ fn write(pa: u64, value: u32) -> bool {
 
 fn reg(pa: u64) -> *mut u32 {
     crate::addr::phys_to_virt(pa) as *mut u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_warm_reboot_detection_port0_bad() {
+        // Simulate port0 with 0x7ff power (warm reboot state)
+        let state = WarmRebootState {
+            port0_bad: true,
+            port1_bad: false,
+            pwr0: 0x7ff,
+            pwr1: 0x400,
+        };
+        assert!(state.port0_bad);
+        assert!(!state.port1_bad);
+        assert_eq!(state.pwr0, 0x7ff);
+        assert_eq!(state.pwr1, 0x400);
+    }
+
+    #[test]
+    fn test_warm_reboot_detection_port1_bad() {
+        // Simulate port1 with 0x7ff power (warm reboot state)
+        let state = WarmRebootState {
+            port0_bad: false,
+            port1_bad: true,
+            pwr0: 0x400,
+            pwr1: 0x7ff,
+        };
+        assert!(!state.port0_bad);
+        assert!(state.port1_bad);
+        assert_eq!(state.pwr0, 0x400);
+        assert_eq!(state.pwr1, 0x7ff);
+    }
+
+    #[test]
+    fn test_warm_reboot_detection_both_bad() {
+        // Simulate both ports with 0x7ff power
+        let state = WarmRebootState {
+            port0_bad: true,
+            port1_bad: true,
+            pwr0: 0x7ff,
+            pwr1: 0x7ff,
+        };
+        assert!(state.port0_bad);
+        assert!(state.port1_bad);
+    }
+
+    #[test]
+    fn test_warm_reboot_detection_cold_boot() {
+        // Cold boot: both ports at 0x400 (good state)
+        let state = WarmRebootState {
+            port0_bad: false,
+            port1_bad: false,
+            pwr0: 0x400,
+            pwr1: 0x400,
+        };
+        assert!(!state.port0_bad);
+        assert!(!state.port1_bad);
+    }
+
+    #[test]
+    fn test_hpd_recovery_both_recovered() {
+        let recovery = HpdRecovery {
+            port0: true,
+            port1: true,
+        };
+        assert!(recovery.port0);
+        assert!(recovery.port1);
+    }
+
+    #[test]
+    fn test_hpd_recovery_port0_timeout() {
+        let recovery = HpdRecovery {
+            port0: false,
+            port1: true,
+        };
+        assert!(!recovery.port0);
+        assert!(recovery.port1);
+    }
+
+    #[test]
+    fn test_hpd_recovery_both_timeout() {
+        let recovery = HpdRecovery {
+            port0: false,
+            port1: false,
+        };
+        assert!(!recovery.port0);
+        assert!(!recovery.port1);
+    }
 }

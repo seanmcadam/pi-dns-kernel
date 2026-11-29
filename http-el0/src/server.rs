@@ -412,10 +412,9 @@ fn block_status() -> String {
     let n = n as usize;
     let state = buf[0];
     let state_text = match state {
-        0 => "not running",
-        1 => "idle",
-        2 => "busy",
-        _ => "unknown",
+        1 => "loading",
+        2 => "up",
+        _ => "down",
     };
     
     let mut domains_bytes = [0u8; 8];
@@ -2499,5 +2498,45 @@ fn close_conn(conn: i64) {
 fn exit(code: u64) -> ! {
     let _ = sys(EXIT, code, 0, 0, 0, 0, 0);
     loop {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_block_state_mapping_down() {
+        // State 0 should map to "down"
+        let buf = [0u8; 48];
+        let json = block_json(&buf, true);
+        assert!(json.contains(r#""block_state":"down""#));
+    }
+
+    #[test]
+    fn test_block_state_mapping_loading() {
+        // State 1 should map to "loading"
+        let mut buf = [0u8; 48];
+        buf[0] = 1;
+        let json = block_json(&buf, true);
+        assert!(json.contains(r#""block_state":"loading""#));
+    }
+
+    #[test]
+    fn test_block_state_mapping_up() {
+        // State 2 should map to "up" (not "busy")
+        let mut buf = [0u8; 48];
+        buf[0] = 2;
+        let json = block_json(&buf, true);
+        assert!(json.contains(r#""block_state":"up""#));
+    }
+
+    #[test]
+    fn test_block_state_mapping_unknown() {
+        // State 3+ should map to "down"
+        let mut buf = [0u8; 48];
+        buf[0] = 3;
+        let json = block_json(&buf, true);
+        assert!(json.contains(r#""block_state":"down""#));
+    }
 }
 
