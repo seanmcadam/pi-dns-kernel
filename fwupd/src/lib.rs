@@ -172,7 +172,7 @@ pub fn hex_encode(src: &[u8], out: &mut [u8]) -> Option<usize> {
 }
 
 pub fn hex_decode(text: &[u8], out: &mut [u8]) -> Option<usize> {
-    if text.len() % 2 != 0 || text.len() / 2 > out.len() {
+    if !text.len().is_multiple_of(2) || text.len() / 2 > out.len() {
         return None;
     }
     let n = text.len() / 2;

@@ -4590,6 +4590,185 @@ wait "$BLOCK_TLS_PID" 2>/dev/null || true
 wait "$BLOCK_NTP_PID" 2>/dev/null || true
 fi
 
+echo ""
+echo "Test 67: DNS Blocking status and config page"
+# Test GET /block without auth (should be 401)
+UNAUTH=$(curl -s -o /dev/null -w "%{http_code}" --max-time 15 "http://127.0.0.1:${HTTP_HOST_PORT}/block" 2>/dev/null || echo "000")
+if [ "$UNAUTH" = "401" ]; then
+    echo "✓ /block requires authentication"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    echo "✗ /block returned $UNAUTH instead of 401 without auth"
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
+
+# Test GET /block with auth (should be 200 and contain status fields)
+BLOCK_PAGE=$(timeout 20 curl -s -u admin:admin --max-time 15 "http://127.0.0.1:${HTTP_HOST_PORT}/block" 2>/dev/null || echo "")
+BLOCK_STATUS=$(echo "$BLOCK_PAGE" | head -c 20)
+if echo "$BLOCK_PAGE" | grep -q "DNS Blocking" && echo "$BLOCK_PAGE" | grep -q "Status"; then
+    echo "✓ /block page loads with authentication"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+    
+    # Check for status fields
+    if echo "$BLOCK_PAGE" | grep -q -E "State:|Block status unavailable"; then
+        echo "✓ /block shows state or unavailable message"
+        TESTS_PASSED=$((TESTS_PASSED + 1))
+    else
+        echo "✗ /block missing state field"
+        TESTS_FAILED=$((TESTS_FAILED + 1))
+    fi
+    
+    if echo "$BLOCK_PAGE" | grep -q -E "Blocked domains:|Block status unavailable"; then
+        echo "✓ /block shows blocked domains or unavailable"
+        TESTS_PASSED=$((TESTS_PASSED + 1))
+    else
+        echo "✗ /block missing blocked domains"
+        TESTS_FAILED=$((TESTS_FAILED + 1))
+    fi
+    
+    if echo "$BLOCK_PAGE" | grep -q -E "Block hits:|Block status unavailable"; then
+        echo "✓ /block shows block hits or unavailable"
+        TESTS_PASSED=$((TESTS_PASSED + 1))
+    else
+        echo "✗ /block missing block hits"
+        TESTS_FAILED=$((TESTS_FAILED + 1))
+    fi
+    
+    if echo "$BLOCK_PAGE" | grep -q -E "Memory used:|Block status unavailable"; then
+        echo "✓ /block shows memory usage or unavailable"
+        TESTS_PASSED=$((TESTS_PASSED + 1))
+    else
+        echo "✗ /block missing memory usage"
+        TESTS_FAILED=$((TESTS_FAILED + 1))
+    fi
+else
+    echo "✗ /block page failed to load: $BLOCK_STATUS"
+    TESTS_FAILED=$((TESTS_FAILED + 5))
+fi
+
+# Save original config
+curl -s -u admin:admin --max-time 15 "http://127.0.0.1:${HTTP_HOST_PORT}/config/file/config" > /tmp/original-config.json 2>/dev/null || echo "{}" > /tmp/original-config.json
+
+# Test POST /block with valid input
+VALID_POST=$(curl -s -u admin:admin --max-time 25 -X POST \
+    --data "enabled=1&refresh_secs=7200&urls=https://example.com/list.txt&allow=example.org" \
+    "http://127.0.0.1:${HTTP_HOST_PORT}/block" 2>/dev/null || echo "")
+
+if echo "$VALID_POST" | grep -q "DNS Blocking"; then
+    echo "✓ POST /block with valid input succeeded"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+    
+    # Verify config was saved
+    sleep 2
+    NEW_CONFIG=$(curl -s -u admin:admin --max-time 15 "http://127.0.0.1:${HTTP_HOST_PORT}/config/file/config" 2>/dev/null || echo "{}")
+    if echo "$NEW_CONFIG" | grep -q "example.com/list.txt" && echo "$NEW_CONFIG" | grep -q "example.org"; then
+        echo "✓ Config changes saved to CONFIG.JSN"
+        TESTS_PASSED=$((TESTS_PASSED + 1))
+        
+        # Check pretty-printed (should have newlines)
+        if echo "$NEW_CONFIG" | grep -q $'\n'; then
+            echo "✓ CONFIG.JSN is pretty-printed"
+            TESTS_PASSED=$((TESTS_PASSED + 1))
+        else
+            echo "✗ CONFIG.JSN is not pretty-printed"
+            TESTS_FAILED=$((TESTS_FAILED + 1))
+        fi
+        
+        # Verify changes appear in fresh GET
+        UPDATED_PAGE=$(curl -s -u admin:admin --max-time 15 "http://127.0.0.1:${HTTP_HOST_PORT}/block" 2>/dev/null || echo "")
+        if echo "$UPDATED_PAGE" | grep -q "example.com/list.txt"; then
+            echo "✓ Config changes visible in /block page"
+            TESTS_PASSED=$((TESTS_PASSED + 1))
+        else
+            echo "✗ Config changes not visible in /block"
+            TESTS_FAILED=$((TESTS_FAILED + 1))
+        fi
+    else
+        echo "✗ Config changes not saved"
+        TESTS_FAILED=$((TESTS_FAILED + 3))
+    fi
+else
+    echo "✗ POST /block failed"
+    TESTS_FAILED=$((TESTS_FAILED + 4))
+fi
+
+# Test invalid input - non-HTTPS URL
+INVALID_HTTP=$(curl -s -u admin:admin --max-time 15 -X POST \
+    --data "enabled=0&refresh_secs=86400&urls=http://example.com/list.txt&allow=" \
+    "http://127.0.0.1:${HTTP_HOST_PORT}/block" 2>/dev/null | head -c 100)
+if echo "$INVALID_HTTP" | grep -q -i "invalid\|must be HTTPS\|rejected"; then
+    echo "✓ Non-HTTPS URL rejected"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    echo "✗ Non-HTTPS URL not rejected: $INVALID_HTTP"
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
+
+# Test invalid refresh_secs (too low)
+INVALID_REFRESH_LOW=$(curl -s -u admin:admin --max-time 15 -X POST \
+    --data "enabled=0&refresh_secs=3000&urls=&allow=" \
+    "http://127.0.0.1:${HTTP_HOST_PORT}/block" 2>/dev/null | head -c 100)
+if echo "$INVALID_REFRESH_LOW" | grep -q -i "invalid\|out of bounds\|rejected\|malformed"; then
+    echo "✓ refresh_secs < 3600 rejected"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    echo "✗ Low refresh_secs not rejected"
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
+
+# Test invalid refresh_secs (too high)
+INVALID_REFRESH_HIGH=$(curl -s -u admin:admin --max-time 15 -X POST \
+    --data "enabled=0&refresh_secs=700000&urls=&allow=" \
+    "http://127.0.0.1:${HTTP_HOST_PORT}/block" 2>/dev/null | head -c 100)
+if echo "$INVALID_REFRESH_HIGH" | grep -q -i "invalid\|out of bounds\|rejected\|malformed"; then
+    echo "✓ refresh_secs > 604800 rejected"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    echo "✗ High refresh_secs not rejected"
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
+
+# Test too many URLs (> 8)
+MANY_URLS="https://1.example.com/a,https://2.example.com/b,https://3.example.com/c,https://4.example.com/d,https://5.example.com/e,https://6.example.com/f,https://7.example.com/g,https://8.example.com/h,https://9.example.com/i"
+INVALID_URLS=$(curl -s -u admin:admin --max-time 15 -X POST \
+    --data "enabled=0&refresh_secs=86400&urls=$MANY_URLS&allow=" \
+    "http://127.0.0.1:${HTTP_HOST_PORT}/block" 2>/dev/null | head -c 100)
+if echo "$INVALID_URLS" | grep -q -i "too many\|invalid\|rejected"; then
+    echo "✓ More than 8 URLs rejected"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    echo "✗ Too many URLs not rejected"
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
+
+# Test too many allow domains (> 32)
+MANY_ALLOW="a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15,a16,a17,a18,a19,a20,a21,a22,a23,a24,a25,a26,a27,a28,a29,a30,a31,a32,a33"
+INVALID_ALLOW=$(curl -s -u admin:admin --max-time 15 -X POST \
+    --data "enabled=0&refresh_secs=86400&urls=&allow=$MANY_ALLOW" \
+    "http://127.0.0.1:${HTTP_HOST_PORT}/block" 2>/dev/null | head -c 100)
+if echo "$INVALID_ALLOW" | grep -q -i "too many\|invalid\|rejected"; then
+    echo "✓ More than 32 allow domains rejected"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    echo "✗ Too many allow domains not rejected"
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
+
+# Restore original config
+if [ -f /tmp/original-config.json ]; then
+    RESTORE_RESULT=$(curl -s -u admin:admin --max-time 15 -X PUT \
+        -H "Content-Type: application/json" \
+        --data-binary @/tmp/original-config.json \
+        "http://127.0.0.1:${HTTP_HOST_PORT}/config/file/config" 2>/dev/null || echo "")
+    if echo "$RESTORE_RESULT" | grep -q -i "applied\|ok\|success" || [ -z "$RESTORE_RESULT" ]; then
+        echo "✓ Original config restored"
+        TESTS_PASSED=$((TESTS_PASSED + 1))
+    else
+        echo "✗ Failed to restore original config"
+        TESTS_FAILED=$((TESTS_FAILED + 1))
+    fi
+fi
+
 # Summary
 echo ""
 echo "=== Test Summary ==="
