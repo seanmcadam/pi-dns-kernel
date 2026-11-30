@@ -898,13 +898,10 @@ pub fn log_shutdown_record() {
             }
             ShutdownRecordStatus::Valid(rec) => {
                 log::info!(
-                    "shut prev ran=1 steps=0x{:x} bl={} rel={}",
+                    "shut prev ran=1 steps=0x{:x} bl={} rel={} clk=0x{:x}/0x{:x} hd=0x{:x} pwr=0x{:x}/0x{:x}",
                     rec.steps,
                     if rec.blank_ok == 1 { "ok" } else { "fail" },
-                    if rec.release_ok == 1 { "ok" } else { "fail" }
-                );
-                log::info!(
-                    "shut prev clk=0x{:x}/0x{:x} hd=0x{:x} pwr=0x{:x}/0x{:x}",
+                    if rec.release_ok == 1 { "ok" } else { "fail" },
                     rec.clk0_post,
                     rec.clk1_post,
                     rec.hd_post,
