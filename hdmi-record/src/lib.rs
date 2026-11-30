@@ -160,8 +160,16 @@ pub fn decide_hsm_clock_rate(current_hz: u32, max_hz: u32) -> ClockRateDecision 
     ClockRateDecision::SetRate(target)
 }
 
-/// Decide whether to update last_shut snapshot: only when HDMI is up (port_mask != 0).
+/// Decide whether to update last_shut snapshot from live HOTPLUG register values.
+/// Returns true if should update (at least one port has HPD), false if should skip to preserve good snapshot.
+/// Bit 0 of HOTPLUG register indicates connected display.
+pub fn should_update_last_shut_from_hotplug(hotplug0: u32, hotplug1: u32) -> bool {
+    (hotplug0 & 1) != 0 || (hotplug1 & 1) != 0
+}
+
+/// Legacy: decide whether to update last_shut snapshot from cached port_mask.
 /// Returns true if should update, false if should skip to preserve good snapshot.
+/// DEPRECATED: Use should_update_last_shut_from_hotplug() instead - port_mask is a boot-time cache.
 pub fn should_update_last_shut(port_mask: u8) -> bool {
     port_mask != 0
 }
@@ -318,5 +326,50 @@ mod tests {
     #[test]
     fn should_not_update_when_down() {
         assert!(!should_update_last_shut(0));
+    }
+
+    #[test]
+    fn should_update_from_hotplug_port0_connected() {
+        // Port 0 has HPD (bit 0 set)
+        assert!(should_update_last_shut_from_hotplug(
+            0x0000_0001,
+            0x0000_0000
+        ));
+    }
+
+    #[test]
+    fn should_update_from_hotplug_port1_connected() {
+        // Port 1 has HPD (bit 0 set)
+        assert!(should_update_last_shut_from_hotplug(
+            0x0000_0000,
+            0x0000_0001
+        ));
+    }
+
+    #[test]
+    fn should_update_from_hotplug_both_connected() {
+        // Both ports have HPD
+        assert!(should_update_last_shut_from_hotplug(
+            0x0000_0001,
+            0x0000_0001
+        ));
+    }
+
+    #[test]
+    fn should_not_update_from_hotplug_both_down() {
+        // Neither port has HPD (bit 0 clear)
+        assert!(!should_update_last_shut_from_hotplug(
+            0x0000_0000,
+            0x0000_0000
+        ));
+    }
+
+    #[test]
+    fn should_not_update_from_hotplug_other_bits_set() {
+        // Other bits set but not bit 0 (HPD)
+        assert!(!should_update_last_shut_from_hotplug(
+            0xFFFF_FFFE,
+            0xFFFF_FFFE
+        ));
     }
 }

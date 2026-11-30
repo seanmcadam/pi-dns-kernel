@@ -1064,10 +1064,10 @@ pub fn prepare_reboot() {
     log_bases(true);
     log_snap(&snap, true);
 
-    // Only update hdmi_last_shut if HDMI is currently up (port_mask != 0).
+    // Only update hdmi_last_shut if HDMI is currently up (live HPD in HOTPLUG registers).
     // Otherwise we'd clobber a good UP snapshot with stale down-state data.
-    let port_mask = crate::hdmi_hw::port_mask();
-    if hdmi_record::should_update_last_shut(port_mask) {
+    // Check actual hardware HPD state from snapshot, not cached port_mask (which is from boot time).
+    if hdmi_record::should_update_last_shut_from_hotplug(snap.hot, snap.h1) {
         let prior = format_snap(&snap);
         set_shut(prior.text());
         store_shut(prior.text());
