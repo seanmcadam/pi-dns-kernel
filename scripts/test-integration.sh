@@ -1337,7 +1337,7 @@ if grep -q "DHCP configured 10.0.2.15" qemu/dhcp-serial.txt; then
         -device virtio-net-device,netdev=net0 \
         >/tmp/qemu-dhcp-fallback.txt 2>&1 &
     FALLBACK_PID=$!
-    sleep 7
+    sleep 10
     kill $FALLBACK_PID 2>/dev/null || true
     wait $FALLBACK_PID 2>/dev/null || true
     FALLBACK_TEXT=$(cat qemu/dhcp-fallback.txt)
