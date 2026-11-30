@@ -841,16 +841,6 @@ pub fn get_prev_shutdown_status() -> &'static str {
     }
 }
 
-/// Get the valid shutdown record if loaded.
-pub fn get_prev_shutdown_record() -> Option<hdmi_record::ShutdownRecord> {
-    unsafe {
-        match PREV_SHUTDOWN_STATUS {
-            ShutdownRecordStatus::Valid(rec) => Some(rec),
-            _ => None,
-        }
-    }
-}
-
 /// Load and parse shutdown record from HDMIREC.BIN (called early, before log task).
 /// Stores status but delays logging until log_shutdown_record() is called after log live.
 pub fn load_shutdown_record() {
@@ -925,17 +915,10 @@ pub fn log_shutdown_record() {
                     rec.phy0_post,
                     rec.phy1_post
                 );
-                if rec.clk13_hz != 0 || rec.clk9_hz != 0 || rec.clk14_hz != 0 {
-                    log::info!(
-                        "shut prev clkrate 13={}MHz 9={}MHz 14={}MHz",
-                        rec.clk13_hz / 1_000_000,
-                        rec.clk9_hz / 1_000_000,
-                        rec.clk14_hz / 1_000_000
-                    );
-                }
 
                 // Invalidate the record now that it's been logged
-                let zeros = [0u8; 60];
+                // Zeroed record (magic==0) decodes as None
+                let zeros = [0u8; 48];
                 if let Err(e) = crate::fs::write_named(REC_FILE, &zeros, false) {
                     log::warn!("shut prev clear failed: {:?}", e);
                 }
@@ -946,19 +929,10 @@ pub fn log_shutdown_record() {
 
 /// Clean HDMI shutdown before software reboot. Called from prepare_reboot()
 /// before watchdog reset. Blank/release framebuffer, stop clocks, power down PHY.
-/// Records results in shutdown record for next boot, including clock rates if up. Pi4 only.
+/// Records results in shutdown record for next boot. Pi4 only.
 pub fn clean_shutdown_before_reboot() {
     let mut rec = hdmi_record::ShutdownRecord::new();
     rec.start();
-
-    // If HDMI is up, capture last-known-good clock rates for warm recovery
-    if port_mask() != 0 {
-        if let Some(prev_rec) = get_prev_shutdown_record() {
-            rec.clk13_hz = prev_rec.clk13_hz;
-            rec.clk9_hz = prev_rec.clk9_hz;
-            rec.clk14_hz = prev_rec.clk14_hz;
-        }
-    }
 
     // Blank screen (TAG_BLANK 0x00040002 value=1)
     let blank_msg = crate::fb_con::msg_blank(1);
@@ -1011,7 +985,7 @@ pub fn clean_shutdown_before_reboot() {
     }
 }
 
-/// Log clock state on cold boot kept path and persist rates for warm recovery.
+/// Log clock state on cold boot kept path.
 /// Read-only queries, no MMIO writes, no behavior change to cold path.
 fn log_cold_clocks() {
     // GET_CLOCK_RATE for clock 13 (HSM)
@@ -1043,23 +1017,6 @@ fn log_cold_clocks() {
     log.push(" hz=");
     log.dec(clk14_hz as u64);
     log.save();
-
-    // Store these rates in PREV_SHUTDOWN_STATUS for use at shutdown
-    // This updates the working clock rates while HDMI is up
-    unsafe {
-        if let ShutdownRecordStatus::Valid(ref mut rec) = PREV_SHUTDOWN_STATUS {
-            rec.clk13_hz = clk13_hz;
-            rec.clk9_hz = clk9_hz;
-            rec.clk14_hz = clk14_hz;
-        } else {
-            // No previous record, create one with just the clock rates
-            let mut rec = hdmi_record::ShutdownRecord::new();
-            rec.clk13_hz = clk13_hz;
-            rec.clk9_hz = clk9_hz;
-            rec.clk14_hz = clk14_hz;
-            PREV_SHUTDOWN_STATUS = ShutdownRecordStatus::Valid(rec);
-        }
-    }
 }
 
 /// Firmware mailbox re-enable for warm recovery. Query and set power domains
@@ -1156,9 +1113,6 @@ fn mailbox_reenable_hdmi() {
             log.dec(rate_set as u64);
             log.save();
         }
-        hdmi_record::ClockRateDecision::Skip => {
-            // Not used for HSM (always has a min rate)
-        }
     }
 
     // Re-read HSM state and rate after setting
@@ -1216,30 +1170,13 @@ fn mailbox_reenable_hdmi() {
     log.dec(val as u64);
     log.save();
 
-    // If clk9 rate is 0, try setting it from last-known-good persisted value.
+    // If clk9 rate is 0, just log it. Don't call SET_CLOCK_RATE without a known rate.
     // Per Linux drivers/gpu/drm/vc4/vc4_hdmi.c vc4_hdmi_encoder_compute_clock(),
     // the pixel clock is derived from the mode and set via SET_CLOCK_RATE.
-    let last_known = get_prev_shutdown_record().map(|r| r.clk9_hz).unwrap_or(0);
-    let decision = hdmi_record::decide_pixel_clock_rate(val, last_known);
-    match decision {
-        hdmi_record::ClockRateDecision::NoChange => {}
-        hdmi_record::ClockRateDecision::Skip => {
-            let mut log = EarlyLog::new();
-            log.push("mbox clk9 skip norate");
-            log.save();
-        }
-        hdmi_record::ClockRateDecision::SetRate(target_hz) => {
-            let msg = crate::fb_con::msg_set_clock_rate(crate::fb_con::CLOCK_PIXEL, target_hz, 1);
-            let (set_ok, _set_code, rate_set) = crate::fb_con::mbox_tag(&msg);
-            let mut log = EarlyLog::new();
-            log.push("mbox set_clk9_rate tgt=");
-            log.dec(target_hz as u64);
-            log.push(" ok=");
-            log.dec(if set_ok { 1 } else { 0 });
-            log.push(" hz=");
-            log.dec(rate_set as u64);
-            log.save();
-        }
+    if val == 0 {
+        let mut log = EarlyLog::new();
+        log.push("mbox clk9 rate=0 noset");
+        log.save();
     }
 
     // GET_CLOCK_STATE for clock 14 (PIXEL_BVB)
