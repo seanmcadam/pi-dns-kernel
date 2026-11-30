@@ -566,6 +566,8 @@ pub fn boot_warm_recovery() -> bool {
     let decision = decide_boot_action(pwr0, pwr1);
 
     if decision == BootDecision::ColdBoot {
+        // Cold boot: HDMI kept as-is. Log clock state for comparison (read-only).
+        log_cold_clocks();
         return false;
     }
 
@@ -588,13 +590,15 @@ pub fn boot_warm_recovery() -> bool {
         ),
     };
 
-    // Aggressive PHY+controller reset
+    // Firmware mailbox re-enable: power domains and clocks BEFORE PHY init.
+    // Per Linux vc4_hdmi_encoder_pre_crtc_configure and vc5_hdmi_phy_init:
+    // power domain on, HSM clock >=120MHz, then pixel clocks, THEN PHY init.
+    // Uses static/stack buffers only, safe before ALLOCATOR.init.
+    mailbox_reenable_hdmi();
+
+    // Aggressive PHY+controller reset AFTER clocks are ready
     reset_warm_reboot_phy(&state);
     crate::logger::save_early("hdmi phy reset done");
-
-    // Firmware mailbox re-enable: power domains and clocks
-    // Uses static/stack buffers only, safe before ALLOCATOR.init
-    mailbox_reenable_hdmi();
 
     // Wait for HPD to return
     let hpd_returned = wait_for_hpd_recovery(&state);
@@ -809,30 +813,43 @@ fn reset_warm_reboot_phy(state: &WarmRebootState) {
     }
 }
 
+/// Previous boot's shutdown record status (for /debug exposure).
+static mut PREV_SHUTDOWN: Option<hdmi_record::ShutdownRecord> = None;
+
+/// Get previous shutdown record for /debug display.
+pub fn get_prev_shutdown() -> Option<hdmi_record::ShutdownRecord> {
+    unsafe { PREV_SHUTDOWN }
+}
+
 /// Load and parse shutdown record from HDMIREC.BIN (called on boot).
 pub fn load_shutdown_record() {
     const REC_FILE: &str = "HDMIREC.BIN";
 
     if !matches!(crate::fs::file_exists(REC_FILE), Ok(true)) {
-        log::info!("shut prev none");
+        log::info!("shut prev nofile");
         return;
     }
 
     let mut buf = [0u8; 48];
     let Ok(n) = crate::fs::read_named(REC_FILE, &mut buf) else {
-        log::info!("shut prev none");
+        log::info!("shut prev rderr");
         return;
     };
 
     if n != 48 {
-        log::info!("shut prev none");
+        log::info!("shut prev short n={}", n);
         return;
     }
 
     let Some(rec) = hdmi_record::ShutdownRecord::decode(&buf) else {
-        log::info!("shut prev none");
+        log::info!("shut prev badmagic");
         return;
     };
+
+    // Store for /debug exposure
+    unsafe {
+        PREV_SHUTDOWN = Some(rec);
+    }
 
     // Log the record
     log::info!(
@@ -852,7 +869,9 @@ pub fn load_shutdown_record() {
 
     // Invalidate the record so stale data isn't reported on later boots
     let zeros = [0u8; 48];
-    let _ = crate::fs::write_named(REC_FILE, &zeros, false);
+    if let Err(e) = crate::fs::write_named(REC_FILE, &zeros, false) {
+        log::warn!("shut prev clear failed: {:?}", e);
+    }
 }
 
 /// Clean HDMI shutdown before software reboot. Called from prepare_reboot()
@@ -906,12 +925,80 @@ pub fn clean_shutdown_before_reboot() {
     // Write record to HDMIREC.BIN
     const REC_FILE: &str = "HDMIREC.BIN";
     let buf = rec.encode();
-    let _ = crate::fs::write_named(REC_FILE, &buf, false);
+    match crate::fs::write_named(REC_FILE, &buf, false) {
+        Ok(()) => log::info!("shut rec written"),
+        Err(e) => log::warn!("shut rec write failed: {:?}", e),
+    }
+}
+
+/// Log clock state on cold boot kept path (read-only, no writes, no behavior change).
+/// This provides baseline values for comparison with warm recovery.
+fn log_cold_clocks() {
+    // GET_CLOCK_STATE for clock 13 (HSM)
+    let msg = crate::fb_con::msg_get_clock_state(crate::fb_con::CLOCK_HSM);
+    let (ok, _code, val) = crate::fb_con::mbox_tag(&msg);
+    let mut log = EarlyLog::new();
+    log.push("cold clk13_state ok=");
+    log.dec(if ok { 1 } else { 0 });
+    log.push(" val=");
+    log.dec(val as u64);
+    log.save();
+
+    // GET_CLOCK_RATE for clock 13 (HSM)
+    let msg = crate::fb_con::msg_get_clock_rate(crate::fb_con::CLOCK_HSM);
+    let (ok, _code, val) = crate::fb_con::mbox_tag(&msg);
+    let mut log = EarlyLog::new();
+    log.push("cold clk13_rate ok=");
+    log.dec(if ok { 1 } else { 0 });
+    log.push(" hz=");
+    log.dec(val as u64);
+    log.save();
+
+    // GET_CLOCK_STATE for clock 9 (PIXEL)
+    let msg = crate::fb_con::msg_get_clock_state(crate::fb_con::CLOCK_PIXEL);
+    let (ok, _code, val) = crate::fb_con::mbox_tag(&msg);
+    let mut log = EarlyLog::new();
+    log.push("cold clk9_state ok=");
+    log.dec(if ok { 1 } else { 0 });
+    log.push(" val=");
+    log.dec(val as u64);
+    log.save();
+
+    // GET_CLOCK_RATE for clock 9 (PIXEL)
+    let msg = crate::fb_con::msg_get_clock_rate(crate::fb_con::CLOCK_PIXEL);
+    let (ok, _code, val) = crate::fb_con::mbox_tag(&msg);
+    let mut log = EarlyLog::new();
+    log.push("cold clk9_rate ok=");
+    log.dec(if ok { 1 } else { 0 });
+    log.push(" hz=");
+    log.dec(val as u64);
+    log.save();
+
+    // GET_CLOCK_STATE for clock 14 (PIXEL_BVB)
+    let msg = crate::fb_con::msg_get_clock_state(crate::fb_con::CLOCK_PIXEL_BVB);
+    let (ok, _code, val) = crate::fb_con::mbox_tag(&msg);
+    let mut log = EarlyLog::new();
+    log.push("cold clk14_state ok=");
+    log.dec(if ok { 1 } else { 0 });
+    log.push(" val=");
+    log.dec(val as u64);
+    log.save();
+
+    // GET_CLOCK_RATE for clock 14 (PIXEL_BVB)
+    let msg = crate::fb_con::msg_get_clock_rate(crate::fb_con::CLOCK_PIXEL_BVB);
+    let (ok, _code, val) = crate::fb_con::mbox_tag(&msg);
+    let mut log = EarlyLog::new();
+    log.push("cold clk14_rate ok=");
+    log.dec(if ok { 1 } else { 0 });
+    log.push(" hz=");
+    log.dec(val as u64);
+    log.save();
 }
 
 /// Firmware mailbox re-enable for warm recovery. Query and set power domains
-/// and clocks. Uses static/stack buffers only, safe before ALLOCATOR.init.
-/// Pi4 only - called from warm recovery path after PHY reset.
+/// and clocks BEFORE PHY init, per Linux vc4_hdmi_encoder_pre_crtc_configure
+/// and vc5_hdmi_phy_init. Uses static/stack buffers only, safe before
+/// ALLOCATOR.init. Pi4 only - called from warm recovery path before PHY reset.
 fn mailbox_reenable_hdmi() {
     // GET_DOMAIN_STATE for HDMI domain 6
     let msg = crate::fb_con::msg_get_domain(crate::fb_con::DOMAIN_HDMI);
@@ -1051,15 +1138,31 @@ fn mailbox_reenable_hdmi() {
 
     // GET_CLOCK_RATE for clock 9 (PIXEL)
     let msg = crate::fb_con::msg_get_clock_rate(crate::fb_con::CLOCK_PIXEL);
-    let (ok, code, val) = crate::fb_con::mbox_tag(&msg);
+    let (ok, _code, val) = crate::fb_con::mbox_tag(&msg);
     let mut log = EarlyLog::new();
     log.push("mbox get_clk9_rate ok=");
     log.dec(if ok { 1 } else { 0 });
-    log.push(" code=0x");
-    log.hex8(code);
     log.push(" hz=");
     log.dec(val as u64);
     log.save();
+
+    // If clk9 rate is 0, try setting it. Per Linux vc4_hdmi, pixel clock should
+    // match the mode. Try 163 MHz (approximate pixel clock for 1824x984@60Hz).
+    // Per Linux drivers/gpu/drm/vc4/vc4_hdmi.c vc4_hdmi_encoder_compute_clock(),
+    // the pixel clock is derived from the mode and set via SET_CLOCK_RATE.
+    if ok && val == 0 {
+        let target_hz = 163_000_000u32; // ~163 MHz for 1824x984@60Hz
+        let msg = crate::fb_con::msg_set_clock_rate(crate::fb_con::CLOCK_PIXEL, target_hz, 1);
+        let (set_ok, _set_code, rate_set) = crate::fb_con::mbox_tag(&msg);
+        let mut log = EarlyLog::new();
+        log.push("mbox set_clk9_rate tgt=");
+        log.dec(target_hz as u64);
+        log.push(" ok=");
+        log.dec(if set_ok { 1 } else { 0 });
+        log.push(" hz=");
+        log.dec(rate_set as u64);
+        log.save();
+    }
 
     // GET_CLOCK_STATE for clock 14 (PIXEL_BVB)
     let msg = crate::fb_con::msg_get_clock_state(crate::fb_con::CLOCK_PIXEL_BVB);
