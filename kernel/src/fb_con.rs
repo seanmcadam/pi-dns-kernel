@@ -83,11 +83,19 @@ const TAG_BLANK: u32 = 0x0004_0002;
 const TAG_NOTIFY_REBOOT: u32 = 0x0003_0048;
 /// New power-domain interface. Value is the firmware domain, then on/off.
 const TAG_SET_DOMAIN: u32 = 0x0003_8030;
+const TAG_GET_DOMAIN: u32 = 0x0003_0030;
 /// Firmware domain for HDMI. The device-tree index is 5; the mailbox
 /// index is one higher. Legacy `SET_POWER_STATE` id 5 is I2C1.
 const DOM_HDMI: u32 = 6;
 /// Firmware domain for the HVS video scaler. The device-tree index is 3.
 const DOM_SCALER: u32 = 4;
+/// Clock state/rate tags for mailbox clock control.
+const TAG_GET_CLOCK_STATE: u32 = 0x0003_0001;
+const TAG_SET_CLOCK_STATE: u32 = 0x0003_8001;
+const TAG_GET_CLOCK_RATE: u32 = 0x0003_0002;
+/// Clock IDs: 9 is PIXEL, 14 is PIXEL_BVB (from Linux/firmware docs).
+const CLK_PIXEL: u32 = 9;
+const CLK_PIXEL_BVB: u32 = 14;
 
 /// `/status` codes. 0 none, 1 up, 2 fallback mode, 3 released for reset.
 const HDMI_NONE: u32 = 0;
@@ -1035,8 +1043,8 @@ fn push_dec_u(buf: &mut [u8], n: &mut usize, value: u32) {
 
 /// Tell the firmware a restart is coming. IRQs stay unmasked. The
 /// register dump is stored for `HDMISHUT.TXT` before any optional HDMI
-/// write. The default path matches Linux: `NOTIFY_REBOOT` and then the
-/// watchdog, with no PHY, DVP, blank, or power-domain write.
+/// write. The default path now includes clean HDMI shutdown (blank, release,
+/// clock-stop, PHY power-down) before NOTIFY_REBOOT and the watchdog.
 /// `display.hdmi_reset` `1` keeps the extra shutdown for an A/B test.
 pub fn prepare_reboot() {
     report_shut("hdmi shut start", true);
@@ -1049,6 +1057,11 @@ pub fn prepare_reboot() {
     let prior = format_snap(&snap);
     set_shut(prior.text());
     store_shut(prior.text());
+
+    // Clean HDMI shutdown: blank, release, clock-stop, PHY power-down
+    // Must never block or hang reboot (bounded timeouts in each step)
+    crate::hdmi_hw::clean_shutdown_before_reboot();
+
     log_display_mbox();
     let start = crate::timer::get_ticks();
     let budget = crate::timer::frequency().max(1);
@@ -1374,6 +1387,83 @@ fn domain_msg(tag: u32, id: u32, on: u32) -> [u32; 8] {
     msg[5] = id;
     msg[6] = on;
     msg
+}
+
+fn get_domain_msg(id: u32) -> [u32; 7] {
+    let mut msg = [0u32; 7];
+    msg[0] = 28;
+    msg[2] = TAG_GET_DOMAIN;
+    msg[3] = 8;
+    msg[4] = 4;
+    msg[5] = id;
+    msg
+}
+
+fn clock_msg(tag: u32, id: u32, val: u32) -> [u32; 8] {
+    let mut msg = [0u32; 8];
+    msg[0] = 32;
+    msg[2] = tag;
+    msg[3] = 8;
+    msg[5] = id;
+    msg[6] = val;
+    msg
+}
+
+fn get_clock_msg(tag: u32, id: u32) -> [u32; 7] {
+    let mut msg = [0u32; 7];
+    msg[0] = 28;
+    msg[2] = tag;
+    msg[3] = 8;
+    msg[4] = 4;
+    msg[5] = id;
+    msg
+}
+
+/// Run a mailbox tag and return (success, response_code, value).
+/// Used by warm recovery to re-enable HDMI power and clocks.
+pub fn mbox_tag(template: &[u32]) -> (bool, u32, u32) {
+    crate::interrupts::with_irqs(|| run_tag(template))
+}
+
+/// Build GET_DOMAIN_STATE message for warm recovery.
+pub fn msg_get_domain(id: u32) -> [u32; 7] {
+    get_domain_msg(id)
+}
+
+/// Build SET_DOMAIN_STATE message for warm recovery.
+pub fn msg_set_domain(id: u32, on: u32) -> [u32; 8] {
+    domain_msg(TAG_SET_DOMAIN, id, on)
+}
+
+/// Build GET_CLOCK_STATE message for warm recovery.
+pub fn msg_get_clock_state(id: u32) -> [u32; 7] {
+    get_clock_msg(TAG_GET_CLOCK_STATE, id)
+}
+
+/// Build GET_CLOCK_RATE message for warm recovery.
+pub fn msg_get_clock_rate(id: u32) -> [u32; 7] {
+    get_clock_msg(TAG_GET_CLOCK_RATE, id)
+}
+
+/// Build SET_CLOCK_STATE message for warm recovery.
+pub fn msg_set_clock_state(id: u32, state: u32) -> [u32; 8] {
+    clock_msg(TAG_SET_CLOCK_STATE, id, state)
+}
+
+/// Clock ID constants for warm recovery.
+pub const CLOCK_PIXEL: u32 = CLK_PIXEL;
+pub const CLOCK_PIXEL_BVB: u32 = CLK_PIXEL_BVB;
+/// Domain ID constants for warm recovery.
+pub const DOMAIN_HDMI: u32 = DOM_HDMI;
+
+/// Build BLANK message for shutdown.
+pub fn msg_blank(state: u32) -> [u32; 7] {
+    blank_msg(state)
+}
+
+/// Build RELEASE message for shutdown.
+pub fn msg_release() -> [u32; 6] {
+    release_msg()
 }
 
 fn shut_step(start: u64, budget: u64, template: &[u32]) -> (bool, u32, u32) {
