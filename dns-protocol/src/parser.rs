@@ -1,7 +1,7 @@
 use crate::packet::*;
 
 #[cfg(not(feature = "std"))]
-use alloc::{string::String, vec::Vec};
+use alloc::{format, string::String, vec::Vec};
 
 #[derive(Debug)]
 pub enum ParseError {

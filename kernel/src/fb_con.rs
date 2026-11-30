@@ -37,9 +37,11 @@
 //! is kept. A missed size query is retried and then given up. It does
 //! not blank, program a mode, or reset the PHY, DVP, or a power domain.
 //!
-//! A soft reboot reads the same registers into `HDMISHUT.TXT`, sends
+//! A soft reboot reads the same registers into `HDMISHUT.TXT`, performs
+//! clean HDMI shutdown (blank, release, clock-stop, PHY power-down), sends
 //! `NOTIFY_REBOOT` (`0x00030048`, no payload), and arms the watchdog the
-//! way Linux does. No HDMI shutdown unless `display.hdmi_reset` is 1.
+//! way Linux does. The `display.hdmi_reset` `1` path adds per-port reset
+//! and firmware domain power-on after the clean shutdown.
 //! Halt and panic do not reboot. None of this runs on virt or Pi 5.
 //!
 //! The firmware message log is copied here, before the allocator, into a
@@ -1059,8 +1061,10 @@ pub fn prepare_reboot() {
     store_shut(prior.text());
 
     // Clean HDMI shutdown: blank, release, clock-stop, PHY power-down
-    // Must never block or hang reboot (bounded timeouts in each step)
-    crate::hdmi_hw::clean_shutdown_before_reboot();
+    // Skip if hdmi_reset=1 (that path has its own explicit blank/release/domain sequence)
+    if !crate::config_manager::hdmi_reset() || crate::hdmi_hw::port_mask() == 0 {
+        crate::hdmi_hw::clean_shutdown_before_reboot();
+    }
 
     log_display_mbox();
     let start = crate::timer::get_ticks();
@@ -1389,12 +1393,12 @@ fn domain_msg(tag: u32, id: u32, on: u32) -> [u32; 8] {
     msg
 }
 
-fn get_domain_msg(id: u32) -> [u32; 7] {
-    let mut msg = [0u32; 7];
-    msg[0] = 28;
+fn get_domain_msg(id: u32) -> [u32; 8] {
+    let mut msg = [0u32; 8];
+    msg[0] = 32;
     msg[2] = TAG_GET_DOMAIN;
     msg[3] = 8;
-    msg[4] = 4;
+    msg[4] = 8;
     msg[5] = id;
     msg
 }
@@ -1409,12 +1413,12 @@ fn clock_msg(tag: u32, id: u32, val: u32) -> [u32; 8] {
     msg
 }
 
-fn get_clock_msg(tag: u32, id: u32) -> [u32; 7] {
-    let mut msg = [0u32; 7];
-    msg[0] = 28;
+fn get_clock_msg(tag: u32, id: u32) -> [u32; 8] {
+    let mut msg = [0u32; 8];
+    msg[0] = 32;
     msg[2] = tag;
     msg[3] = 8;
-    msg[4] = 4;
+    msg[4] = 8;
     msg[5] = id;
     msg
 }
@@ -1426,7 +1430,7 @@ pub fn mbox_tag(template: &[u32]) -> (bool, u32, u32) {
 }
 
 /// Build GET_DOMAIN_STATE message for warm recovery.
-pub fn msg_get_domain(id: u32) -> [u32; 7] {
+pub fn msg_get_domain(id: u32) -> [u32; 8] {
     get_domain_msg(id)
 }
 
@@ -1436,12 +1440,12 @@ pub fn msg_set_domain(id: u32, on: u32) -> [u32; 8] {
 }
 
 /// Build GET_CLOCK_STATE message for warm recovery.
-pub fn msg_get_clock_state(id: u32) -> [u32; 7] {
+pub fn msg_get_clock_state(id: u32) -> [u32; 8] {
     get_clock_msg(TAG_GET_CLOCK_STATE, id)
 }
 
 /// Build GET_CLOCK_RATE message for warm recovery.
-pub fn msg_get_clock_rate(id: u32) -> [u32; 7] {
+pub fn msg_get_clock_rate(id: u32) -> [u32; 8] {
     get_clock_msg(TAG_GET_CLOCK_RATE, id)
 }
 
