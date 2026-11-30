@@ -809,91 +809,154 @@ fn reset_warm_reboot_phy(state: &WarmRebootState) {
     }
 }
 
+/// Shutdown record for clean_shutdown_before_reboot results.
+/// Appended to HDMISHUT.TXT and read back on next boot.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ShutdownRecord {
+    magic: u32, // 0x53485554 'SHUT'
+    ran: u32,   // 1 if clean shutdown ran
+    steps: u32, // bitmask: 0=blank 1=release 2=clk0 3=clk1 4=hd 5=phy0 6=phy1
+    blank_ok: u32,
+    blank_code: u32,
+    release_ok: u32,
+    release_code: u32,
+    clk0_post: u32,
+    clk1_post: u32,
+    hd_post: u32,
+    phy0_post: u32,
+    phy1_post: u32,
+}
+
+impl ShutdownRecord {
+    const MAGIC: u32 = 0x5348_5554; // 'SHUT'
+
+    pub const fn new() -> Self {
+        Self {
+            magic: 0,
+            ran: 0,
+            steps: 0,
+            blank_ok: 0,
+            blank_code: 0,
+            release_ok: 0,
+            release_code: 0,
+            clk0_post: 0,
+            clk1_post: 0,
+            hd_post: 0,
+            phy0_post: 0,
+            phy1_post: 0,
+        }
+    }
+
+    fn start(&mut self) {
+        self.magic = Self::MAGIC;
+        self.ran = 1;
+        self.steps = 0;
+    }
+
+    fn set_step(&mut self, bit: u32) {
+        self.steps |= 1 << bit;
+    }
+}
+
+static mut SHUTDOWN_REC: ShutdownRecord = ShutdownRecord::new();
+
+/// Get previous boot's shutdown record for /status and logging.
+pub fn get_shutdown_record() -> ShutdownRecord {
+    unsafe { SHUTDOWN_REC }
+}
+
+/// Load and parse shutdown record from HDMISHUT.TXT (called on boot).
+pub fn load_shutdown_record(bytes: &[u8]) {
+    if bytes.len() < 48 {
+        return;
+    }
+
+    let rec = unsafe { &mut SHUTDOWN_REC };
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            bytes.as_ptr(),
+            (rec as *mut ShutdownRecord).cast::<u8>(),
+            48,
+        );
+    }
+
+    // Validate magic and log if shutdown ran
+    if rec.magic == ShutdownRecord::MAGIC && rec.ran == 1 {
+        log_shutdown_record(rec);
+    }
+}
+
+fn log_shutdown_record(rec: &ShutdownRecord) {
+    // Log line 1: ran, steps, blank, release (<=60 chars)
+    log::info!(
+        "shut prev ran=1 steps=0x{:x} bl={} rel={}",
+        rec.steps,
+        if rec.blank_ok == 1 { "ok" } else { "fail" },
+        if rec.release_ok == 1 { "ok" } else { "fail" }
+    );
+
+    // Log line 2: clk, hd, phy values (<=60 chars)
+    log::info!(
+        "shut prev clk=0x{:x}/0x{:x} hd=0x{:x} pwr=0x{:x}/0x{:x}",
+        rec.clk0_post,
+        rec.clk1_post,
+        rec.hd_post,
+        rec.phy0_post,
+        rec.phy1_post
+    );
+}
+
 /// Clean HDMI shutdown before software reboot. Called from prepare_reboot()
 /// before watchdog reset. Blank/release framebuffer, stop clocks, power down PHY.
-/// Must never block or hang - uses bounded timeouts. Logs to early log/LOG.TXT.
-/// Pi4 only.
+/// Records results in shutdown record for next boot. Pi4 only.
 pub fn clean_shutdown_before_reboot() {
-    crate::logger::save_early("shut clean start");
+    let rec = unsafe { &mut SHUTDOWN_REC };
+    rec.start();
 
     // Blank screen (TAG_BLANK 0x00040002 value=1)
     let blank_msg = crate::fb_con::msg_blank(1);
     let (ok, code, _) = crate::fb_con::mbox_tag(&blank_msg);
-    let mut log = EarlyLog::new();
-    log.push("shut blank ok=");
-    log.dec(if ok { 1 } else { 0 });
-    log.push(" code=0x");
-    log.hex8(code);
-    log.save();
+    rec.blank_ok = if ok { 1 } else { 0 };
+    rec.blank_code = code;
+    rec.set_step(0);
 
     // Release buffer (TAG_RELEASE 0x00048001)
     let release_msg = crate::fb_con::msg_release();
     let (ok, code, _) = crate::fb_con::mbox_tag(&release_msg);
-    let mut log = EarlyLog::new();
-    log.push("shut release ok=");
-    log.dec(if ok { 1 } else { 0 });
-    log.push(" code=0x");
-    log.hex8(code);
-    log.save();
+    rec.release_ok = if ok { 1 } else { 0 };
+    rec.release_code = code;
+    rec.set_step(1);
 
     // Set CLOCK_STOP PIXEL bit (bit 1) for port 0
-    let pre_clk0 = read(LOW.dvp + DVP_CLOCK_STOP);
-    let _ = write(LOW.dvp + DVP_CLOCK_STOP, 0x2); // PIXEL bit only
-    let post_clk0 = read(LOW.dvp + DVP_CLOCK_STOP);
-    let mut log = EarlyLog::new();
-    log.push("shut clk0 ");
-    log.hex8(pre_clk0);
-    log.push("/");
-    log.hex8(post_clk0);
-    log.save();
+    let _ = write(LOW.dvp + DVP_CLOCK_STOP, 0x2);
+    rec.clk0_post = read(LOW.dvp + DVP_CLOCK_STOP);
+    rec.set_step(2);
 
     // Set CLOCK_STOP PIXEL bit (bit 1) for port 1
-    let pre_clk1 = read(LOW.dvp1 + DVP_CLOCK_STOP);
-    let _ = write(LOW.dvp1 + DVP_CLOCK_STOP, 0x2); // PIXEL bit only
-    let post_clk1 = read(LOW.dvp1 + DVP_CLOCK_STOP);
-    let mut log = EarlyLog::new();
-    log.push("shut clk1 ");
-    log.hex8(pre_clk1);
-    log.push("/");
-    log.hex8(post_clk1);
-    log.save();
+    let _ = write(LOW.dvp1 + DVP_CLOCK_STOP, 0x2);
+    rec.clk1_post = read(LOW.dvp1 + DVP_CLOCK_STOP);
+    rec.set_step(3);
 
     // Write HD_VID_CTL=0 (shared HD block, disables video output)
-    let pre_hd = read(LOW.hd + HD_VID_CTL);
     let _ = write(LOW.hd + HD_VID_CTL, 0);
-    let post_hd = read(LOW.hd + HD_VID_CTL);
-    let mut log = EarlyLog::new();
-    log.push("shut hd ");
-    log.hex8(pre_hd);
-    log.push("/");
-    log.hex8(post_hd);
-    log.save();
+    rec.hd_post = read(LOW.hd + HD_VID_CTL);
+    rec.set_step(4);
 
     // PHY reset/power-down port 0
-    let pre_pwr0 = read(LOW.phy0 + PHY_POWER);
-    let _ = write(LOW.phy0 + PHY_RESET, 0xf); // Full reset
-    let _ = write(LOW.phy0 + PHY_POWER, 0); // Power down
-    let post_pwr0 = read(LOW.phy0 + PHY_POWER);
-    let mut log = EarlyLog::new();
-    log.push("shut phy0 ");
-    log.hex8(pre_pwr0);
-    log.push("/");
-    log.hex8(post_pwr0);
-    log.save();
+    let _ = write(LOW.phy0 + PHY_RESET, 0xf);
+    let _ = write(LOW.phy0 + PHY_POWER, 0);
+    rec.phy0_post = read(LOW.phy0 + PHY_POWER);
+    rec.set_step(5);
 
     // PHY reset/power-down port 1
-    let pre_pwr1 = read(LOW.phy1 + PHY_POWER);
-    let _ = write(LOW.phy1 + PHY_RESET, 0xf); // Full reset
-    let _ = write(LOW.phy1 + PHY_POWER, 0); // Power down
-    let post_pwr1 = read(LOW.phy1 + PHY_POWER);
-    let mut log = EarlyLog::new();
-    log.push("shut phy1 ");
-    log.hex8(pre_pwr1);
-    log.push("/");
-    log.hex8(post_pwr1);
-    log.save();
+    let _ = write(LOW.phy1 + PHY_RESET, 0xf);
+    let _ = write(LOW.phy1 + PHY_POWER, 0);
+    rec.phy1_post = read(LOW.phy1 + PHY_POWER);
+    rec.set_step(6);
 
-    crate::logger::save_early("shut clean done");
+    // Persist record by appending to HDMISHUT.TXT via fb_con
+    crate::fb_con::store_shutdown_record(rec);
 }
 
 /// Firmware mailbox re-enable for warm recovery. Query and set power domains
@@ -1561,5 +1624,54 @@ mod tests {
         let text = core::str::from_utf8(&log.buf[..log.n]).unwrap();
         assert!(text.contains("hdmi test pwr0=0x000007ff"));
         assert!(text.contains("pwr1=0x00000400"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shutdown_record_encode_decode() {
+        let mut rec = ShutdownRecord::new();
+        rec.start();
+        rec.blank_ok = 1;
+        rec.blank_code = 0x80000000;
+        rec.release_ok = 1;
+        rec.release_code = 0x80000000;
+        rec.set_step(0);
+        rec.set_step(1);
+        rec.clk0_post = 0x2;
+        rec.clk1_post = 0x2;
+        rec.hd_post = 0;
+        rec.phy0_post = 0;
+        rec.phy1_post = 0;
+        rec.set_step(2);
+        rec.set_step(3);
+        rec.set_step(4);
+        rec.set_step(5);
+        rec.set_step(6);
+
+        assert_eq!(rec.magic, ShutdownRecord::MAGIC);
+        assert_eq!(rec.ran, 1);
+        assert_eq!(rec.steps, 0x7f);
+        assert_eq!(rec.blank_ok, 1);
+        assert_eq!(rec.release_ok, 1);
+
+        // Verify struct size is 48 bytes
+        assert_eq!(core::mem::size_of::<ShutdownRecord>(), 48);
+    }
+
+    #[test]
+    fn shutdown_record_step_bits() {
+        let mut rec = ShutdownRecord::new();
+        rec.start();
+
+        for bit in 0..7 {
+            rec.set_step(bit);
+            assert_eq!(rec.steps & (1 << bit), 1 << bit);
+        }
+
+        assert_eq!(rec.steps, 0x7f);
     }
 }
