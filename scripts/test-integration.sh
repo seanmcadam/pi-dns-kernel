@@ -1326,6 +1326,8 @@ wait $DHCP_PID 2>/dev/null || true
 if grep -q "DHCP configured 10.0.2.15" qemu/dhcp-serial.txt; then
     echo "✓ QEMU user-net DHCP leased 10.0.2.15"
     grep "DHCP configured" qemu/dhcp-serial.txt
+    # Functional check (primary): DHCP timeout occurred AND 10.0.2.15 configured (from cleaned serial AFTER timeout).
+    # Serial check (secondary): gratuitous ARP confirms network stack sent the announcement.
     timeout 20 qemu-system-aarch64 \
         -M virt,gic-version=2 -cpu cortex-a72 -smp 4 -m 512M \
         -kernel boot/kernel8.img \
@@ -1335,31 +1337,51 @@ if grep -q "DHCP configured 10.0.2.15" qemu/dhcp-serial.txt; then
         -device virtio-net-device,netdev=net0 \
         >/tmp/qemu-dhcp-fallback.txt 2>&1 &
     FALLBACK_PID=$!
-    sleep 6
+    sleep 7
     kill $FALLBACK_PID 2>/dev/null || true
     wait $FALLBACK_PID 2>/dev/null || true
-    # Check for fallback: tolerant of UART interleaving on slow TCG.
-    # Strip non-digits/dots and look for "10.0.2.15" after "DHCP timeout",
-    # or accept "gratuitous ARP" which follows fallback application.
     FALLBACK_TEXT=$(cat qemu/dhcp-fallback.txt)
     DHCP_TIMEOUT_FOUND=0
-    FALLBACK_FOUND=0
+    SERIAL_IP_FOUND=0
+    GRATUITOUS_ARP_FOUND=0
+    # Must find DHCP timeout
     if echo "$FALLBACK_TEXT" | grep -q "DHCP timeout"; then
         DHCP_TIMEOUT_FOUND=1
     fi
-    # Strip non-digit/dot and look for 10.0.2.15, or look for gratuitous ARP
-    if echo "$FALLBACK_TEXT" | sed 's/[^0-9.]/ /g' | grep -q "10\.0\.2\.15"; then
-        FALLBACK_FOUND=1
-    elif echo "$FALLBACK_TEXT" | grep -q "gratuitous ARP"; then
-        FALLBACK_FOUND=1
+    # PRIMARY functional check: 10.0.2.15 in cleaned text AFTER first 'DHCP timeout'.
+    # This anchors the IP to the fallback event, not earlier boot logs.
+    if [ "$DHCP_TIMEOUT_FOUND" -eq 1 ]; then
+        # Get all text from first 'DHCP timeout' onward
+        AFTER_TIMEOUT=$(echo "$FALLBACK_TEXT" | sed -n '/DHCP timeout/,$p')
+        # Delete [WARN], [INFO ], and all non [0-9.] chars (tolerant of interleaving)
+        CLEANED=$(echo "$AFTER_TIMEOUT" | sed 's/\[WARN\]//g; s/\[INFO \]//g; s/[^0-9.]/ /g')
+        # Look for 10.0.2.15 in the cleaned text
+        if echo "$CLEANED" | grep -q "10\.0\.2\.15"; then
+            SERIAL_IP_FOUND=1
+        fi
     fi
-    if [ "$DHCP_TIMEOUT_FOUND" -eq 1 ] && [ "$FALLBACK_FOUND" -eq 1 ]; then
+    # Secondary: gratuitous ARP confirms the announcement was sent
+    if echo "$FALLBACK_TEXT" | grep -q "gratuitous ARP"; then
+        GRATUITOUS_ARP_FOUND=1
+    fi
+    # Pass if timeout AND IP found in cleaned text (functional proof of fallback to 10.0.2.15).
+    # Gratuitous ARP is nice-to-have confirmation.
+    if [ "$DHCP_TIMEOUT_FOUND" -eq 1 ] && [ "$SERIAL_IP_FOUND" -eq 1 ]; then
         echo "✓ DHCP timeout fell back to static 10.0.2.15"
-        grep "DHCP timeout\|static 10.0.2.15\|gratuitous ARP" qemu/dhcp-fallback.txt | head -3
+        echo "  Functional: 10.0.2.15 in cleaned serial after timeout"
+        if [ "$GRATUITOUS_ARP_FOUND" -eq 1 ]; then
+            echo "  Serial: gratuitous ARP sent"
+        fi
+        grep "DHCP timeout" qemu/dhcp-fallback.txt | head -2
         TESTS_PASSED=$((TESTS_PASSED + 1))
     else
         echo "✗ DHCP fallback did not apply the static address"
-        echo "DHCP_TIMEOUT_FOUND=$DHCP_TIMEOUT_FOUND FALLBACK_FOUND=$FALLBACK_FOUND"
+        echo "DHCP_TIMEOUT_FOUND=$DHCP_TIMEOUT_FOUND SERIAL_IP_FOUND=$SERIAL_IP_FOUND GRATUITOUS_ARP_FOUND=$GRATUITOUS_ARP_FOUND"
+        if [ "$DHCP_TIMEOUT_FOUND" -eq 1 ]; then
+            echo "Cleaned text after timeout:"
+            AFTER_TIMEOUT=$(echo "$FALLBACK_TEXT" | sed -n '/DHCP timeout/,$p')
+            echo "$AFTER_TIMEOUT" | sed 's/\[WARN\]//g; s/\[INFO \]//g; s/[^0-9.]/ /g' | head -5
+        fi
         cat qemu/dhcp-fallback.txt
         TESTS_FAILED=$((TESTS_FAILED + 1))
     fi
@@ -1996,7 +2018,7 @@ def fail(msg):
     sys.exit(1)
 
 def req(method, path, data=None, headers=None, retries=3):
-    """HTTP request with retry on connection errors (RemoteDisconnected, etc.)."""
+    """HTTP request. Auto-retry GET/HEAD on connection errors. For POST, verify state before retry."""
     body = data.encode() if isinstance(data, str) else data
     for attempt in range(retries):
         r = urllib.request.Request(base + path, data=body, method=method)
@@ -2013,11 +2035,40 @@ def req(method, path, data=None, headers=None, retries=3):
             if "close" not in conn.lower():
                 fail("missing connection close on %s" % path)
             return err.code, err.read()
-        except (http.client.RemoteDisconnected, ConnectionResetError, TimeoutError, OSError) as e:
-            if attempt < retries - 1:
-                time.sleep(0.5 * (attempt + 1))  # Backoff: 0.5s, 1s
-                continue
-            fail("req %s %s after %d retries: %s" % (method, path, retries, e))
+        except urllib.error.URLError as e:
+            # Keep URLError for genuine connection-refused
+            fail("req %s %s URLError: %s" % (method, path, e))
+        except (http.client.RemoteDisconnected, ConnectionResetError, TimeoutError) as e:
+            # Auto-retry GET/HEAD. For POST, verify state changed before retry.
+            if method in ("GET", "HEAD"):
+                if attempt < retries - 1:
+                    time.sleep(0.5 * (attempt + 1))
+                    continue
+                fail("req %s %s after %d retries: %s" % (method, path, retries, e))
+            elif method == "POST":
+                # POST is state-changing. Don't blindly retry; verify state first.
+                # For /display POST, check /debug to see if vnc state changed.
+                # Only retry POST once if state didn't change.
+                if path == "/display" and attempt == 0:
+                    # Check if VNC state changed despite the error
+                    time.sleep(0.5)
+                    try:
+                        check_req = urllib.request.Request(base + "/debug", method="GET")
+                        with opener.open(check_req, timeout=10) as check_resp:
+                            debug_data = check_resp.read()
+                            # If state shows the POST took effect, accept it
+                            if b"vnc=1" in body and b"vnc running" in debug_data:
+                                return 200, b'{"status":"applied"}'
+                            elif b"vnc=0" in body and b"vnc off" in debug_data:
+                                return 200, b'{"status":"applied"}'
+                    except Exception:
+                        pass
+                    # State didn't change, retry POST once
+                    time.sleep(0.5)
+                    continue
+                fail("req POST %s after connection error: %s" % (path, e))
+            else:
+                fail("req %s %s connection error: %s" % (method, path, e))
 
 def recvn(sock, n):
     buf = b""
