@@ -103,6 +103,39 @@ impl ShutdownRecord {
     }
 }
 
+/// Classification result for shutdown record buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordClassification {
+    None,     // Magic is 0 (invalidated/zeroed record)
+    Short,    // Buffer < 48 bytes
+    BadMagic, // Magic is nonzero but not SHUT
+    Valid,    // Valid record with correct magic
+}
+
+/// Classify a shutdown record buffer without full decode.
+/// Returns classification and optional decoded record.
+pub fn classify_record(buf: &[u8]) -> (RecordClassification, Option<ShutdownRecord>) {
+    if buf.len() < 48 {
+        return (RecordClassification::Short, None);
+    }
+
+    let magic = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+
+    if magic == 0 {
+        return (RecordClassification::None, None);
+    }
+
+    if magic != ShutdownRecord::MAGIC {
+        return (RecordClassification::BadMagic, None);
+    }
+
+    // Valid magic, decode the full record
+    match ShutdownRecord::decode(buf) {
+        Some(rec) => (RecordClassification::Valid, Some(rec)),
+        None => (RecordClassification::BadMagic, None), // Shouldn't happen if magic is correct
+    }
+}
+
 /// Clock rate decision: whether to set a new rate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClockRateDecision {
@@ -226,6 +259,54 @@ mod tests {
         // Zeroed/invalidated record should decode as None (magic==0)
         let buf = [0u8; 48];
         assert!(ShutdownRecord::decode(&buf).is_none());
+    }
+
+    #[test]
+    fn classify_zeroed_48_bytes_as_none() {
+        let buf = [0u8; 48];
+        let (classification, rec) = classify_record(&buf);
+        assert_eq!(classification, RecordClassification::None);
+        assert!(rec.is_none());
+    }
+
+    #[test]
+    fn classify_zeroed_60_bytes_as_none() {
+        let buf = [0u8; 60];
+        let (classification, rec) = classify_record(&buf);
+        assert_eq!(classification, RecordClassification::None);
+        assert!(rec.is_none());
+    }
+
+    #[test]
+    fn classify_garbage_magic_as_badmagic() {
+        let mut buf = [0u8; 48];
+        buf[0..4].copy_from_slice(&0x12345678u32.to_le_bytes());
+        let (classification, rec) = classify_record(&buf);
+        assert_eq!(classification, RecordClassification::BadMagic);
+        assert!(rec.is_none());
+    }
+
+    #[test]
+    fn classify_short_buffer_as_short() {
+        let buf = [0u8; 47];
+        let (classification, rec) = classify_record(&buf);
+        assert_eq!(classification, RecordClassification::Short);
+        assert!(rec.is_none());
+    }
+
+    #[test]
+    fn classify_valid_buffer_as_valid() {
+        let mut rec = ShutdownRecord::new();
+        rec.start();
+        rec.blank_ok = 1;
+        rec.release_ok = 1;
+        let buf = rec.encode();
+        let (classification, rec_opt) = classify_record(&buf);
+        assert_eq!(classification, RecordClassification::Valid);
+        assert!(rec_opt.is_some());
+        let decoded = rec_opt.unwrap();
+        assert_eq!(decoded.magic, ShutdownRecord::MAGIC);
+        assert_eq!(decoded.ran, 1);
     }
 
     #[test]

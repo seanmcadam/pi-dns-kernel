@@ -861,22 +861,18 @@ pub fn load_shutdown_record() {
         return;
     };
 
-    if n < 48 {
-        unsafe {
-            PREV_SHUTDOWN_STATUS = ShutdownRecordStatus::Short;
-        }
-        return;
-    }
-
-    let Some(rec) = hdmi_record::ShutdownRecord::decode(&buf[..n]) else {
-        unsafe {
-            PREV_SHUTDOWN_STATUS = ShutdownRecordStatus::BadMagic;
-        }
-        return;
-    };
+    // Classify the record to distinguish none (magic==0) from badmagic
+    let (classification, rec_opt) = hdmi_record::classify_record(&buf[..n]);
 
     unsafe {
-        PREV_SHUTDOWN_STATUS = ShutdownRecordStatus::Valid(rec);
+        PREV_SHUTDOWN_STATUS = match classification {
+            hdmi_record::RecordClassification::None => ShutdownRecordStatus::None,
+            hdmi_record::RecordClassification::Short => ShutdownRecordStatus::Short,
+            hdmi_record::RecordClassification::BadMagic => ShutdownRecordStatus::BadMagic,
+            hdmi_record::RecordClassification::Valid => {
+                ShutdownRecordStatus::Valid(rec_opt.unwrap())
+            }
+        };
     }
 }
 
