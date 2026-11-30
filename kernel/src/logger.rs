@@ -17,7 +17,8 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use log::{Level, LevelFilter, Metadata, Record};
 use spin::Mutex;
 
-const CAP: usize = 80;
+/// Raised from 80 to 160 to support long diagnostic lines (affects queue, UART, LOG.TXT)
+const CAP: usize = 160;
 const QLEN: usize = 128;
 
 struct Slot {
@@ -303,7 +304,8 @@ static LOGGER: Logger = Logger;
 /// in this path waits, and it does not take the log queue lock.
 
 const FAN_LINES: usize = 64;
-const FAN_CAP: usize = 96;
+/// Raised from 96 to 160 to support long diagnostic lines (affects telnet sticky fan)
+const FAN_CAP: usize = 160;
 
 struct FanSlot {
     seq: AtomicU64,
@@ -328,7 +330,7 @@ static FAN_HEAD: AtomicU64 = AtomicU64::new(0);
 /// once, in order, so they occupy the front of the telnet ring. After the
 /// ring wraps, a new reader still receives them before the live lines.
 const PREFACE_LINES: usize = 256;
-/// Increased from 80 to 160 to avoid truncating long hex address log lines (v0.2.11)
+/// Raised from 80 to 160 to support long diagnostic lines (affects early boot log)
 const PREFACE_CAP: usize = 160;
 const PREFACE_BIT: u64 = 1 << 63;
 

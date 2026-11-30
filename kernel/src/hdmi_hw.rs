@@ -141,8 +141,9 @@ const PHY_POWER_PORT1: u32 = 0x10;
 /// Linux VC4_HD_VID_CTL offset 0x0000 on shared HD block (not per-port HDMI core)
 const HD_VID_CTL: u64 = 0x00;
 /// Linux VC5_DVP_REG CLOCK_STOP offset 0xbc on per-port DVP block.
-/// Bit 1 is PIXEL clock, bit 0 is HSM/HDMI clock (not defined in Linux headers).
-/// Hardware shows pre=0x3 (both bits set). Linux vc5_hdmi_set_timings writes 0 (clear all).
+/// Bit 1 is PIXEL clock (Linux VC4_DVP_HT_CLOCK_STOP_PIXEL). Bit 0 is undefined in Linux;
+/// observed set after warm reboot. Hardware shows pre=0x3 (both bits set).
+/// Linux vc5_hdmi_set_timings writes 0 (clear all).
 const DVP_CLOCK_STOP: u64 = 0xbc;
 
 const VID_CTL0: u64 = 0x44;
