@@ -328,7 +328,8 @@ static FAN_HEAD: AtomicU64 = AtomicU64::new(0);
 /// once, in order, so they occupy the front of the telnet ring. After the
 /// ring wraps, a new reader still receives them before the live lines.
 const PREFACE_LINES: usize = 256;
-const PREFACE_CAP: usize = 80;
+/// Increased from 80 to 160 to avoid truncating long hex address log lines (v0.2.11)
+const PREFACE_CAP: usize = 160;
 const PREFACE_BIT: u64 = 1 << 63;
 
 struct Preface {

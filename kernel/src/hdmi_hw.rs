@@ -140,10 +140,10 @@ const PHY_POWER_PORT1: u32 = 0x10;
 
 /// Linux VC4_HD_VID_CTL offset 0x0000 on shared HD block (not per-port HDMI core)
 const HD_VID_CTL: u64 = 0x00;
-/// Linux VC5_DVP_REG CLOCK_STOP offset 0xbc on per-port DVP block
+/// Linux VC5_DVP_REG CLOCK_STOP offset 0xbc on per-port DVP block.
+/// Bit 1 is PIXEL clock, bit 0 is HSM/HDMI clock (not defined in Linux headers).
+/// Hardware shows pre=0x3 (both bits set). Linux vc5_hdmi_set_timings writes 0 (clear all).
 const DVP_CLOCK_STOP: u64 = 0xbc;
-/// Linux VC4_DVP_HT_CLOCK_STOP_PIXEL = BIT(1) = 0x2 (not BIT(16))
-const DVP_HT_CLOCK_STOP_PIXEL: u32 = 1 << 1;
 
 const VID_CTL0: u64 = 0x44;
 const VID_CTL1: u64 = 0x48;
@@ -688,21 +688,24 @@ fn reset_warm_reboot_phy(state: &WarmRebootState) {
 
         // 1. Linux vc5_hdmi_reset: Write HD_VID_CTL = 0 (shared HD block, offset 0x0)
         let _ = write(LOW.hd + HD_VID_CTL, 0);
+        let readback_hd = read(LOW.hd + HD_VID_CTL);
         let mut log = EarlyLog::new();
         log.push("hdmi phy0 write hd_ctl@0x");
         log.hex16(LOW.hd + HD_VID_CTL);
-        log.push("=0x00000000");
+        log.push("=0x00000000 rb=0x");
+        log.hex8(readback_hd);
         log.save();
         wait_ms(2);
 
-        // 2. Linux vc5_hdmi_reset: Clear DVP CLOCK_STOP pixel bit (DVP+0xbc)
-        let new_clock_stop = pre_clock_stop & !DVP_HT_CLOCK_STOP_PIXEL;
-        let _ = write(LOW.dvp + DVP_CLOCK_STOP, new_clock_stop);
+        // 2. Linux vc5_hdmi_set_timings: Write CLOCK_STOP = 0 (clear all bits)
+        // Hardware pre=0x3 means bit 0 (HSM/HDMI clock) also stopped
+        let _ = write(LOW.dvp + DVP_CLOCK_STOP, 0);
+        let readback_clk = read(LOW.dvp + DVP_CLOCK_STOP);
         let mut log = EarlyLog::new();
         log.push("hdmi phy0 write dvp_clk_stop@0x");
         log.hex16(LOW.dvp + DVP_CLOCK_STOP);
-        log.push("=0x");
-        log.hex8(new_clock_stop);
+        log.push("=0x00000000 rb=0x");
+        log.hex8(readback_clk);
         log.save();
         wait_ms(2);
 
@@ -758,11 +761,17 @@ fn reset_warm_reboot_phy(state: &WarmRebootState) {
 
         // 8. Write observed cold power value (matches Linux POWERDOWN)
         let _ = write(LOW.phy0 + PHY_POWER, PHY_POWER_PORT0);
+        let readback_pwr = read(LOW.phy0 + PHY_POWER);
+        let readback_rst = read(LOW.phy0 + PHY_RESET);
         let mut log = EarlyLog::new();
         log.push("hdmi phy0 final: pwr@0x");
         log.hex16(LOW.phy0 + PHY_POWER);
         log.push("=0x");
         log.hex8(PHY_POWER_PORT0);
+        log.push(" rb_pwr=0x");
+        log.hex8(readback_pwr);
+        log.push(" rb_rst=0x");
+        log.hex8(readback_rst);
         log.save();
         wait_ms(5);
     }
@@ -788,14 +797,14 @@ fn reset_warm_reboot_phy(state: &WarmRebootState) {
 
         // 1. HD_VID_CTL already cleared by port0 (shared HD block)
 
-        // 2. Linux vc5_hdmi_reset: Clear DVP CLOCK_STOP pixel bit (DVP1+0xbc)
-        let new_clock_stop = pre_clock_stop & !DVP_HT_CLOCK_STOP_PIXEL;
-        let _ = write(LOW.dvp1 + DVP_CLOCK_STOP, new_clock_stop);
+        // 2. Linux vc5_hdmi_set_timings: Write CLOCK_STOP = 0 (clear all bits)
+        let _ = write(LOW.dvp1 + DVP_CLOCK_STOP, 0);
+        let readback_clk = read(LOW.dvp1 + DVP_CLOCK_STOP);
         let mut log = EarlyLog::new();
         log.push("hdmi phy1 write dvp_clk_stop@0x");
         log.hex16(LOW.dvp1 + DVP_CLOCK_STOP);
-        log.push("=0x");
-        log.hex8(new_clock_stop);
+        log.push("=0x00000000 rb=0x");
+        log.hex8(readback_clk);
         log.save();
         wait_ms(2);
 
@@ -851,11 +860,17 @@ fn reset_warm_reboot_phy(state: &WarmRebootState) {
 
         // 8. Write observed cold power value (0x10 for port1)
         let _ = write(LOW.phy1 + PHY_POWER, PHY_POWER_PORT1);
+        let readback_pwr = read(LOW.phy1 + PHY_POWER);
+        let readback_rst = read(LOW.phy1 + PHY_RESET);
         let mut log = EarlyLog::new();
         log.push("hdmi phy1 final: pwr@0x");
         log.hex16(LOW.phy1 + PHY_POWER);
         log.push("=0x");
         log.hex8(PHY_POWER_PORT1);
+        log.push(" rb_pwr=0x");
+        log.hex8(readback_pwr);
+        log.push(" rb_rst=0x");
+        log.hex8(readback_rst);
         log.save();
         wait_ms(5);
     }
