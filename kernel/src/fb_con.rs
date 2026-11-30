@@ -376,7 +376,7 @@ pub fn store_vclog_pre() {
 }
 
 /// Read `HDMISHUT.TXT` after the filesystem is mounted. A missing file
-/// leaves `hdmi_last_shut` as `none`. Parse shutdown record if present.
+/// leaves `hdmi_last_shut` as `none`.
 pub fn load_last_shut() {
     if !matches!(crate::fs::file_exists(SHUT_FILE), Ok(true)) {
         return;
@@ -385,13 +385,6 @@ pub fn load_last_shut() {
     let Ok(n) = crate::fs::read_named(SHUT_FILE, &mut raw) else {
         return;
     };
-
-    // Try to parse shutdown record from end of file (48 bytes)
-    if n >= 48 {
-        let rec_start = n - 48;
-        crate::hdmi_hw::load_shutdown_record(&raw[rec_start..n]);
-    }
-
     set_shut(core::str::from_utf8(&raw[..n]).unwrap_or(""));
 }
 
@@ -1762,30 +1755,6 @@ fn store_shut(text: &str) {
     );
 }
 
-/// Store shutdown record by appending binary to SHUT buffer and HDMISHUT.TXT.
-pub fn store_shutdown_record(rec: &crate::hdmi_hw::ShutdownRecord) {
-    // Append binary record (48 bytes) to existing SHUT text
-    let text_len = SHUT_LEN.load(Ordering::Acquire) as usize;
-    let rec_bytes = unsafe {
-        core::slice::from_raw_parts(
-            (rec as *const crate::hdmi_hw::ShutdownRecord).cast::<u8>(),
-            48,
-        )
-    };
-
-    if text_len + 48 <= SHUT_CAP {
-        unsafe {
-            let shut_ptr = addr_of_mut!(SHUT).cast::<u8>();
-            core::ptr::copy_nonoverlapping(rec_bytes.as_ptr(), shut_ptr.add(text_len), 48);
-        }
-
-        // Write combined text + binary to file
-        let total = text_len + 48;
-        let raw = unsafe { core::slice::from_raw_parts(addr_of!(SHUT).cast::<u8>(), total) };
-        let _ = crate::interrupts::with_irqs(|| crate::fs::write_named(SHUT_FILE, raw, false));
-    }
-}
-
 fn log_hw(label: &str, ports: &crate::hdmi_hw::Ports, draw: bool) {
     let mut line = Line::new();
     line.push(label);
@@ -3042,37 +3011,5 @@ fn write_dec(mut n: u32) {
     }
     if let Ok(text) = core::str::from_utf8(&buf[i..]) {
         crate::console::write_str(text);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn clock_hsm_rate_selection() {
-        let hsm_min = 120_000_000u32;
-
-        // Case 1: firmware max > 120 MHz -> use 120 MHz
-        let fw_max = 250_000_000u32;
-        let target = hsm_min.max(fw_max / 2).min(fw_max);
-        assert_eq!(target, 125_000_000);
-
-        // Case 2: firmware max = 0 -> use 120 MHz min
-        let fw_max = 0u32;
-        let target = if fw_max > 0 {
-            hsm_min.max(fw_max / 2).min(fw_max)
-        } else {
-            hsm_min
-        };
-        assert_eq!(target, 120_000_000);
-
-        // Case 3: firmware max < 120 MHz -> cap at max
-        let fw_max = 100_000_000u32;
-        let target = hsm_min.max(fw_max / 2).min(fw_max);
-        assert_eq!(target, 100_000_000);
-
-        // Case 4: firmware max exactly 120 MHz
-        let fw_max = 120_000_000u32;
-        let target = hsm_min.max(fw_max / 2).min(fw_max);
-        assert_eq!(target, 120_000_000);
     }
 }

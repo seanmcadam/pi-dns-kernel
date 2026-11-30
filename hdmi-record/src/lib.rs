@@ -1,0 +1,215 @@
+#![no_std]
+
+use core::option::Option::{None, Some};
+
+/// Shutdown record for clean_shutdown_before_reboot results.
+/// 48-byte binary structure written to HDMIREC.BIN.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShutdownRecord {
+    pub magic: u32, // 0x53485554 'SHUT'
+    pub ran: u32,   // 1 if clean shutdown ran
+    pub steps: u32, // bitmask: 0=blank 1=release 2=clk0 3=clk1 4=hd 5=phy0 6=phy1
+    pub blank_ok: u32,
+    pub blank_code: u32,
+    pub release_ok: u32,
+    pub release_code: u32,
+    pub clk0_post: u32,
+    pub clk1_post: u32,
+    pub hd_post: u32,
+    pub phy0_post: u32,
+    pub phy1_post: u32,
+}
+
+impl Default for ShutdownRecord {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ShutdownRecord {
+    pub const MAGIC: u32 = 0x5348_5554; // 'SHUT'
+
+    pub const fn new() -> Self {
+        Self {
+            magic: 0,
+            ran: 0,
+            steps: 0,
+            blank_ok: 0,
+            blank_code: 0,
+            release_ok: 0,
+            release_code: 0,
+            clk0_post: 0,
+            clk1_post: 0,
+            hd_post: 0,
+            phy0_post: 0,
+            phy1_post: 0,
+        }
+    }
+
+    pub fn start(&mut self) {
+        self.magic = Self::MAGIC;
+        self.ran = 1;
+        self.steps = 0;
+    }
+
+    pub fn set_step(&mut self, bit: u32) {
+        self.steps |= 1 << bit;
+    }
+
+    /// Encode to 48-byte buffer.
+    pub fn encode(&self) -> [u8; 48] {
+        let mut buf = [0u8; 48];
+        buf[0..4].copy_from_slice(&self.magic.to_le_bytes());
+        buf[4..8].copy_from_slice(&self.ran.to_le_bytes());
+        buf[8..12].copy_from_slice(&self.steps.to_le_bytes());
+        buf[12..16].copy_from_slice(&self.blank_ok.to_le_bytes());
+        buf[16..20].copy_from_slice(&self.blank_code.to_le_bytes());
+        buf[20..24].copy_from_slice(&self.release_ok.to_le_bytes());
+        buf[24..28].copy_from_slice(&self.release_code.to_le_bytes());
+        buf[28..32].copy_from_slice(&self.clk0_post.to_le_bytes());
+        buf[32..36].copy_from_slice(&self.clk1_post.to_le_bytes());
+        buf[36..40].copy_from_slice(&self.hd_post.to_le_bytes());
+        buf[40..44].copy_from_slice(&self.phy0_post.to_le_bytes());
+        buf[44..48].copy_from_slice(&self.phy1_post.to_le_bytes());
+        buf
+    }
+
+    /// Decode from 48-byte buffer. Returns None if buffer too short or invalid magic.
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        if buf.len() < 48 {
+            return None;
+        }
+        let rec = Self {
+            magic: u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
+            ran: u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]),
+            steps: u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
+            blank_ok: u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]),
+            blank_code: u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]),
+            release_ok: u32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]),
+            release_code: u32::from_le_bytes([buf[24], buf[25], buf[26], buf[27]]),
+            clk0_post: u32::from_le_bytes([buf[28], buf[29], buf[30], buf[31]]),
+            clk1_post: u32::from_le_bytes([buf[32], buf[33], buf[34], buf[35]]),
+            hd_post: u32::from_le_bytes([buf[36], buf[37], buf[38], buf[39]]),
+            phy0_post: u32::from_le_bytes([buf[40], buf[41], buf[42], buf[43]]),
+            phy1_post: u32::from_le_bytes([buf[44], buf[45], buf[46], buf[47]]),
+        };
+        if rec.magic != Self::MAGIC {
+            return None;
+        }
+        Some(rec)
+    }
+}
+
+/// Clock rate decision: whether to set a new rate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClockRateDecision {
+    NoChange,
+    SetRate(u32),
+}
+
+/// Decide HSM clock rate: if cur >= 120 MHz, leave alone; else set to 120 MHz capped at max.
+pub fn decide_hsm_clock_rate(current_hz: u32, max_hz: u32) -> ClockRateDecision {
+    const HSM_MIN: u32 = 120_000_000;
+
+    if current_hz >= HSM_MIN {
+        return ClockRateDecision::NoChange;
+    }
+
+    let target = if max_hz > 0 && max_hz < HSM_MIN {
+        max_hz
+    } else {
+        HSM_MIN
+    };
+
+    ClockRateDecision::SetRate(target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shutdown_record_encode_decode() {
+        let mut rec = ShutdownRecord::new();
+        rec.start();
+        rec.blank_ok = 1;
+        rec.blank_code = 0x80000000;
+        rec.release_ok = 1;
+        rec.release_code = 0x80000000;
+        rec.set_step(0);
+        rec.set_step(1);
+        rec.clk0_post = 0x2;
+        rec.clk1_post = 0x2;
+        rec.hd_post = 0;
+        rec.phy0_post = 0;
+        rec.phy1_post = 0;
+        rec.set_step(2);
+        rec.set_step(3);
+        rec.set_step(4);
+        rec.set_step(5);
+        rec.set_step(6);
+
+        assert_eq!(rec.magic, ShutdownRecord::MAGIC);
+        assert_eq!(rec.ran, 1);
+        assert_eq!(rec.steps, 0x7f);
+        assert_eq!(rec.blank_ok, 1);
+        assert_eq!(rec.release_ok, 1);
+
+        let buf = rec.encode();
+        assert_eq!(buf.len(), 48);
+
+        let decoded = ShutdownRecord::decode(&buf).unwrap();
+        assert_eq!(decoded, rec);
+    }
+
+    #[test]
+    fn shutdown_record_step_bits() {
+        let mut rec = ShutdownRecord::new();
+        rec.start();
+
+        for bit in 0..7 {
+            rec.set_step(bit);
+            assert_eq!(rec.steps & (1 << bit), 1 << bit);
+        }
+
+        assert_eq!(rec.steps, 0x7f);
+    }
+
+    #[test]
+    fn shutdown_record_bad_magic_rejected() {
+        let mut buf = [0u8; 48];
+        buf[0..4].copy_from_slice(&0x12345678u32.to_le_bytes());
+        assert!(ShutdownRecord::decode(&buf).is_none());
+    }
+
+    #[test]
+    fn shutdown_record_short_buffer_rejected() {
+        let buf = [0u8; 47];
+        assert!(ShutdownRecord::decode(&buf).is_none());
+    }
+
+    #[test]
+    fn clock_rate_cur_already_above_min() {
+        let decision = decide_hsm_clock_rate(163_000_000, 200_000_000);
+        assert_eq!(decision, ClockRateDecision::NoChange);
+    }
+
+    #[test]
+    fn clock_rate_cur_zero_max_zero() {
+        let decision = decide_hsm_clock_rate(0, 0);
+        assert_eq!(decision, ClockRateDecision::SetRate(120_000_000));
+    }
+
+    #[test]
+    fn clock_rate_cur_below_min_max_below_min() {
+        let decision = decide_hsm_clock_rate(50_000_000, 100_000_000);
+        assert_eq!(decision, ClockRateDecision::SetRate(100_000_000));
+    }
+
+    #[test]
+    fn clock_rate_cur_zero_max_above_min() {
+        let decision = decide_hsm_clock_rate(0, 200_000_000);
+        assert_eq!(decision, ClockRateDecision::SetRate(120_000_000));
+    }
+}

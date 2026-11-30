@@ -140,6 +140,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "hdmi-record"
+version = "0.1.0"
+
+[[package]]
 name = "heapless"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -207,6 +211,7 @@ dependencies = [
  "embedded-hal",
  "embedded-sdmmc",
  "fwupd",
+ "hdmi-record",
  "heapless",
  "kalloc",
  "log",

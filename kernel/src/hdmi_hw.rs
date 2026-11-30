@@ -809,94 +809,38 @@ fn reset_warm_reboot_phy(state: &WarmRebootState) {
     }
 }
 
-/// Shutdown record for clean_shutdown_before_reboot results.
-/// Appended to HDMISHUT.TXT and read back on next boot.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct ShutdownRecord {
-    magic: u32, // 0x53485554 'SHUT'
-    ran: u32,   // 1 if clean shutdown ran
-    steps: u32, // bitmask: 0=blank 1=release 2=clk0 3=clk1 4=hd 5=phy0 6=phy1
-    blank_ok: u32,
-    blank_code: u32,
-    release_ok: u32,
-    release_code: u32,
-    clk0_post: u32,
-    clk1_post: u32,
-    hd_post: u32,
-    phy0_post: u32,
-    phy1_post: u32,
-}
+/// Load and parse shutdown record from HDMIREC.BIN (called on boot).
+pub fn load_shutdown_record() {
+    const REC_FILE: &str = "HDMIREC.BIN";
 
-impl ShutdownRecord {
-    const MAGIC: u32 = 0x5348_5554; // 'SHUT'
-
-    pub const fn new() -> Self {
-        Self {
-            magic: 0,
-            ran: 0,
-            steps: 0,
-            blank_ok: 0,
-            blank_code: 0,
-            release_ok: 0,
-            release_code: 0,
-            clk0_post: 0,
-            clk1_post: 0,
-            hd_post: 0,
-            phy0_post: 0,
-            phy1_post: 0,
-        }
-    }
-
-    fn start(&mut self) {
-        self.magic = Self::MAGIC;
-        self.ran = 1;
-        self.steps = 0;
-    }
-
-    fn set_step(&mut self, bit: u32) {
-        self.steps |= 1 << bit;
-    }
-}
-
-static mut SHUTDOWN_REC: ShutdownRecord = ShutdownRecord::new();
-
-/// Get previous boot's shutdown record for /status and logging.
-pub fn get_shutdown_record() -> ShutdownRecord {
-    unsafe { SHUTDOWN_REC }
-}
-
-/// Load and parse shutdown record from HDMISHUT.TXT (called on boot).
-pub fn load_shutdown_record(bytes: &[u8]) {
-    if bytes.len() < 48 {
+    if !matches!(crate::fs::file_exists(REC_FILE), Ok(true)) {
+        log::info!("shut prev none");
         return;
     }
 
-    let rec = unsafe { &mut SHUTDOWN_REC };
-    unsafe {
-        core::ptr::copy_nonoverlapping(
-            bytes.as_ptr(),
-            (rec as *mut ShutdownRecord).cast::<u8>(),
-            48,
-        );
+    let mut buf = [0u8; 48];
+    let Ok(n) = crate::fs::read_named(REC_FILE, &mut buf) else {
+        log::info!("shut prev none");
+        return;
+    };
+
+    if n != 48 {
+        log::info!("shut prev none");
+        return;
     }
 
-    // Validate magic and log if shutdown ran
-    if rec.magic == ShutdownRecord::MAGIC && rec.ran == 1 {
-        log_shutdown_record(rec);
-    }
-}
+    let Some(rec) = hdmi_record::ShutdownRecord::decode(&buf) else {
+        log::info!("shut prev none");
+        return;
+    };
 
-fn log_shutdown_record(rec: &ShutdownRecord) {
-    // Log line 1: ran, steps, blank, release (<=60 chars)
+    // Log the record
     log::info!(
         "shut prev ran=1 steps=0x{:x} bl={} rel={}",
         rec.steps,
         if rec.blank_ok == 1 { "ok" } else { "fail" },
         if rec.release_ok == 1 { "ok" } else { "fail" }
     );
-
-    // Log line 2: clk, hd, phy values (<=60 chars)
     log::info!(
         "shut prev clk=0x{:x}/0x{:x} hd=0x{:x} pwr=0x{:x}/0x{:x}",
         rec.clk0_post,
@@ -905,13 +849,17 @@ fn log_shutdown_record(rec: &ShutdownRecord) {
         rec.phy0_post,
         rec.phy1_post
     );
+
+    // Invalidate the record so stale data isn't reported on later boots
+    let zeros = [0u8; 48];
+    let _ = crate::fs::write_named(REC_FILE, &zeros, false);
 }
 
 /// Clean HDMI shutdown before software reboot. Called from prepare_reboot()
 /// before watchdog reset. Blank/release framebuffer, stop clocks, power down PHY.
 /// Records results in shutdown record for next boot. Pi4 only.
 pub fn clean_shutdown_before_reboot() {
-    let rec = unsafe { &mut SHUTDOWN_REC };
+    let mut rec = hdmi_record::ShutdownRecord::new();
     rec.start();
 
     // Blank screen (TAG_BLANK 0x00040002 value=1)
@@ -955,8 +903,10 @@ pub fn clean_shutdown_before_reboot() {
     rec.phy1_post = read(LOW.phy1 + PHY_POWER);
     rec.set_step(6);
 
-    // Persist record by appending to HDMISHUT.TXT via fb_con
-    crate::fb_con::store_shutdown_record(rec);
+    // Write record to HDMIREC.BIN
+    const REC_FILE: &str = "HDMIREC.BIN";
+    let buf = rec.encode();
+    let _ = crate::fs::write_named(REC_FILE, &buf, false);
 }
 
 /// Firmware mailbox re-enable for warm recovery. Query and set power domains
@@ -993,77 +943,84 @@ fn mailbox_reenable_hdmi() {
     // Linux vc4_hdmi_runtime_resume sets HSM to min 120 MHz before register access.
     // GET_CLOCK_STATE for clock 13 (HSM)
     let msg = crate::fb_con::msg_get_clock_state(crate::fb_con::CLOCK_HSM);
-    let (ok, code, val) = crate::fb_con::mbox_tag(&msg);
+    let (state_ok, _state_code, state_val) = crate::fb_con::mbox_tag(&msg);
     let mut log = EarlyLog::new();
     log.push("mbox get_clk13_state ok=");
-    log.dec(if ok { 1 } else { 0 });
+    log.dec(if state_ok { 1 } else { 0 });
     log.push(" val=");
-    log.dec(val as u64);
+    log.dec(state_val as u64);
     log.save();
 
     // GET_CLOCK_RATE for clock 13 (HSM)
     let msg = crate::fb_con::msg_get_clock_rate(crate::fb_con::CLOCK_HSM);
-    let (ok, code, val) = crate::fb_con::mbox_tag(&msg);
+    let (rate_ok, _rate_code, cur_rate) = crate::fb_con::mbox_tag(&msg);
     let mut log = EarlyLog::new();
     log.push("mbox get_clk13_rate ok=");
-    log.dec(if ok { 1 } else { 0 });
+    log.dec(if rate_ok { 1 } else { 0 });
     log.push(" hz=");
-    log.dec(val as u64);
+    log.dec(cur_rate as u64);
     log.save();
 
     // GET_MAX_CLOCK_RATE for clock 13 (HSM)
     let msg = crate::fb_con::msg_get_max_clock_rate(crate::fb_con::CLOCK_HSM);
-    let (ok_max, code_max, max_rate) = crate::fb_con::mbox_tag(&msg);
+    let (max_ok, _max_code, max_rate) = crate::fb_con::mbox_tag(&msg);
     let mut log = EarlyLog::new();
     log.push("mbox get_clk13_max ok=");
-    log.dec(if ok_max { 1 } else { 0 });
+    log.dec(if max_ok { 1 } else { 0 });
     log.push(" hz=");
     log.dec(max_rate as u64);
     log.save();
 
-    // SET_CLOCK_STATE HSM=on if off
-    if ok && val == 0 {
+    // SET_CLOCK_STATE HSM=on if off (bit 0 clear or query failed)
+    if !state_ok || (state_val & 1) == 0 {
         let msg = crate::fb_con::msg_set_clock_state(crate::fb_con::CLOCK_HSM, 1);
-        let (ok2, code2, val2) = crate::fb_con::mbox_tag(&msg);
+        let (set_ok, _set_code, _set_val) = crate::fb_con::mbox_tag(&msg);
         let mut log = EarlyLog::new();
         log.push("mbox set_clk13=1 ok=");
-        log.dec(if ok2 { 1 } else { 0 });
+        log.dec(if set_ok { 1 } else { 0 });
         log.save();
     }
 
-    // SET_CLOCK_RATE HSM to max(120 MHz, firmware min), capped at max, skip_turbo=1
-    let hsm_min = 120_000_000u32; // 120 MHz per Linux HSM_MIN_CLOCK_FREQ
-    let target_rate = if ok_max && max_rate > 0 {
-        hsm_min.max(max_rate / 2).min(max_rate)
-    } else {
-        hsm_min
-    };
-    let msg = crate::fb_con::msg_set_clock_rate(crate::fb_con::CLOCK_HSM, target_rate, 1);
-    let (ok_set, code_set, rate_set) = crate::fb_con::mbox_tag(&msg);
-    let mut log = EarlyLog::new();
-    log.push("mbox set_clk13_rate ok=");
-    log.dec(if ok_set { 1 } else { 0 });
-    log.push(" hz=");
-    log.dec(rate_set as u64);
-    log.save();
+    // Decide rate: if cur >= 120 MHz, leave alone; else set to 120 MHz capped at max
+    let decision = hdmi_record::decide_hsm_clock_rate(cur_rate, max_rate);
+    match decision {
+        hdmi_record::ClockRateDecision::NoChange => {
+            let mut log = EarlyLog::new();
+            log.push("mbox clk13 keep cur=");
+            log.dec(cur_rate as u64);
+            log.save();
+        }
+        hdmi_record::ClockRateDecision::SetRate(target) => {
+            let msg = crate::fb_con::msg_set_clock_rate(crate::fb_con::CLOCK_HSM, target, 1);
+            let (set_ok, _set_code, rate_set) = crate::fb_con::mbox_tag(&msg);
+            let mut log = EarlyLog::new();
+            log.push("mbox set_clk13_rate tgt=");
+            log.dec(target as u64);
+            log.push(" ok=");
+            log.dec(if set_ok { 1 } else { 0 });
+            log.push(" hz=");
+            log.dec(rate_set as u64);
+            log.save();
+        }
+    }
 
     // Re-read HSM state and rate after setting
     let msg = crate::fb_con::msg_get_clock_state(crate::fb_con::CLOCK_HSM);
-    let (ok, code, val) = crate::fb_con::mbox_tag(&msg);
+    let (after_state_ok, _after_state_code, after_state_val) = crate::fb_con::mbox_tag(&msg);
     let mut log = EarlyLog::new();
     log.push("mbox clk13_state_after ok=");
-    log.dec(if ok { 1 } else { 0 });
+    log.dec(if after_state_ok { 1 } else { 0 });
     log.push(" val=");
-    log.dec(val as u64);
+    log.dec(after_state_val as u64);
     log.save();
 
     let msg = crate::fb_con::msg_get_clock_rate(crate::fb_con::CLOCK_HSM);
-    let (ok, code, val) = crate::fb_con::mbox_tag(&msg);
+    let (after_rate_ok, _after_rate_code, after_rate) = crate::fb_con::mbox_tag(&msg);
     let mut log = EarlyLog::new();
     log.push("mbox clk13_rate_after ok=");
-    log.dec(if ok { 1 } else { 0 });
+    log.dec(if after_rate_ok { 1 } else { 0 });
     log.push(" hz=");
-    log.dec(val as u64);
+    log.dec(after_rate as u64);
     log.save();
 
     // GET_CLOCK_STATE for clock 9 (PIXEL)
@@ -1516,13 +1473,9 @@ mod tests {
         let state = WarmRebootState {
             port0_bad: true,
             port1_bad: false,
-            pwr0: 0x7ff,
-            pwr1: 0x400,
         };
         assert!(state.port0_bad);
         assert!(!state.port1_bad);
-        assert_eq!(state.pwr0, 0x7ff);
-        assert_eq!(state.pwr1, 0x400);
     }
 
     #[test]
@@ -1531,13 +1484,9 @@ mod tests {
         let state = WarmRebootState {
             port0_bad: false,
             port1_bad: true,
-            pwr0: 0x400,
-            pwr1: 0x7ff,
         };
         assert!(!state.port0_bad);
         assert!(state.port1_bad);
-        assert_eq!(state.pwr0, 0x400);
-        assert_eq!(state.pwr1, 0x7ff);
     }
 
     #[test]
@@ -1546,8 +1495,6 @@ mod tests {
         let state = WarmRebootState {
             port0_bad: true,
             port1_bad: true,
-            pwr0: 0x7ff,
-            pwr1: 0x7ff,
         };
         assert!(state.port0_bad);
         assert!(state.port1_bad);
@@ -1559,8 +1506,6 @@ mod tests {
         let state = WarmRebootState {
             port0_bad: false,
             port1_bad: false,
-            pwr0: 0x400,
-            pwr1: 0x400,
         };
         assert!(!state.port0_bad);
         assert!(!state.port1_bad);
@@ -1624,54 +1569,5 @@ mod tests {
         let text = core::str::from_utf8(&log.buf[..log.n]).unwrap();
         assert!(text.contains("hdmi test pwr0=0x000007ff"));
         assert!(text.contains("pwr1=0x00000400"));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shutdown_record_encode_decode() {
-        let mut rec = ShutdownRecord::new();
-        rec.start();
-        rec.blank_ok = 1;
-        rec.blank_code = 0x80000000;
-        rec.release_ok = 1;
-        rec.release_code = 0x80000000;
-        rec.set_step(0);
-        rec.set_step(1);
-        rec.clk0_post = 0x2;
-        rec.clk1_post = 0x2;
-        rec.hd_post = 0;
-        rec.phy0_post = 0;
-        rec.phy1_post = 0;
-        rec.set_step(2);
-        rec.set_step(3);
-        rec.set_step(4);
-        rec.set_step(5);
-        rec.set_step(6);
-
-        assert_eq!(rec.magic, ShutdownRecord::MAGIC);
-        assert_eq!(rec.ran, 1);
-        assert_eq!(rec.steps, 0x7f);
-        assert_eq!(rec.blank_ok, 1);
-        assert_eq!(rec.release_ok, 1);
-
-        // Verify struct size is 48 bytes
-        assert_eq!(core::mem::size_of::<ShutdownRecord>(), 48);
-    }
-
-    #[test]
-    fn shutdown_record_step_bits() {
-        let mut rec = ShutdownRecord::new();
-        rec.start();
-
-        for bit in 0..7 {
-            rec.set_step(bit);
-            assert_eq!(rec.steps & (1 << bit), 1 << bit);
-        }
-
-        assert_eq!(rec.steps, 0x7f);
     }
 }

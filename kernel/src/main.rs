@@ -194,6 +194,8 @@ pub extern "C" fn kernel_main(entry_el: u64) -> ! {
     #[cfg(feature = "board-pi4")]
     fb_con::load_last_shut();
     #[cfg(feature = "board-pi4")]
+    hdmi_hw::load_shutdown_record();
+    #[cfg(feature = "board-pi4")]
     fb_con::store_vclog();
     boot::stage(boot_rec::STAGE_DISPLAY);
     fw::scrub();
