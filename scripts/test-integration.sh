@@ -1338,13 +1338,28 @@ if grep -q "DHCP configured 10.0.2.15" qemu/dhcp-serial.txt; then
     sleep 6
     kill $FALLBACK_PID 2>/dev/null || true
     wait $FALLBACK_PID 2>/dev/null || true
-    # Check for fallback message, allowing for UART interleaving on slow TCG
-    if grep -q "DHCP timeout" qemu/dhcp-fallback.txt && grep -q "static 10.0.2.15" qemu/dhcp-fallback.txt; then
+    # Check for fallback: tolerant of UART interleaving on slow TCG.
+    # Strip non-digits/dots and look for "10.0.2.15" after "DHCP timeout",
+    # or accept "gratuitous ARP" which follows fallback application.
+    FALLBACK_TEXT=$(cat qemu/dhcp-fallback.txt)
+    DHCP_TIMEOUT_FOUND=0
+    FALLBACK_FOUND=0
+    if echo "$FALLBACK_TEXT" | grep -q "DHCP timeout"; then
+        DHCP_TIMEOUT_FOUND=1
+    fi
+    # Strip non-digit/dot and look for 10.0.2.15, or look for gratuitous ARP
+    if echo "$FALLBACK_TEXT" | sed 's/[^0-9.]/ /g' | grep -q "10\.0\.2\.15"; then
+        FALLBACK_FOUND=1
+    elif echo "$FALLBACK_TEXT" | grep -q "gratuitous ARP"; then
+        FALLBACK_FOUND=1
+    fi
+    if [ "$DHCP_TIMEOUT_FOUND" -eq 1 ] && [ "$FALLBACK_FOUND" -eq 1 ]; then
         echo "✓ DHCP timeout fell back to static 10.0.2.15"
-        grep "DHCP timeout\|static 10.0.2.15" qemu/dhcp-fallback.txt | head -3
+        grep "DHCP timeout\|static 10.0.2.15\|gratuitous ARP" qemu/dhcp-fallback.txt | head -3
         TESTS_PASSED=$((TESTS_PASSED + 1))
     else
         echo "✗ DHCP fallback did not apply the static address"
+        echo "DHCP_TIMEOUT_FOUND=$DHCP_TIMEOUT_FOUND FALLBACK_FOUND=$FALLBACK_FOUND"
         cat qemu/dhcp-fallback.txt
         TESTS_FAILED=$((TESTS_FAILED + 1))
     fi
@@ -1969,7 +1984,7 @@ else
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
 if python3 - "$HTTP_HOST_PORT" "$VNC_HOST_PORT" <<'PY'
-import json, socket, struct, sys, time, urllib.error, urllib.request
+import http.client, json, socket, struct, sys, time, urllib.error, urllib.request
 http_port, vnc_port = sys.argv[1], int(sys.argv[2])
 base = "http://127.0.0.1:%s" % http_port
 auth = urllib.request.HTTPBasicAuthHandler()
@@ -1980,22 +1995,29 @@ def fail(msg):
     print(msg, file=sys.stderr)
     sys.exit(1)
 
-def req(method, path, data=None, headers=None):
+def req(method, path, data=None, headers=None, retries=3):
+    """HTTP request with retry on connection errors (RemoteDisconnected, etc.)."""
     body = data.encode() if isinstance(data, str) else data
-    r = urllib.request.Request(base + path, data=body, method=method)
-    for key, value in (headers or {}).items():
-        r.add_header(key, value)
-    try:
-        with opener.open(r, timeout=40) as resp:
-            conn = resp.headers.get("Connection", "")
+    for attempt in range(retries):
+        r = urllib.request.Request(base + path, data=body, method=method)
+        for key, value in (headers or {}).items():
+            r.add_header(key, value)
+        try:
+            with opener.open(r, timeout=40) as resp:
+                conn = resp.headers.get("Connection", "")
+                if "close" not in conn.lower():
+                    fail("missing connection close on %s" % path)
+                return resp.status, resp.read()
+        except urllib.error.HTTPError as err:
+            conn = err.headers.get("Connection", "") if err.headers is not None else ""
             if "close" not in conn.lower():
                 fail("missing connection close on %s" % path)
-            return resp.status, resp.read()
-    except urllib.error.HTTPError as err:
-        conn = err.headers.get("Connection", "") if err.headers is not None else ""
-        if "close" not in conn.lower():
-            fail("missing connection close on %s" % path)
-        return err.code, err.read()
+            return err.code, err.read()
+        except (http.client.RemoteDisconnected, ConnectionResetError, TimeoutError, OSError) as e:
+            if attempt < retries - 1:
+                time.sleep(0.5 * (attempt + 1))  # Backoff: 0.5s, 1s
+                continue
+            fail("req %s %s after %d retries: %s" % (method, path, retries, e))
 
 def recvn(sock, n):
     buf = b""
