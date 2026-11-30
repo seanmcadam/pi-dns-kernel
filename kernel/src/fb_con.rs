@@ -1063,9 +1063,17 @@ pub fn prepare_reboot() {
     let snap = crate::hdmi_hw::snapshot();
     log_bases(true);
     log_snap(&snap, true);
-    let prior = format_snap(&snap);
-    set_shut(prior.text());
-    store_shut(prior.text());
+
+    // Only update hdmi_last_shut if HDMI is currently up (port_mask != 0).
+    // Otherwise we'd clobber a good UP snapshot with stale down-state data.
+    let port_mask = crate::hdmi_hw::port_mask();
+    if hdmi_record::should_update_last_shut(port_mask) {
+        let prior = format_snap(&snap);
+        set_shut(prior.text());
+        store_shut(prior.text());
+    } else {
+        report_shut("hdmi shut skip (down)", false);
+    }
 
     // Clean HDMI shutdown: blank, release, clock-stop, PHY power-down
     // Skip if hdmi_reset=1 (that path has its own explicit blank/release/domain sequence)
