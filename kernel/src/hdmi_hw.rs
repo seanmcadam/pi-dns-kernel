@@ -814,57 +814,86 @@ fn reset_warm_reboot_phy(state: &WarmRebootState) {
 /// Must never block or hang - uses bounded timeouts. Logs to early log/LOG.TXT.
 /// Pi4 only.
 pub fn clean_shutdown_before_reboot() {
+    crate::logger::save_early("shut clean start");
+
     // Blank screen (TAG_BLANK 0x00040002 value=1)
     let blank_msg = crate::fb_con::msg_blank(1);
     let (ok, code, _) = crate::fb_con::mbox_tag(&blank_msg);
-    log::info!(
-        "shut blank ok={} code=0x{:08x}",
-        if ok { 1 } else { 0 },
-        code
-    );
+    let mut log = EarlyLog::new();
+    log.push("shut blank ok=");
+    log.dec(if ok { 1 } else { 0 });
+    log.push(" code=0x");
+    log.hex8(code);
+    log.save();
 
     // Release buffer (TAG_RELEASE 0x00048001)
     let release_msg = crate::fb_con::msg_release();
     let (ok, code, _) = crate::fb_con::mbox_tag(&release_msg);
-    log::info!(
-        "shut release ok={} code=0x{:08x}",
-        if ok { 1 } else { 0 },
-        code
-    );
+    let mut log = EarlyLog::new();
+    log.push("shut release ok=");
+    log.dec(if ok { 1 } else { 0 });
+    log.push(" code=0x");
+    log.hex8(code);
+    log.save();
 
     // Set CLOCK_STOP PIXEL bit (bit 1) for port 0
     let pre_clk0 = read(LOW.dvp + DVP_CLOCK_STOP);
     let _ = write(LOW.dvp + DVP_CLOCK_STOP, 0x2); // PIXEL bit only
     let post_clk0 = read(LOW.dvp + DVP_CLOCK_STOP);
-    log::info!("shut port0 clk pre=0x{:x} post=0x{:x}", pre_clk0, post_clk0);
+    let mut log = EarlyLog::new();
+    log.push("shut clk0 ");
+    log.hex8(pre_clk0);
+    log.push("/");
+    log.hex8(post_clk0);
+    log.save();
 
     // Set CLOCK_STOP PIXEL bit (bit 1) for port 1
     let pre_clk1 = read(LOW.dvp1 + DVP_CLOCK_STOP);
     let _ = write(LOW.dvp1 + DVP_CLOCK_STOP, 0x2); // PIXEL bit only
     let post_clk1 = read(LOW.dvp1 + DVP_CLOCK_STOP);
-    log::info!("shut port1 clk pre=0x{:x} post=0x{:x}", pre_clk1, post_clk1);
+    let mut log = EarlyLog::new();
+    log.push("shut clk1 ");
+    log.hex8(pre_clk1);
+    log.push("/");
+    log.hex8(post_clk1);
+    log.save();
 
     // Write HD_VID_CTL=0 (shared HD block, disables video output)
     let pre_hd = read(LOW.hd + HD_VID_CTL);
     let _ = write(LOW.hd + HD_VID_CTL, 0);
     let post_hd = read(LOW.hd + HD_VID_CTL);
-    log::info!("shut hd_ctl pre=0x{:x} post=0x{:x}", pre_hd, post_hd);
+    let mut log = EarlyLog::new();
+    log.push("shut hd ");
+    log.hex8(pre_hd);
+    log.push("/");
+    log.hex8(post_hd);
+    log.save();
 
     // PHY reset/power-down port 0
     let pre_pwr0 = read(LOW.phy0 + PHY_POWER);
     let _ = write(LOW.phy0 + PHY_RESET, 0xf); // Full reset
     let _ = write(LOW.phy0 + PHY_POWER, 0); // Power down
     let post_pwr0 = read(LOW.phy0 + PHY_POWER);
-    log::info!("shut phy0 pwr pre=0x{:x} post=0x{:x}", pre_pwr0, post_pwr0);
+    let mut log = EarlyLog::new();
+    log.push("shut phy0 ");
+    log.hex8(pre_pwr0);
+    log.push("/");
+    log.hex8(post_pwr0);
+    log.save();
 
     // PHY reset/power-down port 1
     let pre_pwr1 = read(LOW.phy1 + PHY_POWER);
     let _ = write(LOW.phy1 + PHY_RESET, 0xf); // Full reset
     let _ = write(LOW.phy1 + PHY_POWER, 0); // Power down
     let post_pwr1 = read(LOW.phy1 + PHY_POWER);
-    log::info!("shut phy1 pwr pre=0x{:x} post=0x{:x}", pre_pwr1, post_pwr1);
+    let mut log = EarlyLog::new();
+    log.push("shut phy1 ");
+    log.hex8(pre_pwr1);
+    log.push("/");
+    log.hex8(post_pwr1);
+    log.save();
 
-    log::info!("shut hdmi clean shutdown done");
+    crate::logger::save_early("shut clean done");
 }
 
 /// Firmware mailbox re-enable for warm recovery. Query and set power domains
@@ -896,6 +925,83 @@ fn mailbox_reenable_hdmi() {
         log.hex8(val2);
         log.save();
     }
+
+    // Clock 13 (HSM register clock) initialization
+    // Linux vc4_hdmi_runtime_resume sets HSM to min 120 MHz before register access.
+    // GET_CLOCK_STATE for clock 13 (HSM)
+    let msg = crate::fb_con::msg_get_clock_state(crate::fb_con::CLOCK_HSM);
+    let (ok, code, val) = crate::fb_con::mbox_tag(&msg);
+    let mut log = EarlyLog::new();
+    log.push("mbox get_clk13_state ok=");
+    log.dec(if ok { 1 } else { 0 });
+    log.push(" val=");
+    log.dec(val as u64);
+    log.save();
+
+    // GET_CLOCK_RATE for clock 13 (HSM)
+    let msg = crate::fb_con::msg_get_clock_rate(crate::fb_con::CLOCK_HSM);
+    let (ok, code, val) = crate::fb_con::mbox_tag(&msg);
+    let mut log = EarlyLog::new();
+    log.push("mbox get_clk13_rate ok=");
+    log.dec(if ok { 1 } else { 0 });
+    log.push(" hz=");
+    log.dec(val as u64);
+    log.save();
+
+    // GET_MAX_CLOCK_RATE for clock 13 (HSM)
+    let msg = crate::fb_con::msg_get_max_clock_rate(crate::fb_con::CLOCK_HSM);
+    let (ok_max, code_max, max_rate) = crate::fb_con::mbox_tag(&msg);
+    let mut log = EarlyLog::new();
+    log.push("mbox get_clk13_max ok=");
+    log.dec(if ok_max { 1 } else { 0 });
+    log.push(" hz=");
+    log.dec(max_rate as u64);
+    log.save();
+
+    // SET_CLOCK_STATE HSM=on if off
+    if ok && val == 0 {
+        let msg = crate::fb_con::msg_set_clock_state(crate::fb_con::CLOCK_HSM, 1);
+        let (ok2, code2, val2) = crate::fb_con::mbox_tag(&msg);
+        let mut log = EarlyLog::new();
+        log.push("mbox set_clk13=1 ok=");
+        log.dec(if ok2 { 1 } else { 0 });
+        log.save();
+    }
+
+    // SET_CLOCK_RATE HSM to max(120 MHz, firmware min), capped at max, skip_turbo=1
+    let hsm_min = 120_000_000u32; // 120 MHz per Linux HSM_MIN_CLOCK_FREQ
+    let target_rate = if ok_max && max_rate > 0 {
+        hsm_min.max(max_rate / 2).min(max_rate)
+    } else {
+        hsm_min
+    };
+    let msg = crate::fb_con::msg_set_clock_rate(crate::fb_con::CLOCK_HSM, target_rate, 1);
+    let (ok_set, code_set, rate_set) = crate::fb_con::mbox_tag(&msg);
+    let mut log = EarlyLog::new();
+    log.push("mbox set_clk13_rate ok=");
+    log.dec(if ok_set { 1 } else { 0 });
+    log.push(" hz=");
+    log.dec(rate_set as u64);
+    log.save();
+
+    // Re-read HSM state and rate after setting
+    let msg = crate::fb_con::msg_get_clock_state(crate::fb_con::CLOCK_HSM);
+    let (ok, code, val) = crate::fb_con::mbox_tag(&msg);
+    let mut log = EarlyLog::new();
+    log.push("mbox clk13_state_after ok=");
+    log.dec(if ok { 1 } else { 0 });
+    log.push(" val=");
+    log.dec(val as u64);
+    log.save();
+
+    let msg = crate::fb_con::msg_get_clock_rate(crate::fb_con::CLOCK_HSM);
+    let (ok, code, val) = crate::fb_con::mbox_tag(&msg);
+    let mut log = EarlyLog::new();
+    log.push("mbox clk13_rate_after ok=");
+    log.dec(if ok { 1 } else { 0 });
+    log.push(" hz=");
+    log.dec(val as u64);
+    log.save();
 
     // GET_CLOCK_STATE for clock 9 (PIXEL)
     let msg = crate::fb_con::msg_get_clock_state(crate::fb_con::CLOCK_PIXEL);
