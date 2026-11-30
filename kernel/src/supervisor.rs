@@ -381,6 +381,16 @@ pub fn status(ptr: u64, cap: u64) -> i64 {
         (rows, pages, asids)
     };
     let fds = crate::user_fd::open_fds();
+
+    // Add shutdown record status for /debug
+    #[cfg(feature = "board-pi4")]
+    {
+        let status = crate::hdmi_hw::get_prev_shutdown_status();
+        out.push("shut prev ");
+        out.push(status);
+        out.push("\n");
+    }
+
     let mut i = 0;
     while i < SLOTS {
         let row = &snap.0[i];

@@ -239,6 +239,11 @@ pub extern "C" fn kernel_main(entry_el: u64) -> ! {
         Ok(()) => uart_write("[OK] Log task running\r\n"),
         Err(()) => uart_write("[ERROR] Log task failed\r\n"),
     }
+
+    // Log shutdown record now that log task is live
+    #[cfg(feature = "board-pi4")]
+    hdmi_hw::log_shutdown_record();
+
     match supervisor::launch(task::BLOCK_SLOT) {
         Ok(()) => uart_write("[OK] Block task running\r\n"),
         Err(()) => uart_write("[WARN] Block task failed\r\n"),

@@ -3,7 +3,7 @@
 use core::option::Option::{None, Some};
 
 /// Shutdown record for clean_shutdown_before_reboot results.
-/// 48-byte binary structure written to HDMIREC.BIN.
+/// 60-byte binary structure written to HDMIREC.BIN.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShutdownRecord {
@@ -19,6 +19,10 @@ pub struct ShutdownRecord {
     pub hd_post: u32,
     pub phy0_post: u32,
     pub phy1_post: u32,
+    // Last-known-good clock rates from when HDMI was up (for warm recovery)
+    pub clk13_hz: u32, // HSM clock rate
+    pub clk9_hz: u32,  // PIXEL clock rate
+    pub clk14_hz: u32, // PIXEL_BVB clock rate
 }
 
 impl Default for ShutdownRecord {
@@ -44,6 +48,9 @@ impl ShutdownRecord {
             hd_post: 0,
             phy0_post: 0,
             phy1_post: 0,
+            clk13_hz: 0,
+            clk9_hz: 0,
+            clk14_hz: 0,
         }
     }
 
@@ -57,9 +64,9 @@ impl ShutdownRecord {
         self.steps |= 1 << bit;
     }
 
-    /// Encode to 48-byte buffer.
-    pub fn encode(&self) -> [u8; 48] {
-        let mut buf = [0u8; 48];
+    /// Encode to 60-byte buffer.
+    pub fn encode(&self) -> [u8; 60] {
+        let mut buf = [0u8; 60];
         buf[0..4].copy_from_slice(&self.magic.to_le_bytes());
         buf[4..8].copy_from_slice(&self.ran.to_le_bytes());
         buf[8..12].copy_from_slice(&self.steps.to_le_bytes());
@@ -72,15 +79,19 @@ impl ShutdownRecord {
         buf[36..40].copy_from_slice(&self.hd_post.to_le_bytes());
         buf[40..44].copy_from_slice(&self.phy0_post.to_le_bytes());
         buf[44..48].copy_from_slice(&self.phy1_post.to_le_bytes());
+        buf[48..52].copy_from_slice(&self.clk13_hz.to_le_bytes());
+        buf[52..56].copy_from_slice(&self.clk9_hz.to_le_bytes());
+        buf[56..60].copy_from_slice(&self.clk14_hz.to_le_bytes());
         buf
     }
 
-    /// Decode from 48-byte buffer. Returns None if buffer too short or invalid magic.
+    /// Decode from buffer. Returns None if buffer too short or invalid magic.
+    /// Accepts both old 48-byte format (clock rates default to 0) and new 60-byte format.
     pub fn decode(buf: &[u8]) -> Option<Self> {
         if buf.len() < 48 {
             return None;
         }
-        let rec = Self {
+        let mut rec = Self {
             magic: u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
             ran: u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]),
             steps: u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
@@ -93,7 +104,16 @@ impl ShutdownRecord {
             hd_post: u32::from_le_bytes([buf[36], buf[37], buf[38], buf[39]]),
             phy0_post: u32::from_le_bytes([buf[40], buf[41], buf[42], buf[43]]),
             phy1_post: u32::from_le_bytes([buf[44], buf[45], buf[46], buf[47]]),
+            clk13_hz: 0,
+            clk9_hz: 0,
+            clk14_hz: 0,
         };
+        // New format includes clock rates (60 bytes total)
+        if buf.len() >= 60 {
+            rec.clk13_hz = u32::from_le_bytes([buf[48], buf[49], buf[50], buf[51]]);
+            rec.clk9_hz = u32::from_le_bytes([buf[52], buf[53], buf[54], buf[55]]);
+            rec.clk14_hz = u32::from_le_bytes([buf[56], buf[57], buf[58], buf[59]]);
+        }
         if rec.magic != Self::MAGIC {
             return None;
         }
@@ -106,6 +126,7 @@ impl ShutdownRecord {
 pub enum ClockRateDecision {
     NoChange,
     SetRate(u32),
+    Skip, // No known rate to set
 }
 
 /// Decide HSM clock rate: if cur >= 120 MHz, leave alone; else set to 120 MHz capped at max.
@@ -123,6 +144,26 @@ pub fn decide_hsm_clock_rate(current_hz: u32, max_hz: u32) -> ClockRateDecision 
     };
 
     ClockRateDecision::SetRate(target)
+}
+
+/// Decide pixel clock 9 target rate from persisted last-known-good value.
+/// If rate is 0 or unknown, return Skip (never invent a value).
+pub fn decide_pixel_clock_rate(current_hz: u32, last_known_hz: u32) -> ClockRateDecision {
+    if current_hz != 0 {
+        return ClockRateDecision::NoChange;
+    }
+
+    if last_known_hz == 0 {
+        return ClockRateDecision::Skip;
+    }
+
+    ClockRateDecision::SetRate(last_known_hz)
+}
+
+/// Decide whether to update last_shut snapshot: only when HDMI is up (port_mask != 0).
+/// Returns true if should update, false if should skip to preserve good snapshot.
+pub fn should_update_last_shut(port_mask: u8) -> bool {
+    port_mask != 0
 }
 
 #[cfg(test)]
@@ -149,6 +190,9 @@ mod tests {
         rec.set_step(4);
         rec.set_step(5);
         rec.set_step(6);
+        rec.clk13_hz = 120_000_000;
+        rec.clk9_hz = 163_000_000;
+        rec.clk14_hz = 75_000_000;
 
         assert_eq!(rec.magic, ShutdownRecord::MAGIC);
         assert_eq!(rec.ran, 1);
@@ -157,7 +201,7 @@ mod tests {
         assert_eq!(rec.release_ok, 1);
 
         let buf = rec.encode();
-        assert_eq!(buf.len(), 48);
+        assert_eq!(buf.len(), 60);
 
         let decoded = ShutdownRecord::decode(&buf).unwrap();
         assert_eq!(decoded, rec);
@@ -211,5 +255,53 @@ mod tests {
     fn clock_rate_cur_zero_max_above_min() {
         let decision = decide_hsm_clock_rate(0, 200_000_000);
         assert_eq!(decision, ClockRateDecision::SetRate(120_000_000));
+    }
+
+    #[test]
+    fn pixel_clock_known_rate_used() {
+        let decision = decide_pixel_clock_rate(0, 163_000_000);
+        assert_eq!(decision, ClockRateDecision::SetRate(163_000_000));
+    }
+
+    #[test]
+    fn pixel_clock_unknown_means_skip() {
+        let decision = decide_pixel_clock_rate(0, 0);
+        assert_eq!(decision, ClockRateDecision::Skip);
+    }
+
+    #[test]
+    fn pixel_clock_already_set_no_change() {
+        let decision = decide_pixel_clock_rate(163_000_000, 163_000_000);
+        assert_eq!(decision, ClockRateDecision::NoChange);
+    }
+
+    #[test]
+    fn shutdown_record_old_format_accepted() {
+        // Old 48-byte format without clock rates
+        let _old_buf = [0u8; 48];
+        let mut old_rec = ShutdownRecord::new();
+        old_rec.magic = ShutdownRecord::MAGIC;
+        old_rec.ran = 1;
+
+        let mut buf = [0u8; 48];
+        buf[0..4].copy_from_slice(&old_rec.magic.to_le_bytes());
+        buf[4..8].copy_from_slice(&old_rec.ran.to_le_bytes());
+
+        let decoded = ShutdownRecord::decode(&buf);
+        assert!(decoded.is_some());
+        let rec = decoded.unwrap();
+        assert_eq!(rec.magic, ShutdownRecord::MAGIC);
+        assert_eq!(rec.clk13_hz, 0); // defaults to 0 for old format
+    }
+
+    #[test]
+    fn should_update_when_up() {
+        assert!(should_update_last_shut(1));
+        assert!(should_update_last_shut(0xff));
+    }
+
+    #[test]
+    fn should_not_update_when_down() {
+        assert!(!should_update_last_shut(0));
     }
 }

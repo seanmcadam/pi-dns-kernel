@@ -1066,7 +1066,8 @@ pub fn prepare_reboot() {
 
     // Only update hdmi_last_shut if HDMI is currently up (port_mask != 0).
     // Otherwise we'd clobber a good UP snapshot with stale down-state data.
-    if crate::hdmi_hw::port_mask() != 0 {
+    let port_mask = crate::hdmi_hw::port_mask();
+    if hdmi_record::should_update_last_shut(port_mask) {
         let prior = format_snap(&snap);
         set_shut(prior.text());
         store_shut(prior.text());

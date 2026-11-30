@@ -813,73 +813,152 @@ fn reset_warm_reboot_phy(state: &WarmRebootState) {
     }
 }
 
-/// Previous boot's shutdown record status (for /debug exposure).
-static mut PREV_SHUTDOWN: Option<hdmi_record::ShutdownRecord> = None;
-
-/// Get previous shutdown record for /debug display.
-pub fn get_prev_shutdown() -> Option<hdmi_record::ShutdownRecord> {
-    unsafe { PREV_SHUTDOWN }
+/// Previous boot's shutdown record load result.
+#[derive(Clone, Copy)]
+enum ShutdownRecordStatus {
+    None,
+    NoFile,
+    ReadErr,
+    Short,
+    BadMagic,
+    Valid(hdmi_record::ShutdownRecord),
 }
 
-/// Load and parse shutdown record from HDMIREC.BIN (called on boot).
+/// Previous boot's shutdown record status (for /debug exposure and delayed logging).
+static mut PREV_SHUTDOWN_STATUS: ShutdownRecordStatus = ShutdownRecordStatus::None;
+
+/// Get previous shutdown record for /debug display.
+pub fn get_prev_shutdown_status() -> &'static str {
+    unsafe {
+        match PREV_SHUTDOWN_STATUS {
+            ShutdownRecordStatus::None => "none",
+            ShutdownRecordStatus::NoFile => "nofile",
+            ShutdownRecordStatus::ReadErr => "rderr",
+            ShutdownRecordStatus::Short => "short",
+            ShutdownRecordStatus::BadMagic => "badmagic",
+            ShutdownRecordStatus::Valid(_) => "valid",
+        }
+    }
+}
+
+/// Get the valid shutdown record if loaded.
+pub fn get_prev_shutdown_record() -> Option<hdmi_record::ShutdownRecord> {
+    unsafe {
+        match PREV_SHUTDOWN_STATUS {
+            ShutdownRecordStatus::Valid(rec) => Some(rec),
+            _ => None,
+        }
+    }
+}
+
+/// Load and parse shutdown record from HDMIREC.BIN (called early, before log task).
+/// Stores status but delays logging until log_shutdown_record() is called after log live.
 pub fn load_shutdown_record() {
     const REC_FILE: &str = "HDMIREC.BIN";
 
     if !matches!(crate::fs::file_exists(REC_FILE), Ok(true)) {
-        log::info!("shut prev nofile");
+        unsafe {
+            PREV_SHUTDOWN_STATUS = ShutdownRecordStatus::NoFile;
+        }
         return;
     }
 
-    let mut buf = [0u8; 48];
+    let mut buf = [0u8; 60];
     let Ok(n) = crate::fs::read_named(REC_FILE, &mut buf) else {
-        log::info!("shut prev rderr");
+        unsafe {
+            PREV_SHUTDOWN_STATUS = ShutdownRecordStatus::ReadErr;
+        }
         return;
     };
 
-    if n != 48 {
-        log::info!("shut prev short n={}", n);
+    if n < 48 {
+        unsafe {
+            PREV_SHUTDOWN_STATUS = ShutdownRecordStatus::Short;
+        }
         return;
     }
 
-    let Some(rec) = hdmi_record::ShutdownRecord::decode(&buf) else {
-        log::info!("shut prev badmagic");
+    let Some(rec) = hdmi_record::ShutdownRecord::decode(&buf[..n]) else {
+        unsafe {
+            PREV_SHUTDOWN_STATUS = ShutdownRecordStatus::BadMagic;
+        }
         return;
     };
 
-    // Store for /debug exposure
     unsafe {
-        PREV_SHUTDOWN = Some(rec);
+        PREV_SHUTDOWN_STATUS = ShutdownRecordStatus::Valid(rec);
     }
+}
 
-    // Log the record
-    log::info!(
-        "shut prev ran=1 steps=0x{:x} bl={} rel={}",
-        rec.steps,
-        if rec.blank_ok == 1 { "ok" } else { "fail" },
-        if rec.release_ok == 1 { "ok" } else { "fail" }
-    );
-    log::info!(
-        "shut prev clk=0x{:x}/0x{:x} hd=0x{:x} pwr=0x{:x}/0x{:x}",
-        rec.clk0_post,
-        rec.clk1_post,
-        rec.hd_post,
-        rec.phy0_post,
-        rec.phy1_post
-    );
+/// Log the shutdown record AFTER log task is live, and invalidate the file.
+/// Called from main after supervisor::launch.
+pub fn log_shutdown_record() {
+    const REC_FILE: &str = "HDMIREC.BIN";
 
-    // Invalidate the record so stale data isn't reported on later boots
-    let zeros = [0u8; 48];
-    if let Err(e) = crate::fs::write_named(REC_FILE, &zeros, false) {
-        log::warn!("shut prev clear failed: {:?}", e);
+    unsafe {
+        match PREV_SHUTDOWN_STATUS {
+            ShutdownRecordStatus::None => return,
+            ShutdownRecordStatus::NoFile => {
+                log::info!("shut prev nofile");
+            }
+            ShutdownRecordStatus::ReadErr => {
+                log::info!("shut prev rderr");
+            }
+            ShutdownRecordStatus::Short => {
+                log::info!("shut prev short");
+            }
+            ShutdownRecordStatus::BadMagic => {
+                log::info!("shut prev badmagic");
+            }
+            ShutdownRecordStatus::Valid(rec) => {
+                log::info!(
+                    "shut prev ran=1 steps=0x{:x} bl={} rel={}",
+                    rec.steps,
+                    if rec.blank_ok == 1 { "ok" } else { "fail" },
+                    if rec.release_ok == 1 { "ok" } else { "fail" }
+                );
+                log::info!(
+                    "shut prev clk=0x{:x}/0x{:x} hd=0x{:x} pwr=0x{:x}/0x{:x}",
+                    rec.clk0_post,
+                    rec.clk1_post,
+                    rec.hd_post,
+                    rec.phy0_post,
+                    rec.phy1_post
+                );
+                if rec.clk13_hz != 0 || rec.clk9_hz != 0 || rec.clk14_hz != 0 {
+                    log::info!(
+                        "shut prev clkrate 13={}MHz 9={}MHz 14={}MHz",
+                        rec.clk13_hz / 1_000_000,
+                        rec.clk9_hz / 1_000_000,
+                        rec.clk14_hz / 1_000_000
+                    );
+                }
+
+                // Invalidate the record now that it's been logged
+                let zeros = [0u8; 60];
+                if let Err(e) = crate::fs::write_named(REC_FILE, &zeros, false) {
+                    log::warn!("shut prev clear failed: {:?}", e);
+                }
+            }
+        }
     }
 }
 
 /// Clean HDMI shutdown before software reboot. Called from prepare_reboot()
 /// before watchdog reset. Blank/release framebuffer, stop clocks, power down PHY.
-/// Records results in shutdown record for next boot. Pi4 only.
+/// Records results in shutdown record for next boot, including clock rates if up. Pi4 only.
 pub fn clean_shutdown_before_reboot() {
     let mut rec = hdmi_record::ShutdownRecord::new();
     rec.start();
+
+    // If HDMI is up, capture last-known-good clock rates for warm recovery
+    if port_mask() != 0 {
+        if let Some(prev_rec) = get_prev_shutdown_record() {
+            rec.clk13_hz = prev_rec.clk13_hz;
+            rec.clk9_hz = prev_rec.clk9_hz;
+            rec.clk14_hz = prev_rec.clk14_hz;
+        }
+    }
 
     // Blank screen (TAG_BLANK 0x00040002 value=1)
     let blank_msg = crate::fb_con::msg_blank(1);
@@ -923,76 +1002,64 @@ pub fn clean_shutdown_before_reboot() {
     rec.set_step(6);
 
     // Write record to HDMIREC.BIN
+    // Note: At this point (pre-watchdog), log may not be persisted yet.
+    // The record itself is the durable artifact; don't rely on log lines.
     const REC_FILE: &str = "HDMIREC.BIN";
     let buf = rec.encode();
-    match crate::fs::write_named(REC_FILE, &buf, false) {
-        Ok(()) => log::info!("shut rec written"),
-        Err(e) => log::warn!("shut rec write failed: {:?}", e),
+    if let Err(e) = crate::fs::write_named(REC_FILE, &buf, false) {
+        log::warn!("shut rec write failed: {:?}", e);
     }
 }
 
-/// Log clock state on cold boot kept path (read-only, no writes, no behavior change).
-/// This provides baseline values for comparison with warm recovery.
+/// Log clock state on cold boot kept path and persist rates for warm recovery.
+/// Read-only queries, no MMIO writes, no behavior change to cold path.
 fn log_cold_clocks() {
-    // GET_CLOCK_STATE for clock 13 (HSM)
-    let msg = crate::fb_con::msg_get_clock_state(crate::fb_con::CLOCK_HSM);
-    let (ok, _code, val) = crate::fb_con::mbox_tag(&msg);
-    let mut log = EarlyLog::new();
-    log.push("cold clk13_state ok=");
-    log.dec(if ok { 1 } else { 0 });
-    log.push(" val=");
-    log.dec(val as u64);
-    log.save();
-
     // GET_CLOCK_RATE for clock 13 (HSM)
     let msg = crate::fb_con::msg_get_clock_rate(crate::fb_con::CLOCK_HSM);
-    let (ok, _code, val) = crate::fb_con::mbox_tag(&msg);
+    let (ok13, _code, clk13_hz) = crate::fb_con::mbox_tag(&msg);
     let mut log = EarlyLog::new();
     log.push("cold clk13_rate ok=");
-    log.dec(if ok { 1 } else { 0 });
+    log.dec(if ok13 { 1 } else { 0 });
     log.push(" hz=");
-    log.dec(val as u64);
-    log.save();
-
-    // GET_CLOCK_STATE for clock 9 (PIXEL)
-    let msg = crate::fb_con::msg_get_clock_state(crate::fb_con::CLOCK_PIXEL);
-    let (ok, _code, val) = crate::fb_con::mbox_tag(&msg);
-    let mut log = EarlyLog::new();
-    log.push("cold clk9_state ok=");
-    log.dec(if ok { 1 } else { 0 });
-    log.push(" val=");
-    log.dec(val as u64);
+    log.dec(clk13_hz as u64);
     log.save();
 
     // GET_CLOCK_RATE for clock 9 (PIXEL)
     let msg = crate::fb_con::msg_get_clock_rate(crate::fb_con::CLOCK_PIXEL);
-    let (ok, _code, val) = crate::fb_con::mbox_tag(&msg);
+    let (ok9, _code, clk9_hz) = crate::fb_con::mbox_tag(&msg);
     let mut log = EarlyLog::new();
     log.push("cold clk9_rate ok=");
-    log.dec(if ok { 1 } else { 0 });
+    log.dec(if ok9 { 1 } else { 0 });
     log.push(" hz=");
-    log.dec(val as u64);
-    log.save();
-
-    // GET_CLOCK_STATE for clock 14 (PIXEL_BVB)
-    let msg = crate::fb_con::msg_get_clock_state(crate::fb_con::CLOCK_PIXEL_BVB);
-    let (ok, _code, val) = crate::fb_con::mbox_tag(&msg);
-    let mut log = EarlyLog::new();
-    log.push("cold clk14_state ok=");
-    log.dec(if ok { 1 } else { 0 });
-    log.push(" val=");
-    log.dec(val as u64);
+    log.dec(clk9_hz as u64);
     log.save();
 
     // GET_CLOCK_RATE for clock 14 (PIXEL_BVB)
     let msg = crate::fb_con::msg_get_clock_rate(crate::fb_con::CLOCK_PIXEL_BVB);
-    let (ok, _code, val) = crate::fb_con::mbox_tag(&msg);
+    let (ok14, _code, clk14_hz) = crate::fb_con::mbox_tag(&msg);
     let mut log = EarlyLog::new();
     log.push("cold clk14_rate ok=");
-    log.dec(if ok { 1 } else { 0 });
+    log.dec(if ok14 { 1 } else { 0 });
     log.push(" hz=");
-    log.dec(val as u64);
+    log.dec(clk14_hz as u64);
     log.save();
+
+    // Store these rates in PREV_SHUTDOWN_STATUS for use at shutdown
+    // This updates the working clock rates while HDMI is up
+    unsafe {
+        if let ShutdownRecordStatus::Valid(ref mut rec) = PREV_SHUTDOWN_STATUS {
+            rec.clk13_hz = clk13_hz;
+            rec.clk9_hz = clk9_hz;
+            rec.clk14_hz = clk14_hz;
+        } else {
+            // No previous record, create one with just the clock rates
+            let mut rec = hdmi_record::ShutdownRecord::new();
+            rec.clk13_hz = clk13_hz;
+            rec.clk9_hz = clk9_hz;
+            rec.clk14_hz = clk14_hz;
+            PREV_SHUTDOWN_STATUS = ShutdownRecordStatus::Valid(rec);
+        }
+    }
 }
 
 /// Firmware mailbox re-enable for warm recovery. Query and set power domains
@@ -1089,6 +1156,9 @@ fn mailbox_reenable_hdmi() {
             log.dec(rate_set as u64);
             log.save();
         }
+        hdmi_record::ClockRateDecision::Skip => {
+            // Not used for HSM (always has a min rate)
+        }
     }
 
     // Re-read HSM state and rate after setting
@@ -1146,22 +1216,30 @@ fn mailbox_reenable_hdmi() {
     log.dec(val as u64);
     log.save();
 
-    // If clk9 rate is 0, try setting it. Per Linux vc4_hdmi, pixel clock should
-    // match the mode. Try 163 MHz (approximate pixel clock for 1824x984@60Hz).
+    // If clk9 rate is 0, try setting it from last-known-good persisted value.
     // Per Linux drivers/gpu/drm/vc4/vc4_hdmi.c vc4_hdmi_encoder_compute_clock(),
     // the pixel clock is derived from the mode and set via SET_CLOCK_RATE.
-    if ok && val == 0 {
-        let target_hz = 163_000_000u32; // ~163 MHz for 1824x984@60Hz
-        let msg = crate::fb_con::msg_set_clock_rate(crate::fb_con::CLOCK_PIXEL, target_hz, 1);
-        let (set_ok, _set_code, rate_set) = crate::fb_con::mbox_tag(&msg);
-        let mut log = EarlyLog::new();
-        log.push("mbox set_clk9_rate tgt=");
-        log.dec(target_hz as u64);
-        log.push(" ok=");
-        log.dec(if set_ok { 1 } else { 0 });
-        log.push(" hz=");
-        log.dec(rate_set as u64);
-        log.save();
+    let last_known = get_prev_shutdown_record().map(|r| r.clk9_hz).unwrap_or(0);
+    let decision = hdmi_record::decide_pixel_clock_rate(val, last_known);
+    match decision {
+        hdmi_record::ClockRateDecision::NoChange => {}
+        hdmi_record::ClockRateDecision::Skip => {
+            let mut log = EarlyLog::new();
+            log.push("mbox clk9 skip norate");
+            log.save();
+        }
+        hdmi_record::ClockRateDecision::SetRate(target_hz) => {
+            let msg = crate::fb_con::msg_set_clock_rate(crate::fb_con::CLOCK_PIXEL, target_hz, 1);
+            let (set_ok, _set_code, rate_set) = crate::fb_con::mbox_tag(&msg);
+            let mut log = EarlyLog::new();
+            log.push("mbox set_clk9_rate tgt=");
+            log.dec(target_hz as u64);
+            log.push(" ok=");
+            log.dec(if set_ok { 1 } else { 0 });
+            log.push(" hz=");
+            log.dec(rate_set as u64);
+            log.save();
+        }
     }
 
     // GET_CLOCK_STATE for clock 14 (PIXEL_BVB)
