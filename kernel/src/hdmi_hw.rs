@@ -81,6 +81,12 @@ impl EarlyLog {
         self.push(core::str::from_utf8(&tmp[..n]).unwrap_or("0"));
     }
 
+    fn dec(&mut self, value: u64) {
+        let mut tmp = [0u8; 20];
+        let n = minfmt::push_dec(&mut tmp, 0, value);
+        self.push(core::str::from_utf8(&tmp[..n]).unwrap_or("0"));
+    }
+
     fn save(&self) {
         let text = core::str::from_utf8(&self.buf[..self.n]).unwrap_or("hdmi");
         crate::logger::save_early(text);
@@ -586,6 +592,10 @@ pub fn boot_warm_recovery() -> bool {
     reset_warm_reboot_phy(&state);
     crate::logger::save_early("hdmi phy reset done");
 
+    // Firmware mailbox re-enable: power domains and clocks
+    // Uses static/stack buffers only, safe before ALLOCATOR.init
+    mailbox_reenable_hdmi();
+
     // Wait for HPD to return
     let hpd_returned = wait_for_hpd_recovery(&state);
 
@@ -797,6 +807,173 @@ fn reset_warm_reboot_phy(state: &WarmRebootState) {
         log.save();
         wait_ms(5);
     }
+}
+
+/// Clean HDMI shutdown before software reboot. Called from prepare_reboot()
+/// before watchdog reset. Blank/release framebuffer, stop clocks, power down PHY.
+/// Must never block or hang - uses bounded timeouts. Logs to early log/LOG.TXT.
+/// Pi4 only.
+pub fn clean_shutdown_before_reboot() {
+    // Blank screen (TAG_BLANK 0x00040002 value=1)
+    let blank_msg = crate::fb_con::msg_blank(1);
+    let (ok, code, _) = crate::fb_con::mbox_tag(&blank_msg);
+    log::info!(
+        "shut blank ok={} code=0x{:08x}",
+        if ok { 1 } else { 0 },
+        code
+    );
+
+    // Release buffer (TAG_RELEASE 0x00048001)
+    let release_msg = crate::fb_con::msg_release();
+    let (ok, code, _) = crate::fb_con::mbox_tag(&release_msg);
+    log::info!(
+        "shut release ok={} code=0x{:08x}",
+        if ok { 1 } else { 0 },
+        code
+    );
+
+    // Set CLOCK_STOP PIXEL bit (bit 1) for port 0
+    let pre_clk0 = read(LOW.dvp + DVP_CLOCK_STOP);
+    let _ = write(LOW.dvp + DVP_CLOCK_STOP, 0x2); // PIXEL bit only
+    let post_clk0 = read(LOW.dvp + DVP_CLOCK_STOP);
+    log::info!("shut port0 clk pre=0x{:x} post=0x{:x}", pre_clk0, post_clk0);
+
+    // Set CLOCK_STOP PIXEL bit (bit 1) for port 1
+    let pre_clk1 = read(LOW.dvp1 + DVP_CLOCK_STOP);
+    let _ = write(LOW.dvp1 + DVP_CLOCK_STOP, 0x2); // PIXEL bit only
+    let post_clk1 = read(LOW.dvp1 + DVP_CLOCK_STOP);
+    log::info!("shut port1 clk pre=0x{:x} post=0x{:x}", pre_clk1, post_clk1);
+
+    // Write HD_VID_CTL=0 (shared HD block, disables video output)
+    let pre_hd = read(LOW.hd + HD_VID_CTL);
+    let _ = write(LOW.hd + HD_VID_CTL, 0);
+    let post_hd = read(LOW.hd + HD_VID_CTL);
+    log::info!("shut hd_ctl pre=0x{:x} post=0x{:x}", pre_hd, post_hd);
+
+    // PHY reset/power-down port 0
+    let pre_pwr0 = read(LOW.phy0 + PHY_POWER);
+    let _ = write(LOW.phy0 + PHY_RESET, 0xf); // Full reset
+    let _ = write(LOW.phy0 + PHY_POWER, 0); // Power down
+    let post_pwr0 = read(LOW.phy0 + PHY_POWER);
+    log::info!("shut phy0 pwr pre=0x{:x} post=0x{:x}", pre_pwr0, post_pwr0);
+
+    // PHY reset/power-down port 1
+    let pre_pwr1 = read(LOW.phy1 + PHY_POWER);
+    let _ = write(LOW.phy1 + PHY_RESET, 0xf); // Full reset
+    let _ = write(LOW.phy1 + PHY_POWER, 0); // Power down
+    let post_pwr1 = read(LOW.phy1 + PHY_POWER);
+    log::info!("shut phy1 pwr pre=0x{:x} post=0x{:x}", pre_pwr1, post_pwr1);
+
+    log::info!("shut hdmi clean shutdown done");
+}
+
+/// Firmware mailbox re-enable for warm recovery. Query and set power domains
+/// and clocks. Uses static/stack buffers only, safe before ALLOCATOR.init.
+/// Pi4 only - called from warm recovery path after PHY reset.
+fn mailbox_reenable_hdmi() {
+    // GET_DOMAIN_STATE for HDMI domain 6
+    let msg = crate::fb_con::msg_get_domain(crate::fb_con::DOMAIN_HDMI);
+    let (ok, code, val) = crate::fb_con::mbox_tag(&msg);
+    let mut log = EarlyLog::new();
+    log.push("mbox get_dom6 ok=");
+    log.dec(if ok { 1 } else { 0 });
+    log.push(" code=0x");
+    log.hex8(code);
+    log.push(" val=0x");
+    log.hex8(val);
+    log.save();
+
+    // SET_DOMAIN_STATE HDMI=on if off or failed
+    if !ok || val == 0 {
+        let msg = crate::fb_con::msg_set_domain(crate::fb_con::DOMAIN_HDMI, 1);
+        let (ok2, code2, val2) = crate::fb_con::mbox_tag(&msg);
+        let mut log = EarlyLog::new();
+        log.push("mbox set_dom6=1 ok=");
+        log.dec(if ok2 { 1 } else { 0 });
+        log.push(" code=0x");
+        log.hex8(code2);
+        log.push(" val=0x");
+        log.hex8(val2);
+        log.save();
+    }
+
+    // GET_CLOCK_STATE for clock 9 (PIXEL)
+    let msg = crate::fb_con::msg_get_clock_state(crate::fb_con::CLOCK_PIXEL);
+    let (ok, code, val) = crate::fb_con::mbox_tag(&msg);
+    let mut log = EarlyLog::new();
+    log.push("mbox get_clk9_state ok=");
+    log.dec(if ok { 1 } else { 0 });
+    log.push(" code=0x");
+    log.hex8(code);
+    log.push(" val=0x");
+    log.hex8(val);
+    log.save();
+
+    // SET_CLOCK_STATE PIXEL=on if off
+    if ok && val == 0 {
+        let msg = crate::fb_con::msg_set_clock_state(crate::fb_con::CLOCK_PIXEL, 1);
+        let (ok2, code2, val2) = crate::fb_con::mbox_tag(&msg);
+        let mut log = EarlyLog::new();
+        log.push("mbox set_clk9=1 ok=");
+        log.dec(if ok2 { 1 } else { 0 });
+        log.push(" code=0x");
+        log.hex8(code2);
+        log.push(" val=0x");
+        log.hex8(val2);
+        log.save();
+    }
+
+    // GET_CLOCK_RATE for clock 9 (PIXEL)
+    let msg = crate::fb_con::msg_get_clock_rate(crate::fb_con::CLOCK_PIXEL);
+    let (ok, code, val) = crate::fb_con::mbox_tag(&msg);
+    let mut log = EarlyLog::new();
+    log.push("mbox get_clk9_rate ok=");
+    log.dec(if ok { 1 } else { 0 });
+    log.push(" code=0x");
+    log.hex8(code);
+    log.push(" hz=");
+    log.dec(val as u64);
+    log.save();
+
+    // GET_CLOCK_STATE for clock 14 (PIXEL_BVB)
+    let msg = crate::fb_con::msg_get_clock_state(crate::fb_con::CLOCK_PIXEL_BVB);
+    let (ok, code, val) = crate::fb_con::mbox_tag(&msg);
+    let mut log = EarlyLog::new();
+    log.push("mbox get_clk14_state ok=");
+    log.dec(if ok { 1 } else { 0 });
+    log.push(" code=0x");
+    log.hex8(code);
+    log.push(" val=0x");
+    log.hex8(val);
+    log.save();
+
+    // SET_CLOCK_STATE PIXEL_BVB=on if off
+    if ok && val == 0 {
+        let msg = crate::fb_con::msg_set_clock_state(crate::fb_con::CLOCK_PIXEL_BVB, 1);
+        let (ok2, code2, val2) = crate::fb_con::mbox_tag(&msg);
+        let mut log = EarlyLog::new();
+        log.push("mbox set_clk14=1 ok=");
+        log.dec(if ok2 { 1 } else { 0 });
+        log.push(" code=0x");
+        log.hex8(code2);
+        log.push(" val=0x");
+        log.hex8(val2);
+        log.save();
+    }
+
+    // GET_CLOCK_RATE for clock 14 (PIXEL_BVB)
+    let msg = crate::fb_con::msg_get_clock_rate(crate::fb_con::CLOCK_PIXEL_BVB);
+    let (ok, code, val) = crate::fb_con::mbox_tag(&msg);
+    let mut log = EarlyLog::new();
+    log.push("mbox get_clk14_rate ok=");
+    log.dec(if ok { 1 } else { 0 });
+    log.push(" code=0x");
+    log.hex8(code);
+    log.push(" hz=");
+    log.dec(val as u64);
+    log.save();
+
+    crate::logger::save_early("mbox reenable done");
 }
 
 /// Wait bounded time for HPD to return after warm reboot PHY reset.
