@@ -26,10 +26,9 @@ static INFO: Mutex<Info> = Mutex::new(Info {
     clock_hz: 0,
 });
 
-/// Raised from 80 to 160 to match logger line capacity (affects LOG.TXT export)
-pub const EXPORT_LEN: usize = 160;
+pub const EXPORT_LEN: usize = 80;
 
-/// One sticky line. Matches the logger line capacity.
+/// One sticky line. Truncated to the preface width.
 pub fn line(text: &str) {
     crate::logger::save_early(text);
     crate::console::write_str(text);

@@ -663,122 +663,79 @@ fn reset_warm_reboot_phy(state: &WarmRebootState) {
     if state.port0_bad {
         // Port 0: Follow Linux vc5_hdmi_reset + vc5_hdmi_phy_init
 
-        // Log pre-recovery state
+        // Log pre-recovery state (split to fit 32-char budget)
         let pre_clock_stop = read(LOW.dvp + DVP_CLOCK_STOP);
         let pre_hd_ctl = read(LOW.hd + HD_VID_CTL);
         let pre_phy_reset = read(LOW.phy0 + PHY_RESET);
         let pre_phy_power = read(LOW.phy0 + PHY_POWER);
 
         let mut log = EarlyLog::new();
-        log.push("hdmi phy0 pre: dvp_clk_stop@0x");
-        log.hex16(LOW.dvp + DVP_CLOCK_STOP);
-        log.push("=0x");
+        log.push("phy0 pre clk=");
         log.hex8(pre_clock_stop);
+        log.push(" hd=");
+        log.hex8(pre_hd_ctl);
         log.save();
 
         let mut log = EarlyLog::new();
-        log.push("hdmi phy0 pre: hd_ctl@0x");
-        log.hex16(LOW.hd + HD_VID_CTL);
-        log.push("=0x");
-        log.hex8(pre_hd_ctl);
-        log.push(" phy_rst=0x");
+        log.push("phy0 pre rst=");
         log.hex8(pre_phy_reset);
-        log.push(" phy_pwr=0x");
+        log.push(" pwr=");
         log.hex8(pre_phy_power);
         log.save();
 
-        // 1. Linux vc5_hdmi_reset: Write HD_VID_CTL = 0 (shared HD block, offset 0x0)
+        // 1. Linux vc5_hdmi_reset: Write HD_VID_CTL = 0
         let _ = write(LOW.hd + HD_VID_CTL, 0);
         let readback_hd = read(LOW.hd + HD_VID_CTL);
         let mut log = EarlyLog::new();
-        log.push("hdmi phy0 write hd_ctl@0x");
-        log.hex16(LOW.hd + HD_VID_CTL);
-        log.push("=0x00000000 rb=0x");
+        log.push("phy0 wr hd=0 rb=");
         log.hex8(readback_hd);
         log.save();
         wait_ms(2);
 
         // 2. Linux vc5_hdmi_set_timings: Write CLOCK_STOP = 0 (clear all bits)
-        // Hardware pre=0x3 means bit 0 (HSM/HDMI clock) also stopped
         let _ = write(LOW.dvp + DVP_CLOCK_STOP, 0);
         let readback_clk = read(LOW.dvp + DVP_CLOCK_STOP);
         let mut log = EarlyLog::new();
-        log.push("hdmi phy0 write dvp_clk_stop@0x");
-        log.hex16(LOW.dvp + DVP_CLOCK_STOP);
-        log.push("=0x00000000 rb=0x");
+        log.push("phy0 wr clk=0 rb=");
         log.hex8(readback_clk);
         log.save();
         wait_ms(2);
 
-        // 3. Linux vc5_hdmi_reset_phy: Write PHY_RESET = 0x0f (lane resets)
+        // 3-7. Linux PHY init sequence (abbreviated logging)
         let _ = write(LOW.phy0 + PHY_RESET, PHY_RESET_HOLD);
-        let mut log = EarlyLog::new();
-        log.push("hdmi phy0 reset_phy: rst@0x");
-        log.hex16(LOW.phy0 + PHY_RESET);
-        log.push("=0x");
-        log.hex8(PHY_RESET_HOLD);
-        log.save();
         wait_ms(2);
-
-        // 4. Linux vc5_hdmi_reset_phy: Write PHY_POWER = 0x400 (POWERDOWN bit 10)
         let _ = write(LOW.phy0 + PHY_POWER, PHY_POWERDOWN);
-        let mut log = EarlyLog::new();
-        log.push("hdmi phy0 reset_phy: pwr@0x");
-        log.hex16(LOW.phy0 + PHY_POWER);
-        log.push("=0x");
-        log.hex8(PHY_POWERDOWN);
-        log.save();
         wait_ms(2);
-
-        // 5. Linux vc5_hdmi_phy_init: Write PHY_POWER = 0x10 (RNDGEN_PWRDN)
         let _ = write(LOW.phy0 + PHY_POWER, PHY_RNDGEN_PWRDN);
-        let mut log = EarlyLog::new();
-        log.push("hdmi phy0 phy_init: pwr@0x");
-        log.hex16(LOW.phy0 + PHY_POWER);
-        log.push("=0x");
-        log.hex8(PHY_RNDGEN_PWRDN);
-        log.save();
         wait_ms(2);
-
-        // 6. Linux vc5_hdmi_phy_init: Clear lane resets (write 0)
         let _ = write(LOW.phy0 + PHY_RESET, 0);
-        let mut log = EarlyLog::new();
-        log.push("hdmi phy0 phy_init: rst@0x");
-        log.hex16(LOW.phy0 + PHY_RESET);
-        log.push("=0x00000000");
-        log.save();
         wait_ms(2);
-
-        // 7. Linux vc5_hdmi_phy_init: Set PLL bits 0x30 (PLL_RESETB|PLLDIV_RESETB)
         let _ = write(LOW.phy0 + PHY_RESET, PHY_PLL_READY);
+
         let mut log = EarlyLog::new();
-        log.push("hdmi phy0 phy_init: rst@0x");
-        log.hex16(LOW.phy0 + PHY_RESET);
-        log.push("=0x");
-        log.hex8(PHY_PLL_READY);
-        log.push(" (cold phy1=0x30)");
+        log.push("phy0 seq 0xf->400->10->0->30");
         log.save();
         wait_ms(5);
 
-        // 8. Write observed cold power value (matches Linux POWERDOWN)
+        // 8. Write final power and log readbacks
         let _ = write(LOW.phy0 + PHY_POWER, PHY_POWER_PORT0);
         let readback_pwr = read(LOW.phy0 + PHY_POWER);
         let readback_rst = read(LOW.phy0 + PHY_RESET);
+
         let mut log = EarlyLog::new();
-        log.push("hdmi phy0 final: pwr@0x");
-        log.hex16(LOW.phy0 + PHY_POWER);
-        log.push("=0x");
-        log.hex8(PHY_POWER_PORT0);
-        log.push(" rb_pwr=0x");
+        log.push("phy0 fin pwr=");
         log.hex8(readback_pwr);
-        log.push(" rb_rst=0x");
+        log.save();
+
+        let mut log = EarlyLog::new();
+        log.push("phy0 fin rst=");
         log.hex8(readback_rst);
         log.save();
         wait_ms(5);
     }
 
     if state.port1_bad {
-        // Port 1: Same Linux sequence, different DVP base (dvp1)
+        // Port 1: Same sequence, DVP1 base
 
         // Log pre-recovery state
         let pre_clock_stop = read(LOW.dvp1 + DVP_CLOCK_STOP);
@@ -786,91 +743,56 @@ fn reset_warm_reboot_phy(state: &WarmRebootState) {
         let pre_phy_power = read(LOW.phy1 + PHY_POWER);
 
         let mut log = EarlyLog::new();
-        log.push("hdmi phy1 pre: dvp_clk_stop@0x");
-        log.hex16(LOW.dvp1 + DVP_CLOCK_STOP);
-        log.push("=0x");
+        log.push("phy1 pre clk=");
         log.hex8(pre_clock_stop);
-        log.push(" phy_rst=0x");
+        log.push(" rst=");
         log.hex8(pre_phy_reset);
-        log.push(" phy_pwr=0x");
+        log.save();
+
+        let mut log = EarlyLog::new();
+        log.push("phy1 pre pwr=");
         log.hex8(pre_phy_power);
         log.save();
 
-        // 1. HD_VID_CTL already cleared by port0 (shared HD block)
+        // 1. HD_VID_CTL already cleared by port0
 
-        // 2. Linux vc5_hdmi_set_timings: Write CLOCK_STOP = 0 (clear all bits)
+        // 2. Linux vc5_hdmi_set_timings: Write CLOCK_STOP = 0
         let _ = write(LOW.dvp1 + DVP_CLOCK_STOP, 0);
         let readback_clk = read(LOW.dvp1 + DVP_CLOCK_STOP);
         let mut log = EarlyLog::new();
-        log.push("hdmi phy1 write dvp_clk_stop@0x");
-        log.hex16(LOW.dvp1 + DVP_CLOCK_STOP);
-        log.push("=0x00000000 rb=0x");
+        log.push("phy1 wr clk=0 rb=");
         log.hex8(readback_clk);
         log.save();
         wait_ms(2);
 
-        // 3. Linux vc5_hdmi_reset_phy: Write PHY_RESET = 0x0f
+        // 3-7. Linux PHY init sequence
         let _ = write(LOW.phy1 + PHY_RESET, PHY_RESET_HOLD);
-        let mut log = EarlyLog::new();
-        log.push("hdmi phy1 reset_phy: rst@0x");
-        log.hex16(LOW.phy1 + PHY_RESET);
-        log.push("=0x");
-        log.hex8(PHY_RESET_HOLD);
-        log.save();
         wait_ms(2);
-
-        // 4. Linux vc5_hdmi_reset_phy: Write PHY_POWER = 0x400
         let _ = write(LOW.phy1 + PHY_POWER, PHY_POWERDOWN);
-        let mut log = EarlyLog::new();
-        log.push("hdmi phy1 reset_phy: pwr@0x");
-        log.hex16(LOW.phy1 + PHY_POWER);
-        log.push("=0x");
-        log.hex8(PHY_POWERDOWN);
-        log.save();
         wait_ms(2);
-
-        // 5. Linux vc5_hdmi_phy_init: Write PHY_POWER = 0x10
         let _ = write(LOW.phy1 + PHY_POWER, PHY_RNDGEN_PWRDN);
-        let mut log = EarlyLog::new();
-        log.push("hdmi phy1 phy_init: pwr@0x");
-        log.hex16(LOW.phy1 + PHY_POWER);
-        log.push("=0x");
-        log.hex8(PHY_RNDGEN_PWRDN);
-        log.save();
         wait_ms(2);
-
-        // 6. Linux vc5_hdmi_phy_init: Clear lane resets
         let _ = write(LOW.phy1 + PHY_RESET, 0);
-        let mut log = EarlyLog::new();
-        log.push("hdmi phy1 phy_init: rst@0x");
-        log.hex16(LOW.phy1 + PHY_RESET);
-        log.push("=0x00000000");
-        log.save();
         wait_ms(2);
-
-        // 7. Linux vc5_hdmi_phy_init: Set PLL bits 0x30
         let _ = write(LOW.phy1 + PHY_RESET, PHY_PLL_READY);
+
         let mut log = EarlyLog::new();
-        log.push("hdmi phy1 phy_init: rst@0x");
-        log.hex16(LOW.phy1 + PHY_RESET);
-        log.push("=0x");
-        log.hex8(PHY_PLL_READY);
-        log.push(" (cold phy1=0x30)");
+        log.push("phy1 seq 0xf->400->10->0->30");
         log.save();
         wait_ms(5);
 
-        // 8. Write observed cold power value (0x10 for port1)
+        // 8. Write final power (0x10 for port1) and log readbacks
         let _ = write(LOW.phy1 + PHY_POWER, PHY_POWER_PORT1);
         let readback_pwr = read(LOW.phy1 + PHY_POWER);
         let readback_rst = read(LOW.phy1 + PHY_RESET);
+
         let mut log = EarlyLog::new();
-        log.push("hdmi phy1 final: pwr@0x");
-        log.hex16(LOW.phy1 + PHY_POWER);
-        log.push("=0x");
-        log.hex8(PHY_POWER_PORT1);
-        log.push(" rb_pwr=0x");
+        log.push("phy1 fin pwr=");
         log.hex8(readback_pwr);
-        log.push(" rb_rst=0x");
+        log.save();
+
+        let mut log = EarlyLog::new();
+        log.push("phy1 fin rst=");
         log.hex8(readback_rst);
         log.save();
         wait_ms(5);
