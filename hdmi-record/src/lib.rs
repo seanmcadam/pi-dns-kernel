@@ -160,11 +160,17 @@ pub fn decide_hsm_clock_rate(current_hz: u32, max_hz: u32) -> ClockRateDecision 
     ClockRateDecision::SetRate(target)
 }
 
-/// Decide whether to update last_shut snapshot from live HOTPLUG register values.
+/// Check if HOTPLUG register shows connected display.
+/// Bit 0 indicates connected, but 0xffffffff (MISS) is a faulting read.
+fn hpd(v: u32) -> bool {
+    v != 0xffff_ffff && (v & 1) != 0
+}
+
+/// Decide whether to update last_shut snapshot from live HOTPLUG register values (LOW and HI aliases).
 /// Returns true if should update (at least one port has HPD), false if should skip to preserve good snapshot.
-/// Bit 0 of HOTPLUG register indicates connected display.
-pub fn should_update_last_shut_from_hotplug(hotplug0: u32, hotplug1: u32) -> bool {
-    (hotplug0 & 1) != 0 || (hotplug1 & 1) != 0
+/// Uses HPD-only decision (no pixel-valve fallback) to avoid updating from stale pv bit 0 when HPD is gone.
+pub fn should_update_last_shut_from_hotplug(hot0: u32, hot1: u32, hi0: u32, hi1: u32) -> bool {
+    hpd(hot0) || hpd(hot1) || hpd(hi0) || hpd(hi1)
 }
 
 /// Legacy: decide whether to update last_shut snapshot from cached port_mask.
@@ -329,36 +335,55 @@ mod tests {
     }
 
     #[test]
-    fn should_update_from_hotplug_port0_connected() {
-        // Port 0 has HPD (bit 0 set)
+    fn should_update_from_hotplug_port0_low_connected() {
+        // Port 0 LOW has HPD (bit 0 set)
         assert!(should_update_last_shut_from_hotplug(
+            0x0000_0001,
+            0x0000_0000,
+            0x0000_0000,
+            0x0000_0000
+        ));
+    }
+
+    #[test]
+    fn should_update_from_hotplug_port1_low_connected() {
+        // Port 1 LOW has HPD (bit 0 set)
+        assert!(should_update_last_shut_from_hotplug(
+            0x0000_0000,
+            0x0000_0001,
+            0x0000_0000,
+            0x0000_0000
+        ));
+    }
+
+    #[test]
+    fn should_update_from_hotplug_port0_hi_only() {
+        // Port 0 HI has HPD, LOW is 0 (some boards only show HPD on HI alias)
+        assert!(should_update_last_shut_from_hotplug(
+            0x0000_0000,
+            0x0000_0000,
             0x0000_0001,
             0x0000_0000
         ));
     }
 
     #[test]
-    fn should_update_from_hotplug_port1_connected() {
-        // Port 1 has HPD (bit 0 set)
+    fn should_update_from_hotplug_port1_hi_only() {
+        // Port 1 HI has HPD, LOW is 0
         assert!(should_update_last_shut_from_hotplug(
+            0x0000_0000,
+            0x0000_0000,
             0x0000_0000,
             0x0000_0001
         ));
     }
 
     #[test]
-    fn should_update_from_hotplug_both_connected() {
-        // Both ports have HPD
-        assert!(should_update_last_shut_from_hotplug(
-            0x0000_0001,
-            0x0000_0001
-        ));
-    }
-
-    #[test]
-    fn should_not_update_from_hotplug_both_down() {
-        // Neither port has HPD (bit 0 clear)
+    fn should_not_update_from_hotplug_all_down() {
+        // All four windows show no HPD (bit 0 clear)
         assert!(!should_update_last_shut_from_hotplug(
+            0x0000_0000,
+            0x0000_0000,
             0x0000_0000,
             0x0000_0000
         ));
@@ -369,7 +394,42 @@ mod tests {
         // Other bits set but not bit 0 (HPD)
         assert!(!should_update_last_shut_from_hotplug(
             0xFFFF_FFFE,
+            0xFFFF_FFFE,
+            0xFFFF_FFFE,
             0xFFFF_FFFE
+        ));
+    }
+
+    #[test]
+    fn should_not_update_from_hotplug_miss_low() {
+        // MISS (0xffffffff) on LOW windows - faulting read, not connected
+        assert!(!should_update_last_shut_from_hotplug(
+            0xFFFF_FFFF,
+            0xFFFF_FFFF,
+            0x0000_0000,
+            0x0000_0000
+        ));
+    }
+
+    #[test]
+    fn should_not_update_from_hotplug_miss_hi() {
+        // MISS (0xffffffff) on HI windows - faulting read, not connected
+        assert!(!should_update_last_shut_from_hotplug(
+            0x0000_0000,
+            0x0000_0000,
+            0xFFFF_FFFF,
+            0xFFFF_FFFF
+        ));
+    }
+
+    #[test]
+    fn should_not_update_from_hotplug_miss_all() {
+        // MISS (0xffffffff) on all windows - all faulting reads
+        assert!(!should_update_last_shut_from_hotplug(
+            0xFFFF_FFFF,
+            0xFFFF_FFFF,
+            0xFFFF_FFFF,
+            0xFFFF_FFFF
         ));
     }
 }
