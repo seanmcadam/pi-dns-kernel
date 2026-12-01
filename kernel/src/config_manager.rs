@@ -45,6 +45,11 @@ pub struct DisplayConfig {
     /// Off unless `display.hdmi_reset` is 1. Arms the extra HDMI
     /// shutdown before a reboot. The default reboot path does not use it.
     pub hdmi_reset: bool,
+    /// Off unless `display.hdmi_skip_phy_powerdown` is 1. When enabled,
+    /// clean_shutdown_before_reboot() skips PHY powerdown and clock stops
+    /// (but still captures pre values and blanks/releases framebuffer).
+    /// Pi4-only test option to check if our shutdown leaves PHY in bad state.
+    pub hdmi_skip_phy_powerdown: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -145,7 +150,10 @@ fn publish(config: &Config) {
     NTP_SERVE.store(config.ntp.serve, Ordering::Relaxed);
     NTP_TOKEN.store(ntp_hash(&config.ntp), Ordering::Relaxed);
     #[cfg(feature = "board-pi4")]
-    HDMI_RESET.store(config.display.hdmi_reset, Ordering::Relaxed);
+    {
+        HDMI_RESET.store(config.display.hdmi_reset, Ordering::Relaxed);
+        HDMI_SKIP_PHY_POWERDOWN.store(config.display.hdmi_skip_phy_powerdown, Ordering::Relaxed);
+    }
 }
 
 static NTP_SERVE: AtomicBool = AtomicBool::new(true);
@@ -284,6 +292,15 @@ pub fn board_detect() -> bool {
 #[cfg(feature = "board-pi4")]
 pub fn hdmi_reset() -> bool {
     HDMI_RESET.load(Ordering::Relaxed)
+}
+
+#[cfg(feature = "board-pi4")]
+static HDMI_SKIP_PHY_POWERDOWN: AtomicBool = AtomicBool::new(false);
+
+/// `display.hdmi_skip_phy_powerdown` from the loaded JSON. Missing means off.
+#[cfg(feature = "board-pi4")]
+pub fn hdmi_skip_phy_powerdown() -> bool {
+    HDMI_SKIP_PHY_POWERDOWN.load(Ordering::Relaxed)
 }
 
 pub fn load_config() -> Config {
@@ -656,12 +673,14 @@ pub fn set_display(vnc: u64, port: u64, password: &str, hdmi: u64) -> Result<(),
     let mut next = CURRENT.lock().clone().unwrap_or_else(default_config);
     let old = next.clone();
     let hdmi_reset = next.display.hdmi_reset;
+    let hdmi_skip_phy_powerdown = next.display.hdmi_skip_phy_powerdown;
     next.display = DisplayConfig {
         vnc: vnc != 0,
         vnc_port: port as u16,
         vnc_password: String::from(password),
         hdmi: hdmi != 0,
         hdmi_reset,
+        hdmi_skip_phy_powerdown,
     };
     let text = serialize_config(&next)?;
     match crate::fs::replace_file(crate::fs::CONFIG_NAME, text.as_bytes()) {
@@ -1139,6 +1158,7 @@ fn default_config() -> Config {
             vnc_password: String::new(),
             hdmi: false,
             hdmi_reset: false,
+            hdmi_skip_phy_powerdown: false,
         },
         timeout_ms: 3_000,
         board_detect: crate::board_rev::DETECT_DEFAULT,
@@ -1415,6 +1435,18 @@ fn config_from_value(value: &Value) -> Result<Config, String> {
         Some(1) => true,
         Some(_) => return Err(String::from("display.hdmi_reset: out of bounds (0..=1)")),
     };
+    let hdmi_skip_phy_powerdown = match display
+        .get("hdmi_skip_phy_powerdown")
+        .and_then(Value::as_u64)
+    {
+        None | Some(0) => false,
+        Some(1) => true,
+        Some(_) => {
+            return Err(String::from(
+                "display.hdmi_skip_phy_powerdown: out of bounds (0..=1)",
+            ))
+        }
+    };
     let vnc_port = display
         .get("vnc_port")
         .and_then(Value::as_u64)
@@ -1551,6 +1583,7 @@ fn config_from_value(value: &Value) -> Result<Config, String> {
             vnc_password: vnc_password.to_string(),
             hdmi,
             hdmi_reset,
+            hdmi_skip_phy_powerdown,
         },
         timeout_ms,
         board_detect,
@@ -1907,6 +1940,9 @@ fn display_fields(config: &Config) -> Vec<(String, Value)> {
     ];
     if config.display.hdmi_reset {
         fields.push((String::from("hdmi_reset"), Value::Number(1)));
+    }
+    if config.display.hdmi_skip_phy_powerdown {
+        fields.push((String::from("hdmi_skip_phy_powerdown"), Value::Number(1)));
     }
     fields
 }

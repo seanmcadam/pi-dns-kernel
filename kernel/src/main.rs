@@ -240,9 +240,26 @@ pub extern "C" fn kernel_main(entry_el: u64) -> ! {
         Err(()) => uart_write("[ERROR] Log task failed\r\n"),
     }
 
+    // Wait for log task to be fully live before logging
+    for _ in 0..1000 {
+        if task::log_live() {
+            break;
+        }
+        // Brief spin wait - log task starts quickly
+        for _ in 0..10000 {
+            core::hint::spin_loop();
+        }
+    }
+
     // Log shutdown record now that log task is live
     #[cfg(feature = "board-pi4")]
     hdmi_hw::log_shutdown_record();
+
+    // Log skip phy powerdown config if enabled
+    #[cfg(feature = "board-pi4")]
+    if config_manager::hdmi_skip_phy_powerdown() {
+        log::info!("hdmi skip phy powerdown (cfg)");
+    }
 
     match supervisor::launch(task::BLOCK_SLOT) {
         Ok(()) => uart_write("[OK] Block task running\r\n"),
