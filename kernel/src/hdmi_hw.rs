@@ -1060,13 +1060,13 @@ pub fn clean_shutdown_before_reboot() {
             let pwr0_post = read(LOW.phy0 + PHY_POWER);
             let phy1_post = read(LOW.phy1 + PHY_RESET);
             let pwr1_post = read(LOW.phy1 + PHY_POWER);
-            let mut line0 = Line::new();
+            let mut line0 = EarlyLog::new();
             line0.push("shut p0: phy=0x");
             line0.hex32(phy0_post);
             line0.push(" pwr=0x");
             line0.hex32(pwr0_post);
             crate::logger::announce(line0.text());
-            let mut line1 = Line::new();
+            let mut line1 = EarlyLog::new();
             line1.push("shut p1: phy=0x");
             line1.hex32(phy1_post);
             line1.push(" pwr=0x");
