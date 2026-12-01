@@ -126,8 +126,8 @@ impl ShutdownRecord {
             hsm_pre: 0,
             pm_pre: 0,
         };
-        // New 72-byte format includes pre-shutdown working values
-        if buf.len() >= 72 {
+        // New RECORD_LEN-byte format includes pre-shutdown working values
+        if buf.len() >= RECORD_LEN {
             rec.phy0_pre = u32::from_le_bytes([buf[48], buf[49], buf[50], buf[51]]);
             rec.pwr0_pre = u32::from_le_bytes([buf[52], buf[53], buf[54], buf[55]]);
             rec.phy1_pre = u32::from_le_bytes([buf[56], buf[57], buf[58], buf[59]]);
