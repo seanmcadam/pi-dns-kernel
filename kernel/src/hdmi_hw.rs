@@ -916,6 +916,8 @@ pub fn log_shutdown_record() {
                 log::info!("shut prev badmagic");
             }
             ShutdownRecordStatus::Valid(rec) => {
+                // Log all three lines first, then invalidate record.
+                // The FS write can block scheduler, so do it after logging completes.
                 log::info!(
                     "shut prev ran=1 steps=0x{:x} bl={} rel={}",
                     rec.steps,
@@ -931,8 +933,8 @@ pub fn log_shutdown_record() {
                 );
                 log::info!("shut prev hsm=0x{:x} pm=0x{:x}", rec.hsm_pre, rec.pm_pre);
 
-                // Invalidate the record now that it's been logged
-                // Zeroed record (magic==0) decodes as None
+                // Invalidate the record. Zeroed record (magic==0) decodes as None.
+                // Deferred to end of function so FS write doesn't block log task drain.
                 let zeros = [0u8; hdmi_record::RECORD_LEN];
                 if let Err(e) = crate::fs::write_named(REC_FILE, &zeros, false) {
                     log::warn!("shut prev clear failed: {:?}", e);
@@ -976,14 +978,18 @@ pub fn clean_shutdown_before_reboot() {
     rec.release_code = code;
     rec.set_step(1);
 
+    // Write HD_VID_CTL=0 (shared HD block, disables video output) for both paths
+    let _ = write(LOW.hd + HD_VID_CTL, 0);
+    rec.hd_post = read(LOW.hd + HD_VID_CTL);
+    rec.set_step(4);
+
     if skip_phy {
-        // Skip PHY powerdown and clock stops when testing
+        // Skip only PHY powerdown and clock stops when testing.
+        // HD_VID_CTL=0 (above) still runs to disable video output.
         rec.clk0_post = read(LOW.dvp + DVP_CLOCK_STOP);
         rec.set_step(2);
         rec.clk1_post = read(LOW.dvp1 + DVP_CLOCK_STOP);
         rec.set_step(3);
-        rec.hd_post = read(LOW.hd + HD_VID_CTL);
-        rec.set_step(4);
         rec.phy0_post = read(LOW.phy0 + PHY_POWER);
         rec.set_step(5);
         rec.phy1_post = read(LOW.phy1 + PHY_POWER);
@@ -998,11 +1004,6 @@ pub fn clean_shutdown_before_reboot() {
         let _ = write(LOW.dvp1 + DVP_CLOCK_STOP, 0x2);
         rec.clk1_post = read(LOW.dvp1 + DVP_CLOCK_STOP);
         rec.set_step(3);
-
-        // Write HD_VID_CTL=0 (shared HD block, disables video output)
-        let _ = write(LOW.hd + HD_VID_CTL, 0);
-        rec.hd_post = read(LOW.hd + HD_VID_CTL);
-        rec.set_step(4);
 
         // PHY reset/power-down port 0
         let _ = write(LOW.phy0 + PHY_RESET, 0xf);
