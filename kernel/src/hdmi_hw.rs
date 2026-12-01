@@ -856,7 +856,7 @@ pub fn load_shutdown_record() {
         return;
     }
 
-    let mut buf = [0u8; 60];
+    let mut buf = [0u8; hdmi_record::RECORD_LEN];
     let Ok(n) = crate::fs::read_named(REC_FILE, &mut buf) else {
         unsafe {
             PREV_SHUTDOWN_STATUS = ShutdownRecordStatus::ReadErr;
