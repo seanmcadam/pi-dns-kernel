@@ -916,8 +916,6 @@ pub fn log_shutdown_record() {
                 log::info!("shut prev badmagic");
             }
             ShutdownRecordStatus::Valid(rec) => {
-                // Log all three lines first, then invalidate record.
-                // The FS write can block scheduler, so do it after logging completes.
                 log::info!(
                     "shut prev ran=1 steps=0x{:x} bl={} rel={}",
                     rec.steps,
@@ -933,8 +931,8 @@ pub fn log_shutdown_record() {
                 );
                 log::info!("shut prev hsm=0x{:x} pm=0x{:x}", rec.hsm_pre, rec.pm_pre);
 
-                // Invalidate the record. Zeroed record (magic==0) decodes as None.
-                // Deferred to end of function so FS write doesn't block log task drain.
+                // Invalidate the record now that it's been logged
+                // Zeroed record (magic==0) decodes as None
                 let zeros = [0u8; hdmi_record::RECORD_LEN];
                 if let Err(e) = crate::fs::write_named(REC_FILE, &zeros, false) {
                     log::warn!("shut prev clear failed: {:?}", e);
