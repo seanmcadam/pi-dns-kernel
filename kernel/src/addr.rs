@@ -43,7 +43,7 @@ mod tests {
         0xFF84_1000,    // GIC
         0x0900_0000,    // virt PL011
         0x0800_0000,    // virt GICD
-        0x1_07D0_01000, // Pi 5 UART
+        0x0010_7D00_1000, // Pi 5 UART
         0x10_7E00_B880, // Pi 5 mailbox candidate
     ];
 
