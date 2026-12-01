@@ -96,7 +96,6 @@ const TAG_GET_CLOCK_STATE: u32 = 0x0003_0001;
 const TAG_SET_CLOCK_STATE: u32 = 0x0003_8001;
 const TAG_GET_CLOCK_RATE: u32 = 0x0003_0002;
 const TAG_GET_MAX_CLOCK_RATE: u32 = 0x0003_0004;
-const TAG_SET_CLOCK_RATE: u32 = 0x0003_8002;
 /// Clock IDs: 9 is PIXEL, 13 is HSM (register clock), 14 is PIXEL_BVB.
 /// Linux rpi-6.6.y arch/arm/boot/dts/broadcom/bcm2711-rpi.dtsi line 55:
 /// hdmi0: clocks = <&firmware_clocks 13>, <&firmware_clocks 14>, ...
@@ -1472,23 +1471,6 @@ pub fn msg_set_clock_state(id: u32, state: u32) -> [u32; 8] {
 /// Build GET_MAX_CLOCK_RATE message for warm recovery.
 pub fn msg_get_max_clock_rate(id: u32) -> [u32; 8] {
     get_clock_msg(TAG_GET_MAX_CLOCK_RATE, id)
-}
-
-/// Build SET_CLOCK_RATE message for warm recovery HSM clock init.
-/// skip_turbo=1 means don't exceed firmware's normal max (non-turbo).
-pub fn msg_set_clock_rate(id: u32, rate_hz: u32, skip_turbo: u32) -> [u32; 10] {
-    let mut msg = [0u32; 10];
-    msg[0] = 40; // buffer size
-    msg[1] = 0; // request code
-    msg[2] = TAG_SET_CLOCK_RATE;
-    msg[3] = 12; // value buffer size
-    msg[4] = 12; // request/response indicator
-    msg[5] = id;
-    msg[6] = rate_hz;
-    msg[7] = skip_turbo;
-    msg[8] = 0; // end tag
-    msg[9] = 0; // padding
-    msg
 }
 
 /// Clock ID constants for warm recovery.

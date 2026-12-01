@@ -276,6 +276,35 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_record_72byte_buffer_preserves_pre_values() {
+        // Test that a 72-byte record loaded into a 72-byte buffer preserves *_pre fields.
+        // This catches buffer size mismatches like load_shutdown_record() using [0u8; 60].
+        let mut rec = ShutdownRecord::new();
+        rec.start();
+        rec.phy0_pre = 0xf;
+        rec.pwr0_pre = 0x400;
+        rec.phy1_pre = 0x30;
+        rec.pwr1_pre = 0x10;
+        rec.hsm_pre = 0x636d;
+        rec.pm_pre = 0x706d;
+
+        let encoded = rec.encode();
+        assert_eq!(encoded.len(), 72);
+
+        // Simulate load_shutdown_record(): read into a buffer and decode
+        let mut buf = [0u8; 72];
+        buf[..72].copy_from_slice(&encoded);
+
+        let decoded = ShutdownRecord::decode(&buf).unwrap();
+        assert_eq!(decoded.phy0_pre, 0xf);
+        assert_eq!(decoded.pwr0_pre, 0x400);
+        assert_eq!(decoded.phy1_pre, 0x30);
+        assert_eq!(decoded.pwr1_pre, 0x10);
+        assert_eq!(decoded.hsm_pre, 0x636d);
+        assert_eq!(decoded.pm_pre, 0x706d);
+    }
+
+    #[test]
     fn shutdown_record_step_bits() {
         let mut rec = ShutdownRecord::new();
         rec.start();

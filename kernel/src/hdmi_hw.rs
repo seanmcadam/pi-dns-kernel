@@ -901,10 +901,13 @@ pub fn log_shutdown_record() {
             }
             ShutdownRecordStatus::Valid(rec) => {
                 log::info!(
-                    "shut prev ran=1 steps=0x{:x} bl={} rel={} phy=0x{:x}/0x{:x} pwr=0x{:x}/0x{:x} hsm=0x{:x} pm=0x{:x}",
+                    "shut prev ran=1 steps=0x{:x} bl={} rel={}",
                     rec.steps,
                     if rec.blank_ok == 1 { "ok" } else { "fail" },
-                    if rec.release_ok == 1 { "ok" } else { "fail" },
+                    if rec.release_ok == 1 { "ok" } else { "fail" }
+                );
+                log::info!(
+                    "shut prev phy=0x{:x}/0x{:x} pwr=0x{:x}/0x{:x} hsm=0x{:x} pm=0x{:x}",
                     rec.phy0_pre,
                     rec.phy1_pre,
                     rec.pwr0_pre,
@@ -1105,7 +1108,7 @@ fn mailbox_reenable_hdmi() {
     log.push(" (log-only)");
     log.save();
 
-    // Re-read HSM state and rate after setting
+    // Read HSM state and rate after ensuring clock is on
     let msg = crate::fb_con::msg_get_clock_state(crate::fb_con::CLOCK_HSM);
     let (after_state_ok, _after_state_code, after_state_val) = crate::fb_con::mbox_tag(&msg);
     let mut log = EarlyLog::new();
