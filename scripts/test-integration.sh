@@ -1340,14 +1340,16 @@ if grep -q "DHCP configured 10.0.2.15" qemu/dhcp-serial.txt; then
     sleep 10
     kill $FALLBACK_PID 2>/dev/null || true
     wait $FALLBACK_PID 2>/dev/null || true
-    # Extract text after "DHCP timeout", remove inline WARN interleaving, match 10.0.2.15.
-    # Interleaving splits the IP: "[INFO] DHCP timeout...10.[WARN]...,.2.15..." and ".0.2.15"
-    # After removing WARN fragment and collapsing: "10. .0.2.15" matches with flexible pattern.
+    # Extract lines before gratuitous ARP, remove inline WARN interleaving, match 10.0.2.15.
+    # Don't gate on contiguous "DHCP timeout" (heavy garbling can split it).
+    # Interleaving examples:
+    #   "[INFO] DHCP timeout...10.[WARN]...,.2.15..." and ".0.2.15"
+    #   "[IN[FO ]WA DHCP timeRN] out,D uHsingC sP tattimeout, statiicc  10.0.2.15"
     FALLBACK_TEXT=$(cat qemu/dhcp-fallback.txt)
     SERIAL_IP_FOUND=0
-    if echo "$FALLBACK_TEXT" | grep -q "DHCP timeout"; then
-        # Extract lines after DHCP timeout, remove inline WARN fragments, collapse whitespace
-        CLEANED=$(echo "$FALLBACK_TEXT" | sed -n '/DHCP timeout/,$p' | head -3 | \
+    if echo "$FALLBACK_TEXT" | grep -q "gratuitous ARP"; then
+        # Extract lines up to gratuitous ARP, remove inline WARN fragments, collapse whitespace
+        CLEANED=$(echo "$FALLBACK_TEXT" | sed -n '1,/gratuitous ARP/p' | \
                   sed 's/\[WARN\][^]]*\]//g; s/\[WARN\].*//g' | tr '\n' ' ' | \
                   sed 's/[[:space:]]\+/ /g')
         # Match 10.0.2.15 with flexible dots/spaces: 10 [. ]+ 0 [. ]+ 2 [. ]+ 15
