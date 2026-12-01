@@ -469,6 +469,11 @@ const DISPLAY_FIELDS: &[Field] = &[
         required: false,
         kind: FieldKind::U64 { min: 0, max: 1 },
     },
+    Field {
+        name: "hdmi_warm_reboot_mode",
+        required: false,
+        kind: FieldKind::U64 { min: 0, max: 2 },
+    },
 ];
 
 const BLOCK_FIELDS: &[Field] = &[

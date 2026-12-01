@@ -1101,8 +1101,20 @@ pub fn prepare_reboot() {
     } else {
         report_shut("hdmi shut linux", false);
     }
+
+    // Send RPI_FIRMWARE_NOTIFY_REBOOT mailbox tag (0x00030048) before watchdog reset
     let notify = shut_step(start, budget, &notify_msg());
     log_shut("hdmi shut notify", notify, true);
+
+    // Log notify result
+    let notify_ok = if notify.0 { 1 } else { 0 };
+    let notify_code = notify.1;
+    log::info!(
+        "shut notify_reboot ok={} code=0x{:08x}",
+        notify_ok,
+        notify_code
+    );
+
     let rsts = crate::hdmi_hw::pm_rsts();
     let mut line = Line::new();
     line.push("n=");

@@ -948,13 +948,37 @@ pub fn log_shutdown_record() {
 /// Clean HDMI shutdown before software reboot. Called from prepare_reboot()
 /// before watchdog reset. Blank/release framebuffer, stop clocks, power down PHY.
 /// Records results in shutdown record for next boot. Pi4 only.
+/// Implements three warm reboot modes:
+/// - Mode 0 (current): blank, release, HD_VID_CTL=0, clock stop, PHY reset/power 0
+/// - Mode 1 (linux): blank, HD_VID_CTL=0, clock stop, PHY reset 0xf / power 0x400
+///   Matches Linux vc5_hdmi_phy_disable (drivers/gpu/drm/vc4/vc4_hdmi_phy.c)
+/// - Mode 2 (untouched): no HDMI/PHY/pixelvalve register writes
+/// Mode takes precedence. When mode is 0, hdmi_skip_phy_powerdown maps to untouched.
 pub fn clean_shutdown_before_reboot() {
     let mut rec = hdmi_record::ShutdownRecord::new();
     rec.start();
 
+    let mode = crate::config_manager::hdmi_warm_reboot_mode();
     let skip_phy = crate::config_manager::hdmi_skip_phy_powerdown();
-    if skip_phy {
-        log::info!("shut skip phy powerdown (cfg)");
+
+    // Determine effective mode: mode takes precedence, skip_phy maps to untouched when mode is 0
+    let effective_mode = if mode != 0 {
+        mode
+    } else if skip_phy {
+        2 // untouched
+    } else {
+        0 // current
+    };
+
+    match effective_mode {
+        0 => log::info!("shut mode 0 (current)"),
+        1 => log::info!("shut mode 1 (linux)"),
+        2 => log::info!("shut mode 2 (untouched)"),
+        _ => log::info!("shut mode {} (unknown, using current)", effective_mode),
+    }
+
+    if skip_phy && mode == 0 {
+        log::info!("shut skip_phy_powerdown -> mode 2 (untouched)");
     }
 
     // Capture working register values BEFORE shutdown sequence
@@ -965,58 +989,122 @@ pub fn clean_shutdown_before_reboot() {
     rec.hsm_pre = read(CM_HSMCTL);
     rec.pm_pre = read(PM_HDMI);
 
-    // Blank screen (TAG_BLANK 0x00040002 value=1)
-    let blank_msg = crate::fb_con::msg_blank(1);
-    let (ok, code, _) = crate::fb_con::mbox_tag(&blank_msg);
-    rec.blank_ok = if ok { 1 } else { 0 };
-    rec.blank_code = code;
-    rec.set_step(0);
+    match effective_mode {
+        2 => {
+            // Mode 2: untouched - no HDMI/PHY/pixelvalve register writes
+            rec.blank_ok = 0;
+            rec.blank_code = 0;
+            rec.release_ok = 0;
+            rec.release_code = 0;
+            rec.hd_post = read(LOW.hd + HD_VID_CTL);
+            rec.clk0_post = read(LOW.dvp + DVP_CLOCK_STOP);
+            rec.clk1_post = read(LOW.dvp1 + DVP_CLOCK_STOP);
+            rec.phy0_post = read(LOW.phy0 + PHY_POWER);
+            rec.phy1_post = read(LOW.phy1 + PHY_POWER);
+        }
+        1 => {
+            // Mode 1: linux - blank, HD_VID_CTL=0, clock stop, PHY reset 0xf / power 0x400
+            // Matches Linux vc5_hdmi_phy_disable: drivers/gpu/drm/vc4/vc4_hdmi_phy.c
 
-    // Release buffer (TAG_RELEASE 0x00048001)
-    let release_msg = crate::fb_con::msg_release();
-    let (ok, code, _) = crate::fb_con::mbox_tag(&release_msg);
-    rec.release_ok = if ok { 1 } else { 0 };
-    rec.release_code = code;
-    rec.set_step(1);
+            // Blank screen (TAG_BLANK 0x00040002 value=1)
+            let blank_msg = crate::fb_con::msg_blank(1);
+            let (ok, code, _) = crate::fb_con::mbox_tag(&blank_msg);
+            rec.blank_ok = if ok { 1 } else { 0 };
+            rec.blank_code = code;
+            rec.set_step(0);
 
-    // Write HD_VID_CTL=0 (shared HD block, disables video output) for both paths
-    let _ = write(LOW.hd + HD_VID_CTL, 0);
-    rec.hd_post = read(LOW.hd + HD_VID_CTL);
-    rec.set_step(4);
+            // Release buffer not done in Linux path
+            rec.release_ok = 0;
+            rec.release_code = 0;
+            rec.set_step(1);
 
-    if skip_phy {
-        // Skip only PHY powerdown and clock stops when testing.
-        // HD_VID_CTL=0 (above) still runs to disable video output.
-        rec.clk0_post = read(LOW.dvp + DVP_CLOCK_STOP);
-        rec.set_step(2);
-        rec.clk1_post = read(LOW.dvp1 + DVP_CLOCK_STOP);
-        rec.set_step(3);
-        rec.phy0_post = read(LOW.phy0 + PHY_POWER);
-        rec.set_step(5);
-        rec.phy1_post = read(LOW.phy1 + PHY_POWER);
-        rec.set_step(6);
-    } else {
-        // Set CLOCK_STOP PIXEL bit (bit 1) for port 0
-        let _ = write(LOW.dvp + DVP_CLOCK_STOP, 0x2);
-        rec.clk0_post = read(LOW.dvp + DVP_CLOCK_STOP);
-        rec.set_step(2);
+            // Write HD_VID_CTL=0 (shared HD block, disables video output)
+            let _ = write(LOW.hd + HD_VID_CTL, 0);
+            rec.hd_post = read(LOW.hd + HD_VID_CTL);
+            rec.set_step(4);
 
-        // Set CLOCK_STOP PIXEL bit (bit 1) for port 1
-        let _ = write(LOW.dvp1 + DVP_CLOCK_STOP, 0x2);
-        rec.clk1_post = read(LOW.dvp1 + DVP_CLOCK_STOP);
-        rec.set_step(3);
+            // Set CLOCK_STOP PIXEL bit (bit 1) for port 0
+            let _ = write(LOW.dvp + DVP_CLOCK_STOP, 0x2);
+            rec.clk0_post = read(LOW.dvp + DVP_CLOCK_STOP);
+            rec.set_step(2);
 
-        // PHY reset/power-down port 0
-        let _ = write(LOW.phy0 + PHY_RESET, 0xf);
-        let _ = write(LOW.phy0 + PHY_POWER, 0);
-        rec.phy0_post = read(LOW.phy0 + PHY_POWER);
-        rec.set_step(5);
+            // Set CLOCK_STOP PIXEL bit (bit 1) for port 1
+            let _ = write(LOW.dvp1 + DVP_CLOCK_STOP, 0x2);
+            rec.clk1_post = read(LOW.dvp1 + DVP_CLOCK_STOP);
+            rec.set_step(3);
 
-        // PHY reset/power-down port 1
-        let _ = write(LOW.phy1 + PHY_RESET, 0xf);
-        let _ = write(LOW.phy1 + PHY_POWER, 0);
-        rec.phy1_post = read(LOW.phy1 + PHY_POWER);
-        rec.set_step(6);
+            // PHY reset 0xf, power 0x400 for port 0 (Linux vc5_hdmi_phy_disable)
+            let _ = write(LOW.phy0 + PHY_RESET, 0xf);
+            let _ = write(LOW.phy0 + PHY_POWER, 0x400);
+            rec.phy0_post = read(LOW.phy0 + PHY_POWER);
+            rec.set_step(5);
+
+            // Wait at least 20ms after PHY power writes (Linux requirement)
+            crate::timer::delay_ms(20);
+
+            // PHY reset 0xf, power 0x400 for port 1
+            let _ = write(LOW.phy1 + PHY_RESET, 0xf);
+            let _ = write(LOW.phy1 + PHY_POWER, 0x400);
+            rec.phy1_post = read(LOW.phy1 + PHY_POWER);
+            rec.set_step(6);
+
+            // Read back and log values after the wait
+            let phy0_post_wait = read(LOW.phy0 + PHY_RESET);
+            let pwr0_post_wait = read(LOW.phy0 + PHY_POWER);
+            let phy1_post_wait = read(LOW.phy1 + PHY_RESET);
+            let pwr1_post_wait = read(LOW.phy1 + PHY_POWER);
+            log::info!(
+                "shut linux readback: phy0=0x{:x} pwr0=0x{:x} phy1=0x{:x} pwr1=0x{:x}",
+                phy0_post_wait,
+                pwr0_post_wait,
+                phy1_post_wait,
+                pwr1_post_wait
+            );
+        }
+        _ => {
+            // Mode 0: current behavior (default)
+
+            // Blank screen (TAG_BLANK 0x00040002 value=1)
+            let blank_msg = crate::fb_con::msg_blank(1);
+            let (ok, code, _) = crate::fb_con::mbox_tag(&blank_msg);
+            rec.blank_ok = if ok { 1 } else { 0 };
+            rec.blank_code = code;
+            rec.set_step(0);
+
+            // Release buffer (TAG_RELEASE 0x00048001)
+            let release_msg = crate::fb_con::msg_release();
+            let (ok, code, _) = crate::fb_con::mbox_tag(&release_msg);
+            rec.release_ok = if ok { 1 } else { 0 };
+            rec.release_code = code;
+            rec.set_step(1);
+
+            // Write HD_VID_CTL=0 (shared HD block, disables video output)
+            let _ = write(LOW.hd + HD_VID_CTL, 0);
+            rec.hd_post = read(LOW.hd + HD_VID_CTL);
+            rec.set_step(4);
+
+            // Set CLOCK_STOP PIXEL bit (bit 1) for port 0
+            let _ = write(LOW.dvp + DVP_CLOCK_STOP, 0x2);
+            rec.clk0_post = read(LOW.dvp + DVP_CLOCK_STOP);
+            rec.set_step(2);
+
+            // Set CLOCK_STOP PIXEL bit (bit 1) for port 1
+            let _ = write(LOW.dvp1 + DVP_CLOCK_STOP, 0x2);
+            rec.clk1_post = read(LOW.dvp1 + DVP_CLOCK_STOP);
+            rec.set_step(3);
+
+            // PHY reset/power-down port 0
+            let _ = write(LOW.phy0 + PHY_RESET, 0xf);
+            let _ = write(LOW.phy0 + PHY_POWER, 0);
+            rec.phy0_post = read(LOW.phy0 + PHY_POWER);
+            rec.set_step(5);
+
+            // PHY reset/power-down port 1
+            let _ = write(LOW.phy1 + PHY_RESET, 0xf);
+            let _ = write(LOW.phy1 + PHY_POWER, 0);
+            rec.phy1_post = read(LOW.phy1 + PHY_POWER);
+            rec.set_step(6);
+        }
     }
 
     // Write record to HDMIREC.BIN

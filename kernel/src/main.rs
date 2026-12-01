@@ -244,10 +244,21 @@ pub extern "C" fn kernel_main(entry_el: u64) -> ! {
     #[cfg(feature = "board-pi4")]
     hdmi_hw::log_shutdown_record();
 
-    // Log skip phy powerdown config if enabled
+    // Log HDMI warm reboot config
     #[cfg(feature = "board-pi4")]
-    if config_manager::hdmi_skip_phy_powerdown() {
-        log::info!("hdmi skip phy powerdown (cfg)");
+    {
+        let mode = config_manager::hdmi_warm_reboot_mode();
+        let mode_name = match mode {
+            0 => "current",
+            1 => "linux",
+            2 => "untouched",
+            _ => "unknown",
+        };
+        log::info!("hdmi warm_reboot_mode {} ({})", mode, mode_name);
+
+        if config_manager::hdmi_skip_phy_powerdown() {
+            log::info!("hdmi skip_phy_powerdown (cfg, maps to untouched when mode=0)");
+        }
     }
 
     // Poll log task until queue drains. log-el0 yields after each line (main.rs:79),

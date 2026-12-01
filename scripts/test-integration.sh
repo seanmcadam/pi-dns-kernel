@@ -53,7 +53,7 @@ if grep -q "DNS Server ready" qemu/boot-output.txt && \
    grep -q "MMU and caches enabled" qemu/boot-output.txt && \
    grep -q "Entered at EL1" qemu/boot-output.txt && \
    grep -q "Running at EL1" qemu/boot-output.txt && \
-   grep -q "version 0.2.19" qemu/boot-output.txt && \
+   grep -q "version 0.2.20" qemu/boot-output.txt && \
    grep -q "boot unknown" qemu/boot-output.txt; then
     echo "✓ Kernel booted successfully"
     TESTS_PASSED=$((TESTS_PASSED + 1))
@@ -155,7 +155,7 @@ echo "Test 5: HTTP GET /status"
 if command -v curl &> /dev/null; then
     if timeout 5 curl -s -u admin:admin http://127.0.0.1:${HTTP_HOST_PORT}/status > qemu/http-status.txt 2>&1; then
         RESULT=$(cat qemu/http-status.txt)
-        if echo "$RESULT" | grep -q '"status":"running"' && echo "$RESULT" | grep -q '"version":"0.2.19"'; then
+        if echo "$RESULT" | grep -q '"status":"running"' && echo "$RESULT" | grep -q '"version":"0.2.20"'; then
             echo "✓ HTTP request successful, server is running"
             TESTS_PASSED=$((TESTS_PASSED + 1))
         else
@@ -328,7 +328,7 @@ if html.lstrip().startswith("{"):
 if forced.get("status") != "running" or plain.get("status") != "running":
     print("json", forced.get("status"), plain.get("status"))
     sys.exit(1)
-if forced.get("version") != plain.get("version") or "0.2.19" not in html:
+if forced.get("version") != plain.get("version") or "0.2.20" not in html:
     print("version", forced.get("version"), plain.get("version"))
     sys.exit(1)
 if "<pre>" not in dns_page or "&quot;upstreams&quot;: [" not in dns_page:
@@ -2232,6 +2232,44 @@ status, restored = req("POST", "/config/file/config", baseline.decode(), {"Conte
 if status != 200:
     fail("hdmi_skip_phy_powerdown restore %s" % restored[:180])
 print("hdmi_skip_phy_powerdown ok")
+
+# Test hdmi_warm_reboot_mode config field acceptance and bounds
+status, baseline2 = req("GET", "/config/file/config")
+if status != 200:
+    fail("config baseline2 %s" % status)
+doc2 = json.loads(baseline2)
+# Test mode 0 (current, default)
+doc2["display"]["hdmi_warm_reboot_mode"] = 0
+body = json.dumps(doc2, separators=(",", ":"))
+status, applied = req("POST", "/config/file/config", body, {"Content-Type": "application/json"})
+if status != 200:
+    fail("hdmi_warm_reboot_mode=0 upload %s" % status)
+# Test mode 1 (linux)
+doc2["display"]["hdmi_warm_reboot_mode"] = 1
+body = json.dumps(doc2, separators=(",", ":"))
+status, applied = req("POST", "/config/file/config", body, {"Content-Type": "application/json"})
+if status != 200 or b"applied" not in applied:
+    fail("hdmi_warm_reboot_mode=1 upload %s %s" % (status, applied[:180]))
+status, readback = req("GET", "/config/file/config")
+if status != 200 or b'"hdmi_warm_reboot_mode": 1' not in readback:
+    fail("hdmi_warm_reboot_mode not persisted %s" % readback[:300])
+# Test mode 2 (untouched)
+doc2["display"]["hdmi_warm_reboot_mode"] = 2
+body = json.dumps(doc2, separators=(",", ":"))
+status, applied = req("POST", "/config/file/config", body, {"Content-Type": "application/json"})
+if status != 200:
+    fail("hdmi_warm_reboot_mode=2 upload %s" % status)
+# Test out of bounds (3 should be rejected)
+doc2["display"]["hdmi_warm_reboot_mode"] = 3
+body = json.dumps(doc2, separators=(",", ":"))
+status, err = req("POST", "/config/file/config", body, {"Content-Type": "application/json"})
+if status != 400 or b"out of bounds" not in err:
+    fail("hdmi_warm_reboot_mode=3 should reject %s %s" % (status, err[:180]))
+# Restore baseline
+status, restored = req("POST", "/config/file/config", baseline2.decode(), {"Content-Type": "application/json"})
+if status != 200:
+    fail("hdmi_warm_reboot_mode restore %s" % restored[:180])
+print("hdmi_warm_reboot_mode ok")
 PY
 then
     echo "✓ VNC is off until HTTP enables it"
@@ -2244,9 +2282,11 @@ then
     TESTS_PASSED=$((TESTS_PASSED + 1))
     echo "✓ Config accepts display.hdmi_skip_phy_powerdown and rejects out-of-bounds"
     TESTS_PASSED=$((TESTS_PASSED + 1))
+    echo "✓ Config accepts display.hdmi_warm_reboot_mode (0-2) and rejects out-of-bounds"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
 else
     echo "✗ VNC display test failed"
-    TESTS_FAILED=$((TESTS_FAILED + 5))
+    TESTS_FAILED=$((TESTS_FAILED + 6))
 fi
 curl -s -u admin:admin --max-time 25 -X POST \
     -H "Content-Type: application/x-www-form-urlencoded" \
@@ -2652,12 +2692,12 @@ def uptime():
     return json.loads(page)
 
 status, home, _ = req("GET", "/")
-if status != 200 or b'href="/firmware"' not in home or b"0.2.19" not in home:
+if status != 200 or b'href="/firmware"' not in home or b"0.2.20" not in home:
     fail("home missing firmware link %s" % home[:300])
 status, page, _ = req("GET", "/firmware")
 if status != 200 or b"Firmware update" not in page or b"FWTEST.BIN" not in page:
     fail("firmware page %s %s" % (status, page[:300]))
-if b"tryboot flag: no" not in page or b"confirm('Reboot this machine?')" not in page or b"0.2.19" not in page or b"Promote" not in page or b"Rollback" not in page:
+if b"tryboot flag: no" not in page or b"confirm('Reboot this machine?')" not in page or b"0.2.20" not in page or b"Promote" not in page or b"Rollback" not in page:
     fail("firmware page flags %s" % page[:400])
 status, _, _ = req("GET", "/firmware", auth=False)
 if status != 401:
@@ -2673,7 +2713,7 @@ doc = uptime()
 for key in ("version", "fw_staged", "fw_bytes", "fw_backup", "fw_tryboot", "fw_tryboot_hw", "fw_tryboot_file", "fw_temp", "fw_sha256", "fw_result", "fw_phase", "fw_progress", "fw_total", "fw_booted", "fw_boot_sha256", "fw_bak"):
     if key not in doc:
         fail("status missing %s" % key)
-if doc["fw_backup"] != 1 or doc["fw_tryboot_hw"] != 0 or doc["fw_tryboot"] != 0 or doc["fw_tryboot_file"] != 0 or doc["fw_staged"] != 0 or doc["version"] != "0.2.19" or doc["fw_booted"] != "unknown":
+if doc["fw_backup"] != 1 or doc["fw_tryboot_hw"] != 0 or doc["fw_tryboot"] != 0 or doc["fw_tryboot_file"] != 0 or doc["fw_staged"] != 0 or doc["version"] != "0.2.20" or doc["fw_booted"] != "unknown":
     fail("initial firmware status %s" % doc)
 if doc.get("fs_mounted") != 1 or doc.get("sd_state") != "virtio" or doc.get("sd_blocks", 0) < 1 or doc.get("sd_error") != "" or doc.get("sd_mode") != "none" or doc.get("sd_clock_hz") != 0:
     fail("sd status %s" % {k: doc.get(k) for k in ("sd_state", "sd_error", "sd_blocks", "fs_mounted", "sd_mode", "sd_clock_hz")})
@@ -2920,12 +2960,12 @@ while time.time() < deadline:
         serial = open(serial_path, "rb").read()
         if b"power: reboot" not in serial or b"power: psci reset" not in serial:
             fail("firmware reboot did not log the reset")
-        if doc.get("fw_booted") != "unknown" or doc.get("fw_result") == "reboot requested" or doc.get("version") != "0.2.19":
+        if doc.get("fw_booted") != "unknown" or doc.get("fw_result") == "reboot requested" or doc.get("version") != "0.2.20":
             fail("boot report %s" % {k: doc.get(k) for k in ("fw_booted", "fw_result", "version")})
         if doc.get("fw_result") != "normal boot":
             fail("stale reboot result %s" % doc.get("fw_result"))
         serial_now = open(serial_path, "rb").read()
-        if b"version 0.2.19" not in serial_now or b"boot unknown" not in serial_now:
+        if b"version 0.2.20" not in serial_now or b"boot unknown" not in serial_now:
             fail("boot log missing version")
         print("reboot", before, doc["uptime"], "banners", old_n, new_n)
         break

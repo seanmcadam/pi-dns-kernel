@@ -50,6 +50,12 @@ pub struct DisplayConfig {
     /// (but still captures pre values and blanks/releases framebuffer).
     /// Pi4-only test option to check if our shutdown leaves PHY in bad state.
     pub hdmi_skip_phy_powerdown: bool,
+    /// Warm reboot HDMI shutdown mode. 0 = current behavior (default),
+    /// 1 = 'linux' (blank, stop pixelvalve, PHY reset 0xf and power 0x400,
+    /// matching Linux vc5_hdmi_phy_disable), 2 = 'untouched' (no HDMI writes).
+    /// Mode takes precedence: when mode is 0, hdmi_skip_phy_powerdown maps to
+    /// 'untouched'. Pi4-only.
+    pub hdmi_warm_reboot_mode: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -153,6 +159,7 @@ fn publish(config: &Config) {
     {
         HDMI_RESET.store(config.display.hdmi_reset, Ordering::Relaxed);
         HDMI_SKIP_PHY_POWERDOWN.store(config.display.hdmi_skip_phy_powerdown, Ordering::Relaxed);
+        HDMI_WARM_REBOOT_MODE.store(config.display.hdmi_warm_reboot_mode, Ordering::Relaxed);
     }
 }
 
@@ -296,11 +303,19 @@ pub fn hdmi_reset() -> bool {
 
 #[cfg(feature = "board-pi4")]
 static HDMI_SKIP_PHY_POWERDOWN: AtomicBool = AtomicBool::new(false);
+static HDMI_WARM_REBOOT_MODE: AtomicU8 = AtomicU8::new(0);
 
 /// `display.hdmi_skip_phy_powerdown` from the loaded JSON. Missing means off.
 #[cfg(feature = "board-pi4")]
 pub fn hdmi_skip_phy_powerdown() -> bool {
     HDMI_SKIP_PHY_POWERDOWN.load(Ordering::Relaxed)
+}
+
+/// `display.hdmi_warm_reboot_mode` from the loaded JSON. Missing means 0 (current behavior).
+/// 0 = current, 1 = linux (blank, stop pixelvalve, PHY 0xf/0x400), 2 = untouched.
+#[cfg(feature = "board-pi4")]
+pub fn hdmi_warm_reboot_mode() -> u8 {
+    HDMI_WARM_REBOOT_MODE.load(Ordering::Relaxed)
 }
 
 pub fn load_config() -> Config {
@@ -1159,6 +1174,7 @@ fn default_config() -> Config {
             hdmi: false,
             hdmi_reset: false,
             hdmi_skip_phy_powerdown: false,
+            hdmi_warm_reboot_mode: 0,
         },
         timeout_ms: 3_000,
         board_detect: crate::board_rev::DETECT_DEFAULT,
@@ -1447,6 +1463,16 @@ fn config_from_value(value: &Value) -> Result<Config, String> {
             ))
         }
     };
+    let hdmi_warm_reboot_mode = match display.get("hdmi_warm_reboot_mode").and_then(Value::as_u64) {
+        None | Some(0) => 0,
+        Some(1) => 1,
+        Some(2) => 2,
+        Some(_) => {
+            return Err(String::from(
+                "display.hdmi_warm_reboot_mode: out of bounds (0..=2)",
+            ))
+        }
+    };
     let vnc_port = display
         .get("vnc_port")
         .and_then(Value::as_u64)
@@ -1584,6 +1610,7 @@ fn config_from_value(value: &Value) -> Result<Config, String> {
             hdmi,
             hdmi_reset,
             hdmi_skip_phy_powerdown,
+            hdmi_warm_reboot_mode,
         },
         timeout_ms,
         board_detect,
@@ -1943,6 +1970,12 @@ fn display_fields(config: &Config) -> Vec<(String, Value)> {
     }
     if config.display.hdmi_skip_phy_powerdown {
         fields.push((String::from("hdmi_skip_phy_powerdown"), Value::Number(1)));
+    }
+    if config.display.hdmi_warm_reboot_mode != 0 {
+        fields.push((
+            String::from("hdmi_warm_reboot_mode"),
+            Value::Number(config.display.hdmi_warm_reboot_mode as u64),
+        ));
     }
     fields
 }
