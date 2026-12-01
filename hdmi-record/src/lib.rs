@@ -3,7 +3,8 @@
 use core::option::Option::{None, Some};
 
 /// Shutdown record for clean_shutdown_before_reboot results.
-/// 48-byte binary structure written to HDMIREC.BIN.
+/// 72-byte binary structure written to HDMIREC.BIN.
+/// Stores both pre-shutdown working values (phy0_pre, pwr0_pre, etc.) and post-shutdown results.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShutdownRecord {
@@ -19,6 +20,13 @@ pub struct ShutdownRecord {
     pub hd_post: u32,
     pub phy0_post: u32,
     pub phy1_post: u32,
+    // Pre-shutdown working values (captured before blank/release/power-down)
+    pub phy0_pre: u32, // PHY_RESET port 0 before shutdown
+    pub pwr0_pre: u32, // PHY_POWER port 0 before shutdown
+    pub phy1_pre: u32, // PHY_RESET port 1 before shutdown
+    pub pwr1_pre: u32, // PHY_POWER port 1 before shutdown
+    pub hsm_pre: u32,  // CM_HSMCTL before shutdown
+    pub pm_pre: u32,   // PM_HDMI before shutdown
 }
 
 impl Default for ShutdownRecord {
@@ -44,6 +52,12 @@ impl ShutdownRecord {
             hd_post: 0,
             phy0_post: 0,
             phy1_post: 0,
+            phy0_pre: 0,
+            pwr0_pre: 0,
+            phy1_pre: 0,
+            pwr1_pre: 0,
+            hsm_pre: 0,
+            pm_pre: 0,
         }
     }
 
@@ -57,9 +71,9 @@ impl ShutdownRecord {
         self.steps |= 1 << bit;
     }
 
-    /// Encode to 48-byte buffer.
-    pub fn encode(&self) -> [u8; 48] {
-        let mut buf = [0u8; 48];
+    /// Encode to 72-byte buffer.
+    pub fn encode(&self) -> [u8; 72] {
+        let mut buf = [0u8; 72];
         buf[0..4].copy_from_slice(&self.magic.to_le_bytes());
         buf[4..8].copy_from_slice(&self.ran.to_le_bytes());
         buf[8..12].copy_from_slice(&self.steps.to_le_bytes());
@@ -72,16 +86,23 @@ impl ShutdownRecord {
         buf[36..40].copy_from_slice(&self.hd_post.to_le_bytes());
         buf[40..44].copy_from_slice(&self.phy0_post.to_le_bytes());
         buf[44..48].copy_from_slice(&self.phy1_post.to_le_bytes());
+        buf[48..52].copy_from_slice(&self.phy0_pre.to_le_bytes());
+        buf[52..56].copy_from_slice(&self.pwr0_pre.to_le_bytes());
+        buf[56..60].copy_from_slice(&self.phy1_pre.to_le_bytes());
+        buf[60..64].copy_from_slice(&self.pwr1_pre.to_le_bytes());
+        buf[64..68].copy_from_slice(&self.hsm_pre.to_le_bytes());
+        buf[68..72].copy_from_slice(&self.pm_pre.to_le_bytes());
         buf
     }
 
     /// Decode from buffer. Returns None if buffer too short, magic is 0, or invalid magic.
     /// Treats magic==0 as none (for invalidated/zeroed records).
+    /// Accepts old 48-byte format (pre fields default to 0) and new 72-byte format.
     pub fn decode(buf: &[u8]) -> Option<Self> {
         if buf.len() < 48 {
             return None;
         }
-        let rec = Self {
+        let mut rec = Self {
             magic: u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
             ran: u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]),
             steps: u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
@@ -94,7 +115,22 @@ impl ShutdownRecord {
             hd_post: u32::from_le_bytes([buf[36], buf[37], buf[38], buf[39]]),
             phy0_post: u32::from_le_bytes([buf[40], buf[41], buf[42], buf[43]]),
             phy1_post: u32::from_le_bytes([buf[44], buf[45], buf[46], buf[47]]),
+            phy0_pre: 0,
+            pwr0_pre: 0,
+            phy1_pre: 0,
+            pwr1_pre: 0,
+            hsm_pre: 0,
+            pm_pre: 0,
         };
+        // New 72-byte format includes pre-shutdown working values
+        if buf.len() >= 72 {
+            rec.phy0_pre = u32::from_le_bytes([buf[48], buf[49], buf[50], buf[51]]);
+            rec.pwr0_pre = u32::from_le_bytes([buf[52], buf[53], buf[54], buf[55]]);
+            rec.phy1_pre = u32::from_le_bytes([buf[56], buf[57], buf[58], buf[59]]);
+            rec.pwr1_pre = u32::from_le_bytes([buf[60], buf[61], buf[62], buf[63]]);
+            rec.hsm_pre = u32::from_le_bytes([buf[64], buf[65], buf[66], buf[67]]);
+            rec.pm_pre = u32::from_le_bytes([buf[68], buf[69], buf[70], buf[71]]);
+        }
         // Treat magic==0 as none (invalidated record)
         if rec.magic == 0 || rec.magic != Self::MAGIC {
             return None;
@@ -211,11 +247,32 @@ mod tests {
         assert_eq!(rec.blank_ok, 1);
         assert_eq!(rec.release_ok, 1);
 
+        rec.phy0_pre = 0xf;
+        rec.pwr0_pre = 0x400;
+        rec.phy1_pre = 0x30;
+        rec.pwr1_pre = 0x10;
+        rec.hsm_pre = 0x636d;
+        rec.pm_pre = 0x706d;
+
         let buf = rec.encode();
-        assert_eq!(buf.len(), 48);
+        assert_eq!(buf.len(), 72);
 
         let decoded = ShutdownRecord::decode(&buf).unwrap();
         assert_eq!(decoded, rec);
+    }
+
+    #[test]
+    fn shutdown_record_old_48byte_format() {
+        // Old 48-byte format should decode with pre fields defaulting to 0
+        let mut old_buf = [0u8; 48];
+        old_buf[0..4].copy_from_slice(&ShutdownRecord::MAGIC.to_le_bytes());
+        old_buf[4..8].copy_from_slice(&1u32.to_le_bytes());
+
+        let decoded = ShutdownRecord::decode(&old_buf);
+        assert!(decoded.is_some());
+        let rec = decoded.unwrap();
+        assert_eq!(rec.magic, ShutdownRecord::MAGIC);
+        assert_eq!(rec.phy0_pre, 0); // defaults to 0 for old format
     }
 
     #[test]
