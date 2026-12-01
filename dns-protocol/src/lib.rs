@@ -40,7 +40,7 @@ mod tests {
 
         let packet = DnsPacket::parse(&query).expect("Failed to parse query");
         assert_eq!(packet.header.id, 0x1234);
-        assert_eq!(packet.header.qr, false);
+        assert!(!packet.header.qr);
         assert_eq!(packet.questions.len(), 1);
         assert_eq!(packet.questions[0].name, "example.com");
         assert_eq!(packet.questions[0].qtype, QueryType::A);

@@ -1002,10 +1002,10 @@ not a domain line
         assert_eq!(&a[8..], b".LST");
         assert!(a[..8].iter().all(|byte| byte.is_ascii_hexdigit()));
         assert_eq!(a.len(), 12);
-        assert!(URL_MAX <= 8);
-        assert!(LIST_MAX_BYTES >= 4 * 1024 * 1024);
-        assert!(LIST_MAX_BYTES <= 8 * 1024 * 1024);
-        assert!(LIST_MAX_ENTRIES <= 400_000);
+        const { assert!(URL_MAX <= 8) };
+        const { assert!(LIST_MAX_BYTES >= 4 * 1024 * 1024) };
+        const { assert!(LIST_MAX_BYTES <= 8 * 1024 * 1024) };
+        const { assert!(LIST_MAX_ENTRIES <= 400_000) };
     }
 
     #[test]

@@ -923,9 +923,12 @@ pub fn log_shutdown_record() {
                     if rec.release_ok == 1 { "ok" } else { "fail" }
                 );
                 log::info!(
-                    "shut prev phy=0x{:x}/0x{:x} pwr=0x{:x}/0x{:x}",
+                    "shut prev phy0=0x{:x} phy1=0x{:x}",
                     rec.phy0_pre,
-                    rec.phy1_pre,
+                    rec.phy1_pre
+                );
+                log::info!(
+                    "shut prev pwr0=0x{:x} pwr1=0x{:x}",
                     rec.pwr0_pre,
                     rec.pwr1_pre
                 );

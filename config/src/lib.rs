@@ -464,6 +464,11 @@ const DISPLAY_FIELDS: &[Field] = &[
         required: false,
         kind: FieldKind::U64 { min: 0, max: 1 },
     },
+    Field {
+        name: "hdmi_skip_phy_powerdown",
+        required: false,
+        kind: FieldKind::U64 { min: 0, max: 1 },
+    },
 ];
 
 const BLOCK_FIELDS: &[Field] = &[
