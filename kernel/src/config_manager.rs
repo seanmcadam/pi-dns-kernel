@@ -689,6 +689,7 @@ pub fn set_display(vnc: u64, port: u64, password: &str, hdmi: u64) -> Result<(),
     let old = next.clone();
     let hdmi_reset = next.display.hdmi_reset;
     let hdmi_skip_phy_powerdown = next.display.hdmi_skip_phy_powerdown;
+    let hdmi_warm_reboot_mode = next.display.hdmi_warm_reboot_mode;
     next.display = DisplayConfig {
         vnc: vnc != 0,
         vnc_port: port as u16,
@@ -696,6 +697,7 @@ pub fn set_display(vnc: u64, port: u64, password: &str, hdmi: u64) -> Result<(),
         hdmi: hdmi != 0,
         hdmi_reset,
         hdmi_skip_phy_powerdown,
+        hdmi_warm_reboot_mode,
     };
     let text = serialize_config(&next)?;
     match crate::fs::replace_file(crate::fs::CONFIG_NAME, text.as_bytes()) {

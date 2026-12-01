@@ -1040,7 +1040,7 @@ pub fn clean_shutdown_before_reboot() {
             rec.set_step(5);
 
             // Wait at least 20ms after PHY power writes (Linux requirement)
-            crate::timer::delay_ms(20);
+            wait_ms(20);
 
             // PHY reset 0xf, power 0x400 for port 1
             let _ = write(LOW.phy1 + PHY_RESET, 0xf);
