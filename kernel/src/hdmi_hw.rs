@@ -592,11 +592,14 @@ pub fn boot_warm_recovery() -> bool {
 
     // Firmware mailbox re-enable: power domains and clocks BEFORE PHY init.
     // Per Linux vc4_hdmi_encoder_pre_crtc_configure and vc5_hdmi_phy_init:
-    // power domain on, HSM clock >=120MHz, then pixel clocks, THEN PHY init.
+    // power domain on, then pixel clocks, THEN PHY init.
     // Uses static/stack buffers only, safe before ALLOCATOR.init.
     mailbox_reenable_hdmi();
 
     // Aggressive PHY+controller reset AFTER clocks are ready
+    // Note: Hardware shows working state has phy0=0xf (port 0 in reset), phy1=0x30.
+    // Warm recovery ends at phy0=0x30, phy1=0x30 (both at 0x30), which differs from working.
+    // The hdmi_last_shut record captures the working PHY state; future work could use it as target.
     reset_warm_reboot_phy(&state);
     crate::logger::save_early("hdmi phy reset done");
 
@@ -853,7 +856,7 @@ pub fn load_shutdown_record() {
         return;
     }
 
-    let mut buf = [0u8; 60];
+    let mut buf = [0u8; hdmi_record::RECORD_LEN];
     let Ok(n) = crate::fs::read_named(REC_FILE, &mut buf) else {
         unsafe {
             PREV_SHUTDOWN_STATUS = ShutdownRecordStatus::ReadErr;
@@ -898,20 +901,23 @@ pub fn log_shutdown_record() {
             }
             ShutdownRecordStatus::Valid(rec) => {
                 log::info!(
-                    "shut prev ran=1 steps=0x{:x} bl={} rel={} clk=0x{:x}/0x{:x} hd=0x{:x} pwr=0x{:x}/0x{:x}",
+                    "shut prev ran=1 steps=0x{:x} bl={} rel={}",
                     rec.steps,
                     if rec.blank_ok == 1 { "ok" } else { "fail" },
-                    if rec.release_ok == 1 { "ok" } else { "fail" },
-                    rec.clk0_post,
-                    rec.clk1_post,
-                    rec.hd_post,
-                    rec.phy0_post,
-                    rec.phy1_post
+                    if rec.release_ok == 1 { "ok" } else { "fail" }
                 );
+                log::info!(
+                    "shut prev phy=0x{:x}/0x{:x} pwr=0x{:x}/0x{:x}",
+                    rec.phy0_pre,
+                    rec.phy1_pre,
+                    rec.pwr0_pre,
+                    rec.pwr1_pre
+                );
+                log::info!("shut prev hsm=0x{:x} pm=0x{:x}", rec.hsm_pre, rec.pm_pre);
 
                 // Invalidate the record now that it's been logged
                 // Zeroed record (magic==0) decodes as None
-                let zeros = [0u8; 48];
+                let zeros = [0u8; hdmi_record::RECORD_LEN];
                 if let Err(e) = crate::fs::write_named(REC_FILE, &zeros, false) {
                     log::warn!("shut prev clear failed: {:?}", e);
                 }
@@ -926,6 +932,14 @@ pub fn log_shutdown_record() {
 pub fn clean_shutdown_before_reboot() {
     let mut rec = hdmi_record::ShutdownRecord::new();
     rec.start();
+
+    // Capture working register values BEFORE shutdown sequence
+    rec.phy0_pre = read(LOW.phy0 + PHY_RESET);
+    rec.pwr0_pre = read(LOW.phy0 + PHY_POWER);
+    rec.phy1_pre = read(LOW.phy1 + PHY_RESET);
+    rec.pwr1_pre = read(LOW.phy1 + PHY_POWER);
+    rec.hsm_pre = read(CM_HSMCTL);
+    rec.pm_pre = read(PM_HDMI);
 
     // Blank screen (TAG_BLANK 0x00040002 value=1)
     let blank_msg = crate::fb_con::msg_blank(1);
@@ -1085,30 +1099,15 @@ fn mailbox_reenable_hdmi() {
         log.save();
     }
 
-    // Decide rate: if cur >= 120 MHz, leave alone; else set to 120 MHz capped at max
-    let decision = hdmi_record::decide_hsm_clock_rate(cur_rate, max_rate);
-    match decision {
-        hdmi_record::ClockRateDecision::NoChange => {
-            let mut log = EarlyLog::new();
-            log.push("mbox clk13 keep cur=");
-            log.dec(cur_rate as u64);
-            log.save();
-        }
-        hdmi_record::ClockRateDecision::SetRate(target) => {
-            let msg = crate::fb_con::msg_set_clock_rate(crate::fb_con::CLOCK_HSM, target, 1);
-            let (set_ok, _set_code, rate_set) = crate::fb_con::mbox_tag(&msg);
-            let mut log = EarlyLog::new();
-            log.push("mbox set_clk13_rate tgt=");
-            log.dec(target as u64);
-            log.push(" ok=");
-            log.dec(if set_ok { 1 } else { 0 });
-            log.push(" hz=");
-            log.dec(rate_set as u64);
-            log.save();
-        }
-    }
+    // Log clk13 rate only. Working state has hz=0, so don't program a rate.
+    // Hardware shows cold boot (working) has clk13 hz=0, clk9 hz=0 - both are normal.
+    let mut log = EarlyLog::new();
+    log.push("mbox clk13_rate cur=");
+    log.dec(cur_rate as u64);
+    log.push(" (log-only)");
+    log.save();
 
-    // Re-read HSM state and rate after setting
+    // Read HSM state and rate after ensuring clock is on
     let msg = crate::fb_con::msg_get_clock_state(crate::fb_con::CLOCK_HSM);
     let (after_state_ok, _after_state_code, after_state_val) = crate::fb_con::mbox_tag(&msg);
     let mut log = EarlyLog::new();
