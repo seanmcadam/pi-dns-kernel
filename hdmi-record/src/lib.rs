@@ -2,6 +2,10 @@
 
 use core::option::Option::{None, Some};
 
+/// Current shutdown record binary length (bytes).
+/// Used for encode(), kernel load buffer, and invalidation.
+pub const RECORD_LEN: usize = 72;
+
 /// Shutdown record for clean_shutdown_before_reboot results.
 /// 72-byte binary structure written to HDMIREC.BIN.
 /// Stores both pre-shutdown working values (phy0_pre, pwr0_pre, etc.) and post-shutdown results.
@@ -71,9 +75,9 @@ impl ShutdownRecord {
         self.steps |= 1 << bit;
     }
 
-    /// Encode to 72-byte buffer.
-    pub fn encode(&self) -> [u8; 72] {
-        let mut buf = [0u8; 72];
+    /// Encode to RECORD_LEN-byte buffer.
+    pub fn encode(&self) -> [u8; RECORD_LEN] {
+        let mut buf = [0u8; RECORD_LEN];
         buf[0..4].copy_from_slice(&self.magic.to_le_bytes());
         buf[4..8].copy_from_slice(&self.ran.to_le_bytes());
         buf[8..12].copy_from_slice(&self.steps.to_le_bytes());
@@ -276,9 +280,9 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_record_72byte_buffer_preserves_pre_values() {
-        // Test that a 72-byte record loaded into a 72-byte buffer preserves *_pre fields.
-        // This catches buffer size mismatches like load_shutdown_record() using [0u8; 60].
+    fn shutdown_record_buffer_preserves_pre_values() {
+        // Test that a RECORD_LEN-byte record loaded into a RECORD_LEN buffer preserves *_pre fields.
+        // This catches buffer size mismatches in the kernel load path.
         let mut rec = ShutdownRecord::new();
         rec.start();
         rec.phy0_pre = 0xf;
@@ -289,11 +293,11 @@ mod tests {
         rec.pm_pre = 0x706d;
 
         let encoded = rec.encode();
-        assert_eq!(encoded.len(), 72);
+        assert_eq!(encoded.len(), RECORD_LEN);
 
-        // Simulate load_shutdown_record(): read into a buffer and decode
-        let mut buf = [0u8; 72];
-        buf[..72].copy_from_slice(&encoded);
+        // Simulate load_shutdown_record(): read into a buffer matching kernel size
+        let mut buf = [0u8; RECORD_LEN];
+        buf[..RECORD_LEN].copy_from_slice(&encoded);
 
         let decoded = ShutdownRecord::decode(&buf).unwrap();
         assert_eq!(decoded.phy0_pre, 0xf);

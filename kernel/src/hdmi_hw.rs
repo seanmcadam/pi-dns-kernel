@@ -907,18 +907,17 @@ pub fn log_shutdown_record() {
                     if rec.release_ok == 1 { "ok" } else { "fail" }
                 );
                 log::info!(
-                    "shut prev phy=0x{:x}/0x{:x} pwr=0x{:x}/0x{:x} hsm=0x{:x} pm=0x{:x}",
+                    "shut prev phy=0x{:x}/0x{:x} pwr=0x{:x}/0x{:x}",
                     rec.phy0_pre,
                     rec.phy1_pre,
                     rec.pwr0_pre,
-                    rec.pwr1_pre,
-                    rec.hsm_pre,
-                    rec.pm_pre
+                    rec.pwr1_pre
                 );
+                log::info!("shut prev hsm=0x{:x} pm=0x{:x}", rec.hsm_pre, rec.pm_pre);
 
                 // Invalidate the record now that it's been logged
                 // Zeroed record (magic==0) decodes as None
-                let zeros = [0u8; 72];
+                let zeros = [0u8; hdmi_record::RECORD_LEN];
                 if let Err(e) = crate::fs::write_named(REC_FILE, &zeros, false) {
                     log::warn!("shut prev clear failed: {:?}", e);
                 }
