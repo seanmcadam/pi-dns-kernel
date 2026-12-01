@@ -1083,7 +1083,6 @@ pub fn clean_shutdown_before_reboot() {
             let phy1_post = read(LOW.phy1 + PHY_RESET);
             let pwr1_post = read(LOW.phy1 + PHY_POWER);
 
-            use core::fmt::Write;
             let mut buf0 = [0u8; 64];
             let mut cursor0 = 0;
             let _ = write_hex(&mut buf0, &mut cursor0, b"shut p0: phy=0x", phy0_post);
