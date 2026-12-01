@@ -950,8 +950,9 @@ pub fn log_shutdown_record() {
 /// Records results in shutdown record for next boot. Pi4 only.
 /// Implements three warm reboot modes:
 /// - Mode 0 (current): blank, release, HD_VID_CTL=0, clock stop, PHY reset/power 0
-/// - Mode 1 (linux): blank, HD_VID_CTL=0, clock stop, PHY reset 0xf / power 0x400
-///   Matches Linux vc5_hdmi_phy_disable (drivers/gpu/drm/vc4/vc4_hdmi_phy.c)
+/// - Mode 1 (linux): blank, stop pixelvalve, HD_VID_CTL=0, clock stop, PHY 0xf/0x400
+///   Matches Linux vc5_hdmi_phy_disable (drivers/gpu/drm/vc4/vc4_hdmi_phy.c) and
+///   vc4_crtc_disable (disable pixelvalve PV_CONTROL enable bit)
 /// - Mode 2 (untouched): no HDMI/PHY/pixelvalve register writes
 /// Mode takes precedence. When mode is 0, hdmi_skip_phy_powerdown maps to untouched.
 pub fn clean_shutdown_before_reboot() {
@@ -971,14 +972,14 @@ pub fn clean_shutdown_before_reboot() {
     };
 
     match effective_mode {
-        0 => log::info!("shut mode 0 (current)"),
-        1 => log::info!("shut mode 1 (linux)"),
-        2 => log::info!("shut mode 2 (untouched)"),
-        _ => log::info!("shut mode {} (unknown, using current)", effective_mode),
+        0 => crate::logger::announce("shut mode 0 (current)"),
+        1 => crate::logger::announce("shut mode 1 (linux)"),
+        2 => crate::logger::announce("shut mode 2 (untouched)"),
+        _ => crate::logger::announce("shut mode unknown, using current"),
     }
 
     if skip_phy && mode == 0 {
-        log::info!("shut skip_phy_powerdown -> mode 2 (untouched)");
+        crate::logger::announce("shut skip_phy_powerdown -> mode 2");
     }
 
     // Capture working register values BEFORE shutdown sequence
@@ -1003,8 +1004,9 @@ pub fn clean_shutdown_before_reboot() {
             rec.phy1_post = read(LOW.phy1 + PHY_POWER);
         }
         1 => {
-            // Mode 1: linux - blank, HD_VID_CTL=0, clock stop, PHY reset 0xf / power 0x400
-            // Matches Linux vc5_hdmi_phy_disable: drivers/gpu/drm/vc4/vc4_hdmi_phy.c
+            // Mode 1: linux - blank, stop pixelvalve, HD_VID_CTL=0, clock stop, PHY 0xf/0x400
+            // Matches Linux vc5_hdmi_phy_disable (drivers/gpu/drm/vc4/vc4_hdmi_phy.c)
+            // and vc4_crtc_disable (drivers/gpu/drm/vc4/vc4_crtc.c)
 
             // Blank screen (TAG_BLANK 0x00040002 value=1)
             let blank_msg = crate::fb_con::msg_blank(1);
@@ -1012,6 +1014,12 @@ pub fn clean_shutdown_before_reboot() {
             rec.blank_ok = if ok { 1 } else { 0 };
             rec.blank_code = code;
             rec.set_step(0);
+
+            // Disable pixelvalves (PV_CONTROL bit 0 = enable, Linux vc4_crtc_disable)
+            let pv2_pre = read(PV2);
+            let _ = write(PV2, pv2_pre & !1);
+            let pv4_pre = read(PV4);
+            let _ = write(PV4, pv4_pre & !1);
 
             // Release buffer not done in Linux path
             rec.release_ok = 0;
@@ -1033,33 +1041,37 @@ pub fn clean_shutdown_before_reboot() {
             rec.clk1_post = read(LOW.dvp1 + DVP_CLOCK_STOP);
             rec.set_step(3);
 
-            // PHY reset 0xf, power 0x400 for port 0 (Linux vc5_hdmi_phy_disable)
+            // PHY reset 0xf, power 0x400 for both ports (Linux vc5_hdmi_phy_disable)
             let _ = write(LOW.phy0 + PHY_RESET, 0xf);
             let _ = write(LOW.phy0 + PHY_POWER, 0x400);
             rec.phy0_post = read(LOW.phy0 + PHY_POWER);
             rec.set_step(5);
 
-            // Wait at least 20ms after PHY power writes (Linux requirement)
-            wait_ms(20);
-
-            // PHY reset 0xf, power 0x400 for port 1
             let _ = write(LOW.phy1 + PHY_RESET, 0xf);
             let _ = write(LOW.phy1 + PHY_POWER, 0x400);
             rec.phy1_post = read(LOW.phy1 + PHY_POWER);
             rec.set_step(6);
 
-            // Read back and log values after the wait
-            let phy0_post_wait = read(LOW.phy0 + PHY_RESET);
-            let pwr0_post_wait = read(LOW.phy0 + PHY_POWER);
-            let phy1_post_wait = read(LOW.phy1 + PHY_RESET);
-            let pwr1_post_wait = read(LOW.phy1 + PHY_POWER);
-            log::info!(
-                "shut linux readback: phy0=0x{:x} pwr0=0x{:x} phy1=0x{:x} pwr1=0x{:x}",
-                phy0_post_wait,
-                pwr0_post_wait,
-                phy1_post_wait,
-                pwr1_post_wait
-            );
+            // Wait at least 20ms after PHY power writes (Linux requirement)
+            wait_ms(20);
+
+            // Read back and log values after the wait (split to stay under CAP 80)
+            let phy0_post = read(LOW.phy0 + PHY_RESET);
+            let pwr0_post = read(LOW.phy0 + PHY_POWER);
+            let phy1_post = read(LOW.phy1 + PHY_RESET);
+            let pwr1_post = read(LOW.phy1 + PHY_POWER);
+            let mut line0 = Line::new();
+            line0.push("shut p0: phy=0x");
+            line0.hex32(phy0_post);
+            line0.push(" pwr=0x");
+            line0.hex32(pwr0_post);
+            crate::logger::announce(line0.text());
+            let mut line1 = Line::new();
+            line1.push("shut p1: phy=0x");
+            line1.hex32(phy1_post);
+            line1.push(" pwr=0x");
+            line1.hex32(pwr1_post);
+            crate::logger::announce(line1.text());
         }
         _ => {
             // Mode 0: current behavior (default)

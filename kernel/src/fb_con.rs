@@ -1078,6 +1078,8 @@ pub fn prepare_reboot() {
     // Skip if hdmi_reset=1 (that path has its own explicit blank/release/domain sequence)
     if !crate::config_manager::hdmi_reset() || crate::hdmi_hw::port_mask() == 0 {
         crate::hdmi_hw::clean_shutdown_before_reboot();
+    } else {
+        report_shut("shut modes bypassed (hdmi_reset=1)", false);
     }
 
     log_display_mbox();
@@ -1106,14 +1108,13 @@ pub fn prepare_reboot() {
     let notify = shut_step(start, budget, &notify_msg());
     log_shut("hdmi shut notify", notify, true);
 
-    // Log notify result
-    let notify_ok = if notify.0 { 1 } else { 0 };
-    let notify_code = notify.1;
-    log::info!(
-        "shut notify_reboot ok={} code=0x{:08x}",
-        notify_ok,
-        notify_code
-    );
+    // Log notify result (use announce so it reaches UART before watchdog)
+    let mut notify_line = Line::new();
+    notify_line.push("shut notify ok=");
+    notify_line.dec(if notify.0 { 1 } else { 0 } as u64);
+    notify_line.push(" code=0x");
+    notify_line.hex32(notify.1);
+    crate::logger::announce(notify_line.text());
 
     let rsts = crate::hdmi_hw::pm_rsts();
     let mut line = Line::new();

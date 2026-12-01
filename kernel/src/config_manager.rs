@@ -303,6 +303,7 @@ pub fn hdmi_reset() -> bool {
 
 #[cfg(feature = "board-pi4")]
 static HDMI_SKIP_PHY_POWERDOWN: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "board-pi4")]
 static HDMI_WARM_REBOOT_MODE: AtomicU8 = AtomicU8::new(0);
 
 /// `display.hdmi_skip_phy_powerdown` from the loaded JSON. Missing means off.

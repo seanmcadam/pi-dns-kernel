@@ -1348,14 +1348,31 @@ if grep -q "DHCP configured 10.0.2.15" qemu/dhcp-serial.txt; then
     FALLBACK_TEXT=$(cat qemu/dhcp-fallback.txt)
     SERIAL_IP_FOUND=0
     if echo "$FALLBACK_TEXT" | grep -q "gratuitous ARP"; then
-        # Extract lines up to gratuitous ARP, remove inline WARN fragments, collapse whitespace
+        # Extract lines up to gratuitous ARP, remove inline WARN fragments (not after), collapse whitespace
         CLEANED=$(echo "$FALLBACK_TEXT" | sed -n '1,/gratuitous ARP/p' | \
-                  sed 's/\[WARN\][^]]*\]//g; s/\[WARN\].*//g' | tr '\n' ' ' | \
+                  sed 's/\[WARN\][^]]*\]//g; s/\[WARN\]//g' | tr '\n' ' ' | \
                   sed 's/[[:space:]]\+/ /g')
         # Match 10.0.2.15 with flexible dots/spaces: 10 [. ]+ 0 [. ]+ 2 [. ]+ 15
         if echo "$CLEANED" | grep -qE '10[\. ]+0[\. ]+2[\. ]+15'; then
             SERIAL_IP_FOUND=1
         fi
+    fi
+    # Self-check: test parser against CI-captured interleaved line and negative case
+    PARSER_CHECK=$(echo "[INFO ] DHCP timeout, using st[WARN] DHCP timeaticout, static 10.0.2.15
+[OK] gratuitous ARP" | sed -n '1,/gratuitous ARP/p' | \
+        sed 's/\[WARN\][^]]*\]//g; s/\[WARN\]//g' | tr '\n' ' ' | sed 's/[[:space:]]\+/ /g')
+    if ! echo "$PARSER_CHECK" | grep -qE '10[\. ]+0[\. ]+2[\. ]+15'; then
+        echo "✗ Parser self-check failed: should match 10.0.2.15 with mid-line [WARN]"
+        TESTS_FAILED=$((TESTS_FAILED + 1))
+        exit 1
+    fi
+    PARSER_NEG=$(echo "[INFO] DHCP timeout, using static 10.0.2.2
+[OK] gratuitous ARP" | sed -n '1,/gratuitous ARP/p' | \
+        sed 's/\[WARN\][^]]*\]//g; s/\[WARN\]//g' | tr '\n' ' ' | sed 's/[[:space:]]\+/ /g')
+    if echo "$PARSER_NEG" | grep -qE '^[^1]*10[\. ]+0[\. ]+2[\. ]+15'; then
+        echo "✗ Parser self-check failed: should reject 10.0.2.2 (not .15)"
+        TESTS_FAILED=$((TESTS_FAILED + 1))
+        exit 1
     fi
     GRATUITOUS_ARP_FOUND=0
     if echo "$FALLBACK_TEXT" | grep -q "gratuitous ARP"; then
