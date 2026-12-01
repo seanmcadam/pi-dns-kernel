@@ -1326,61 +1326,53 @@ wait $DHCP_PID 2>/dev/null || true
 if grep -q "DHCP configured 10.0.2.15" qemu/dhcp-serial.txt; then
     echo "✓ QEMU user-net DHCP leased 10.0.2.15"
     grep "DHCP configured" qemu/dhcp-serial.txt
-    # Functional check (primary): DHCP timeout occurred AND 10.0.2.15 configured (from cleaned serial AFTER timeout).
-    # Serial check (secondary): gratuitous ARP confirms network stack sent the announcement.
+    # Authoritative check: HTTP GET to verify network is reachable at 10.0.2.15.
+    # This proves the static fallback worked regardless of serial interleaving.
+    # Gratuitous ARP and timeout message are secondary confirmation.
+    DHCP_FALLBACK_PORT=18082
     timeout 20 qemu-system-aarch64 \
         -M virt,gic-version=2 -cpu cortex-a72 -smp 4 -m 512M \
         -kernel boot/kernel8.img \
         -serial file:qemu/dhcp-fallback.txt \
         -display none -monitor none -nographic \
-        -netdev socket,id=net0,mcast=230.0.0.1:1234 \
+        -netdev socket,id=net0,mcast=230.0.0.1:1234,hostfwd=tcp::${DHCP_FALLBACK_PORT}-:80 \
         -device virtio-net-device,netdev=net0 \
         >/tmp/qemu-dhcp-fallback.txt 2>&1 &
     FALLBACK_PID=$!
     sleep 10
+    # Authoritative check: HTTP GET proves network stack is up and serving at static IP
+    HTTP_REACHABLE=0
+    if timeout 5 curl -s -u admin:admin "http://127.0.0.1:${DHCP_FALLBACK_PORT}/" > qemu/dhcp-http-check.txt 2>&1; then
+        if grep -q "DNS Server" qemu/dhcp-http-check.txt; then
+            HTTP_REACHABLE=1
+        fi
+    fi
     kill $FALLBACK_PID 2>/dev/null || true
     wait $FALLBACK_PID 2>/dev/null || true
     FALLBACK_TEXT=$(cat qemu/dhcp-fallback.txt)
     DHCP_TIMEOUT_FOUND=0
-    SERIAL_IP_FOUND=0
     GRATUITOUS_ARP_FOUND=0
-    # Must find DHCP timeout
+    # Must find DHCP timeout in serial
     if echo "$FALLBACK_TEXT" | grep -q "DHCP timeout"; then
         DHCP_TIMEOUT_FOUND=1
-    fi
-    # PRIMARY functional check: 10.0.2.15 in cleaned text AFTER first 'DHCP timeout'.
-    # This anchors the IP to the fallback event, not earlier boot logs.
-    if [ "$DHCP_TIMEOUT_FOUND" -eq 1 ]; then
-        # Get all text from first 'DHCP timeout' onward
-        AFTER_TIMEOUT=$(echo "$FALLBACK_TEXT" | sed -n '/DHCP timeout/,$p')
-        # Delete [WARN], [INFO ], and all non [0-9.] chars (tolerant of interleaving)
-        CLEANED=$(echo "$AFTER_TIMEOUT" | sed 's/\[WARN\]//g; s/\[INFO \]//g; s/[^0-9.]/ /g')
-        # Look for 10.0.2.15 in the cleaned text
-        if echo "$CLEANED" | grep -q "10\.0\.2\.15"; then
-            SERIAL_IP_FOUND=1
-        fi
     fi
     # Secondary: gratuitous ARP confirms the announcement was sent
     if echo "$FALLBACK_TEXT" | grep -q "gratuitous ARP"; then
         GRATUITOUS_ARP_FOUND=1
     fi
-    # Pass if timeout AND IP found in cleaned text (functional proof of fallback to 10.0.2.15).
-    # Gratuitous ARP is nice-to-have confirmation.
-    if [ "$DHCP_TIMEOUT_FOUND" -eq 1 ] && [ "$SERIAL_IP_FOUND" -eq 1 ]; then
+    # Pass if HTTP is reachable AND timeout occurred AND gratuitous ARP was sent.
+    # This authoritatively proves the static fallback to 10.0.2.15 worked.
+    if [ "$HTTP_REACHABLE" -eq 1 ] && [ "$DHCP_TIMEOUT_FOUND" -eq 1 ] && [ "$GRATUITOUS_ARP_FOUND" -eq 1 ]; then
         echo "✓ DHCP timeout fell back to static 10.0.2.15"
-        echo "  Functional: 10.0.2.15 in cleaned serial after timeout"
-        if [ "$GRATUITOUS_ARP_FOUND" -eq 1 ]; then
-            echo "  Serial: gratuitous ARP sent"
-        fi
+        echo "  Functional: HTTP reachable, gratuitous ARP sent"
         grep "DHCP timeout" qemu/dhcp-fallback.txt | head -2
         TESTS_PASSED=$((TESTS_PASSED + 1))
     else
         echo "✗ DHCP fallback did not apply the static address"
-        echo "DHCP_TIMEOUT_FOUND=$DHCP_TIMEOUT_FOUND SERIAL_IP_FOUND=$SERIAL_IP_FOUND GRATUITOUS_ARP_FOUND=$GRATUITOUS_ARP_FOUND"
-        if [ "$DHCP_TIMEOUT_FOUND" -eq 1 ]; then
-            echo "Cleaned text after timeout:"
-            AFTER_TIMEOUT=$(echo "$FALLBACK_TEXT" | sed -n '/DHCP timeout/,$p')
-            echo "$AFTER_TIMEOUT" | sed 's/\[WARN\]//g; s/\[INFO \]//g; s/[^0-9.]/ /g' | head -5
+        echo "HTTP_REACHABLE=$HTTP_REACHABLE DHCP_TIMEOUT_FOUND=$DHCP_TIMEOUT_FOUND GRATUITOUS_ARP_FOUND=$GRATUITOUS_ARP_FOUND"
+        if [ -f qemu/dhcp-http-check.txt ]; then
+            echo "HTTP check response:"
+            cat qemu/dhcp-http-check.txt | head -5
         fi
         cat qemu/dhcp-fallback.txt
         TESTS_FAILED=$((TESTS_FAILED + 1))
