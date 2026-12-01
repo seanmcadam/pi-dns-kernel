@@ -947,6 +947,27 @@ pub fn log_shutdown_record() {
 
 /// Clean HDMI shutdown before software reboot. Called from prepare_reboot()
 /// before watchdog reset. Blank/release framebuffer, stop clocks, power down PHY.
+/// Helper to format hex values into a byte buffer for announce.
+fn write_hex(buf: &mut [u8], cursor: &mut usize, prefix: &[u8], value: u32) -> Result<(), ()> {
+    for &b in prefix {
+        if *cursor >= buf.len() {
+            return Err(());
+        }
+        buf[*cursor] = b;
+        *cursor += 1;
+    }
+    let mut tmp = [0u8; 8];
+    let n = minfmt::push_hex(&mut tmp, 0, value as u64, 8);
+    for i in 0..n {
+        if *cursor >= buf.len() {
+            return Err(());
+        }
+        buf[*cursor] = tmp[i];
+        *cursor += 1;
+    }
+    Ok(())
+}
+
 /// Records results in shutdown record for next boot. Pi4 only.
 /// Implements three warm reboot modes:
 /// - Mode 0 (current): blank, release, HD_VID_CTL=0, clock stop, PHY reset/power 0
@@ -1056,22 +1077,28 @@ pub fn clean_shutdown_before_reboot() {
             wait_ms(20);
 
             // Read back and log values after the wait (split to stay under CAP 80)
+            // Use announce to reach UART before watchdog reset
             let phy0_post = read(LOW.phy0 + PHY_RESET);
             let pwr0_post = read(LOW.phy0 + PHY_POWER);
             let phy1_post = read(LOW.phy1 + PHY_RESET);
             let pwr1_post = read(LOW.phy1 + PHY_POWER);
-            let mut line0 = EarlyLog::new();
-            line0.push("shut p0: phy=0x");
-            line0.hex8(phy0_post);
-            line0.push(" pwr=0x");
-            line0.hex8(pwr0_post);
-            line0.save();
-            let mut line1 = EarlyLog::new();
-            line1.push("shut p1: phy=0x");
-            line1.hex8(phy1_post);
-            line1.push(" pwr=0x");
-            line1.hex8(pwr1_post);
-            line1.save();
+
+            use core::fmt::Write;
+            let mut buf0 = [0u8; 64];
+            let mut cursor0 = 0;
+            let _ = write_hex(&mut buf0, &mut cursor0, b"shut p0: phy=0x", phy0_post);
+            let _ = write_hex(&mut buf0, &mut cursor0, b" pwr=0x", pwr0_post);
+            if let Ok(text0) = core::str::from_utf8(&buf0[..cursor0]) {
+                crate::logger::announce(text0);
+            }
+
+            let mut buf1 = [0u8; 64];
+            let mut cursor1 = 0;
+            let _ = write_hex(&mut buf1, &mut cursor1, b"shut p1: phy=0x", phy1_post);
+            let _ = write_hex(&mut buf1, &mut cursor1, b" pwr=0x", pwr1_post);
+            if let Ok(text1) = core::str::from_utf8(&buf1[..cursor1]) {
+                crate::logger::announce(text1);
+            }
         }
         _ => {
             // Mode 0: current behavior (default)
