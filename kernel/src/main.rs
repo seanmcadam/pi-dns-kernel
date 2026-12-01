@@ -244,6 +244,22 @@ pub extern "C" fn kernel_main(entry_el: u64) -> ! {
     #[cfg(feature = "board-pi4")]
     hdmi_hw::log_shutdown_record();
 
+    // Log skip phy powerdown config if enabled
+    #[cfg(feature = "board-pi4")]
+    if config_manager::hdmi_skip_phy_powerdown() {
+        log::info!("hdmi skip phy powerdown (cfg)");
+    }
+
+    // Poll log task until queue drains. log-el0 yields after each line (main.rs:79),
+    // so poll_log() processes one line per call. Without this, consecutive early log
+    // lines stay queued and may be lost. Bounded at 256 iterations (QLEN*2).
+    for _ in 0..256 {
+        if logger::queue_empty() {
+            break;
+        }
+        task::poll_log();
+    }
+
     match supervisor::launch(task::BLOCK_SLOT) {
         Ok(()) => uart_write("[OK] Block task running\r\n"),
         Err(()) => uart_write("[WARN] Block task failed\r\n"),

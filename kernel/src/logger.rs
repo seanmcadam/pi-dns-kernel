@@ -128,6 +128,12 @@ pub fn drain(out: &mut [u8]) -> usize {
     2 + copy
 }
 
+/// Returns true if the log queue is empty.
+pub fn queue_empty() -> bool {
+    let queue = QUEUE.lock();
+    queue.len == 0
+}
+
 pub fn emit_line(text: &str) {
     let _ = writeln!(UartWriter, "{text}\r");
     let mut recent = RECENT.lock();

@@ -590,6 +590,22 @@ pub fn boot_warm_recovery() -> bool {
         ),
     };
 
+    // Log raw PHY power/reset words before any writes
+    let phy0_pwr = read(LOW.phy0 + PHY_POWER);
+    let phy0_rst = read(LOW.phy0 + PHY_RESET);
+    let phy1_pwr = read(LOW.phy1 + PHY_POWER);
+    let phy1_rst = read(LOW.phy1 + PHY_RESET);
+    let mut log = EarlyLog::new();
+    log.push("warm phy pwr=0x");
+    log.hex8(phy0_pwr);
+    log.push("/0x");
+    log.hex8(phy1_pwr);
+    log.push(" rst=0x");
+    log.hex8(phy0_rst);
+    log.push("/0x");
+    log.hex8(phy1_rst);
+    log.save();
+
     // Firmware mailbox re-enable: power domains and clocks BEFORE PHY init.
     // Per Linux vc4_hdmi_encoder_pre_crtc_configure and vc5_hdmi_phy_init:
     // power domain on, then pixel clocks, THEN PHY init.
@@ -933,6 +949,11 @@ pub fn clean_shutdown_before_reboot() {
     let mut rec = hdmi_record::ShutdownRecord::new();
     rec.start();
 
+    let skip_phy = crate::config_manager::hdmi_skip_phy_powerdown();
+    if skip_phy {
+        log::info!("shut skip phy powerdown (cfg)");
+    }
+
     // Capture working register values BEFORE shutdown sequence
     rec.phy0_pre = read(LOW.phy0 + PHY_RESET);
     rec.pwr0_pre = read(LOW.phy0 + PHY_POWER);
@@ -955,32 +976,45 @@ pub fn clean_shutdown_before_reboot() {
     rec.release_code = code;
     rec.set_step(1);
 
-    // Set CLOCK_STOP PIXEL bit (bit 1) for port 0
-    let _ = write(LOW.dvp + DVP_CLOCK_STOP, 0x2);
-    rec.clk0_post = read(LOW.dvp + DVP_CLOCK_STOP);
-    rec.set_step(2);
-
-    // Set CLOCK_STOP PIXEL bit (bit 1) for port 1
-    let _ = write(LOW.dvp1 + DVP_CLOCK_STOP, 0x2);
-    rec.clk1_post = read(LOW.dvp1 + DVP_CLOCK_STOP);
-    rec.set_step(3);
-
-    // Write HD_VID_CTL=0 (shared HD block, disables video output)
+    // Write HD_VID_CTL=0 (shared HD block, disables video output) for both paths
     let _ = write(LOW.hd + HD_VID_CTL, 0);
     rec.hd_post = read(LOW.hd + HD_VID_CTL);
     rec.set_step(4);
 
-    // PHY reset/power-down port 0
-    let _ = write(LOW.phy0 + PHY_RESET, 0xf);
-    let _ = write(LOW.phy0 + PHY_POWER, 0);
-    rec.phy0_post = read(LOW.phy0 + PHY_POWER);
-    rec.set_step(5);
+    if skip_phy {
+        // Skip only PHY powerdown and clock stops when testing.
+        // HD_VID_CTL=0 (above) still runs to disable video output.
+        rec.clk0_post = read(LOW.dvp + DVP_CLOCK_STOP);
+        rec.set_step(2);
+        rec.clk1_post = read(LOW.dvp1 + DVP_CLOCK_STOP);
+        rec.set_step(3);
+        rec.phy0_post = read(LOW.phy0 + PHY_POWER);
+        rec.set_step(5);
+        rec.phy1_post = read(LOW.phy1 + PHY_POWER);
+        rec.set_step(6);
+    } else {
+        // Set CLOCK_STOP PIXEL bit (bit 1) for port 0
+        let _ = write(LOW.dvp + DVP_CLOCK_STOP, 0x2);
+        rec.clk0_post = read(LOW.dvp + DVP_CLOCK_STOP);
+        rec.set_step(2);
 
-    // PHY reset/power-down port 1
-    let _ = write(LOW.phy1 + PHY_RESET, 0xf);
-    let _ = write(LOW.phy1 + PHY_POWER, 0);
-    rec.phy1_post = read(LOW.phy1 + PHY_POWER);
-    rec.set_step(6);
+        // Set CLOCK_STOP PIXEL bit (bit 1) for port 1
+        let _ = write(LOW.dvp1 + DVP_CLOCK_STOP, 0x2);
+        rec.clk1_post = read(LOW.dvp1 + DVP_CLOCK_STOP);
+        rec.set_step(3);
+
+        // PHY reset/power-down port 0
+        let _ = write(LOW.phy0 + PHY_RESET, 0xf);
+        let _ = write(LOW.phy0 + PHY_POWER, 0);
+        rec.phy0_post = read(LOW.phy0 + PHY_POWER);
+        rec.set_step(5);
+
+        // PHY reset/power-down port 1
+        let _ = write(LOW.phy1 + PHY_RESET, 0xf);
+        let _ = write(LOW.phy1 + PHY_POWER, 0);
+        rec.phy1_post = read(LOW.phy1 + PHY_POWER);
+        rec.set_step(6);
+    }
 
     // Write record to HDMIREC.BIN
     // Note: At this point (pre-watchdog), log may not be persisted yet.
