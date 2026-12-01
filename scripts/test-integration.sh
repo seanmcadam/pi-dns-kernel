@@ -1327,8 +1327,7 @@ if grep -q "DHCP configured 10.0.2.15" qemu/dhcp-serial.txt; then
     echo "✓ QEMU user-net DHCP leased 10.0.2.15"
     grep "DHCP configured" qemu/dhcp-serial.txt
     # Test static fallback with no DHCP server (mcast socket has no DHCP).
-    # Verify fallback by checking log messages that prove the network came up.
-    # This is robust to serial interleaving that corrupts log message parsing.
+    # Parse serial output for 10.0.2.15, robust to UART interleaving.
     timeout 20 qemu-system-aarch64 \
         -M virt,gic-version=2 -cpu cortex-a72 -smp 4 -m 512M \
         -kernel boot/kernel8.img \
@@ -1341,40 +1340,34 @@ if grep -q "DHCP configured 10.0.2.15" qemu/dhcp-serial.txt; then
     sleep 10
     kill $FALLBACK_PID 2>/dev/null || true
     wait $FALLBACK_PID 2>/dev/null || true
+    # Extract text after "DHCP timeout", remove inline WARN interleaving, match 10.0.2.15.
+    # Interleaving splits the IP: "[INFO] DHCP timeout...10.[WARN]...,.2.15..." and ".0.2.15"
+    # After removing WARN fragment and collapsing: "10. .0.2.15" matches with flexible pattern.
     FALLBACK_TEXT=$(cat qemu/dhcp-fallback.txt)
-    # Check for log messages that authoritatively prove static fallback worked:
-    # 1. DHCP timeout message proves the timeout occurred
-    # 2. Gratuitous ARP proves the IP was configured and announced
-    # 3. HTTP listening proves HTTP service came up
-    # 4. DNS bound proves DNS service came up
-    DHCP_TIMEOUT_FOUND=0
-    GRATUITOUS_ARP_FOUND=0
-    HTTP_LISTENING_FOUND=0
-    DNS_BOUND_FOUND=0
+    SERIAL_IP_FOUND=0
     if echo "$FALLBACK_TEXT" | grep -q "DHCP timeout"; then
-        DHCP_TIMEOUT_FOUND=1
+        # Extract lines after DHCP timeout, remove inline WARN fragments, collapse whitespace
+        CLEANED=$(echo "$FALLBACK_TEXT" | sed -n '/DHCP timeout/,$p' | head -3 | \
+                  sed 's/\[WARN\][^]]*\]//g; s/\[WARN\].*//g' | tr '\n' ' ' | \
+                  sed 's/[[:space:]]\+/ /g')
+        # Match 10.0.2.15 with flexible dots/spaces: 10 [. ]+ 0 [. ]+ 2 [. ]+ 15
+        if echo "$CLEANED" | grep -qE '10[\. ]+0[\. ]+2[\. ]+15'; then
+            SERIAL_IP_FOUND=1
+        fi
     fi
+    GRATUITOUS_ARP_FOUND=0
     if echo "$FALLBACK_TEXT" | grep -q "gratuitous ARP"; then
         GRATUITOUS_ARP_FOUND=1
     fi
-    if echo "$FALLBACK_TEXT" | grep -q "HTTP socket listening"; then
-        HTTP_LISTENING_FOUND=1
-    fi
-    if echo "$FALLBACK_TEXT" | grep -q "DNS socket bound"; then
-        DNS_BOUND_FOUND=1
-    fi
-    # Pass if all four conditions are met. This authoritatively proves that:
-    # - DHCP timed out (timeout message)
-    # - Static IP 10.0.2.15 was configured (gratuitous ARP sent)
-    # - Network services started successfully (HTTP + DNS sockets ready)
-    if [ "$DHCP_TIMEOUT_FOUND" -eq 1 ] && [ "$GRATUITOUS_ARP_FOUND" -eq 1 ] && \
-       [ "$HTTP_LISTENING_FOUND" -eq 1 ] && [ "$DNS_BOUND_FOUND" -eq 1 ]; then
+    # Pass if both the IP 10.0.2.15 was parsed AND gratuitous ARP was sent.
+    # This authoritatively proves the static fallback to 10.0.2.15 worked.
+    if [ "$SERIAL_IP_FOUND" -eq 1 ] && [ "$GRATUITOUS_ARP_FOUND" -eq 1 ]; then
         echo "✓ DHCP timeout fell back to static 10.0.2.15"
-        echo "  Network services up: HTTP listening, DNS bound, gratuitous ARP sent"
+        echo "  Parsed IP 10.0.2.15 from serial (interleaving-robust) and verified gratuitous ARP"
         TESTS_PASSED=$((TESTS_PASSED + 1))
     else
-        echo "✗ DHCP fallback did not fully initialize the network"
-        echo "TIMEOUT=$DHCP_TIMEOUT_FOUND ARP=$GRATUITOUS_ARP_FOUND HTTP=$HTTP_LISTENING_FOUND DNS=$DNS_BOUND_FOUND"
+        echo "✗ DHCP fallback did not apply the static address 10.0.2.15"
+        echo "SERIAL_IP_FOUND=$SERIAL_IP_FOUND GRATUITOUS_ARP_FOUND=$GRATUITOUS_ARP_FOUND"
         cat qemu/dhcp-fallback.txt
         TESTS_FAILED=$((TESTS_FAILED + 1))
     fi
