@@ -1076,11 +1076,13 @@ pub fn prepare_reboot() {
 
     // Clean HDMI shutdown: blank, release, clock-stop, PHY power-down
     // Skip if hdmi_reset=1 (that path has its own explicit blank/release/domain sequence)
-    if !crate::config_manager::hdmi_reset() || crate::hdmi_hw::port_mask() == 0 {
-        crate::hdmi_hw::clean_shutdown_before_reboot();
-    } else {
-        report_shut("shut modes bypassed (hdmi_reset=1)", false);
-    }
+    let mut shutdown_rec =
+        if !crate::config_manager::hdmi_reset() || crate::hdmi_hw::port_mask() == 0 {
+            Some(crate::hdmi_hw::clean_shutdown_before_reboot())
+        } else {
+            report_shut("shut modes bypassed (hdmi_reset=1)", false);
+            None
+        };
 
     log_display_mbox();
     let start = crate::timer::get_ticks();
@@ -1115,6 +1117,13 @@ pub fn prepare_reboot() {
     notify_line.push(" code=0x");
     notify_line.hex32(notify.1);
     crate::logger::announce(notify_line.text());
+
+    // Add notify result to shutdown record and write it
+    if let Some(ref mut rec) = shutdown_rec {
+        rec.notify_ok = if notify.0 { 1 } else { 0 };
+        rec.notify_code = notify.1;
+        crate::hdmi_hw::write_shutdown_record(rec);
+    }
 
     let rsts = crate::hdmi_hw::pm_rsts();
     let mut line = Line::new();
