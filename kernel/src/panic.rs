@@ -59,12 +59,6 @@ fn halt() -> ! {
     }
 }
 
-/// Pi 4 stops in `act::halt_blink`, so the loop above is not in that image.
-/// The required `cortex-a` crate is still named here. Nothing calls this.
-#[cfg(feature = "board-pi4")]
-#[used]
-static PI4_WFE: fn() = cortex_a::asm::wfe;
-
 struct Msg<'a> {
     buf: &'a mut [u8],
     n: usize,
