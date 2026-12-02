@@ -1745,11 +1745,11 @@ mod tests {
         // Missing key is allowed (defaults to true)
         let missing = parse(&sample_config("")).unwrap();
         check(&missing, main_fields()).unwrap();
-        
+
         // 0 and 1 are valid
         check(&parse(&with_hdmi_reboot_notify(0)).unwrap(), main_fields()).unwrap();
         check(&parse(&with_hdmi_reboot_notify(1)).unwrap(), main_fields()).unwrap();
-        
+
         // 2+ are out of bounds
         let err = check(&parse(&with_hdmi_reboot_notify(2)).unwrap(), main_fields()).unwrap_err();
         assert!(err.message.contains("out of bounds"));

@@ -383,7 +383,7 @@ mod tests {
         assert_eq!(decoded.notify_ok, 1);
         assert_eq!(decoded.notify_code, 0x80000000);
     }
-    
+
     #[test]
     fn shutdown_record_encode_decode_skipped_notify() {
         // Test encode/decode with notify skipped (0xFFFFFFFF marker)
@@ -398,10 +398,10 @@ mod tests {
         rec.mode = 1;
         rec.notify_ok = 0;
         rec.notify_code = 0xFFFFFFFF; // skipped marker
-        
+
         let encoded = rec.encode();
         let decoded = ShutdownRecord::decode(&encoded).unwrap();
-        
+
         assert_eq!(decoded.magic, ShutdownRecord::MAGIC);
         assert_eq!(decoded.ran, 1);
         assert_eq!(decoded.phy0_final, 0xf);
