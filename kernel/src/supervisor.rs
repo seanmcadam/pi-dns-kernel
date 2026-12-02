@@ -382,12 +382,16 @@ pub fn status(ptr: u64, cap: u64) -> i64 {
     };
     let fds = crate::user_fd::open_fds();
 
-    // Add shutdown record status for /debug
+    // Add shutdown record status and notify setting for /debug
     #[cfg(feature = "board-pi4")]
     {
         let status = crate::hdmi_hw::get_prev_shutdown_status();
         out.push("shut prev ");
         out.push(&status);
+        out.push("\n");
+        let notify_enabled = crate::config_manager::hdmi_reboot_notify();
+        out.push("hdmi_reboot_notify ");
+        out.push(if notify_enabled { "on" } else { "off" });
         out.push("\n");
     }
 

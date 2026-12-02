@@ -1107,15 +1107,31 @@ pub fn prepare_reboot() {
     }
 
     // Send RPI_FIRMWARE_NOTIFY_REBOOT mailbox tag (0x00030048) before watchdog reset
-    let notify = shut_step(start, budget, &notify_msg());
-    log_shut("hdmi shut notify", notify, true);
+    // Skip when display.hdmi_reboot_notify is false (0)
+    #[cfg(feature = "board-pi4")]
+    let notify_enabled = crate::config_manager::hdmi_reboot_notify();
+    #[cfg(not(feature = "board-pi4"))]
+    let notify_enabled = true;
+
+    let notify = if notify_enabled {
+        let n = shut_step(start, budget, &notify_msg());
+        log_shut("hdmi shut notify", n, true);
+        n
+    } else {
+        log_shut("hdmi shut notify skipped", (false, 0), false);
+        (false, 0xFFFFFFFF) // skipped marker
+    };
 
     // Log notify result (use announce so it reaches UART before watchdog)
     let mut notify_line = Line::new();
-    notify_line.push("shut notify ok=");
-    notify_line.dec(if notify.0 { 1 } else { 0 } as u64);
-    notify_line.push(" code=0x");
-    notify_line.hex32(notify.1);
+    if notify_enabled {
+        notify_line.push("shut notify ok=");
+        notify_line.dec(if notify.0 { 1 } else { 0 } as u64);
+        notify_line.push(" code=0x");
+        notify_line.hex32(notify.1);
+    } else {
+        notify_line.push("shut notify skipped");
+    }
     crate::logger::announce(notify_line.text());
 
     // Add notify result to shutdown record and write it

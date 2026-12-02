@@ -474,6 +474,11 @@ const DISPLAY_FIELDS: &[Field] = &[
         required: false,
         kind: FieldKind::U64 { min: 0, max: 2 },
     },
+    Field {
+        name: "hdmi_reboot_notify",
+        required: false,
+        kind: FieldKind::U64 { min: 0, max: 1 },
+    },
 ];
 
 const BLOCK_FIELDS: &[Field] = &[
@@ -1721,5 +1726,33 @@ mod tests {
         check(&parse(&with_board(1)).unwrap(), main_fields()).unwrap();
         let err = check(&parse(&with_board(2)).unwrap(), main_fields()).unwrap_err();
         assert!(err.message.contains("out of bounds"));
+    }
+
+    fn with_hdmi_reboot_notify(value: u64) -> String {
+        let base = sample_config("");
+        // Insert hdmi_reboot_notify into display section
+        let replaced = base.replace(
+            r#""display":{"vnc":0,"vnc_port":5900,"vnc_password":"","hdmi":0}"#,
+            &alloc::format!(
+                r#""display":{{"vnc":0,"vnc_port":5900,"vnc_password":"","hdmi":0,"hdmi_reboot_notify":{value}}}"#
+            ),
+        );
+        replaced
+    }
+
+    #[test]
+    fn hdmi_reboot_notify_is_optional_and_boolean() {
+        // Missing key is allowed (defaults to true)
+        let missing = parse(&sample_config("")).unwrap();
+        check(&missing, main_fields()).unwrap();
+
+        // 0 and 1 are valid
+        check(&parse(&with_hdmi_reboot_notify(0)).unwrap(), main_fields()).unwrap();
+        check(&parse(&with_hdmi_reboot_notify(1)).unwrap(), main_fields()).unwrap();
+
+        // 2+ are out of bounds
+        let err = check(&parse(&with_hdmi_reboot_notify(2)).unwrap(), main_fields()).unwrap_err();
+        assert!(err.message.contains("out of bounds"));
+        assert!(err.message.contains("hdmi_reboot_notify"));
     }
 }
