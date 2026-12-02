@@ -753,10 +753,6 @@ impl DbgLine {
         let n = minfmt::push_dec(&mut tmp, 0, value);
         self.push(core::str::from_utf8(&tmp[..n]).unwrap_or("0"));
     }
-
-    fn text(&self) -> &str {
-        core::str::from_utf8(&self.buf[..self.n]).unwrap_or("hdmi")
-    }
 }
 
 fn set_dbg(slot: usize, line: &DbgLine) {
@@ -775,9 +771,11 @@ pub fn warm_deferred() -> bool {
     WARM_DEFER.load(Ordering::Relaxed)
 }
 
-/// Classify `snap` and keep one `/debug` line. Returns whether bring-up
-/// should wait for the config key. Also queues the line for the early UART.
-pub fn note_warm_handover(snap: &Snap) -> bool {
+/// Read-only check of the snapshot `record_regs` already took.
+/// A cold boot returns false and writes nothing. A warm handover stores
+/// one `/debug` line and asks bring-up to wait for the config key.
+/// It does not call `save_early`.
+pub fn defer_if_warm_handover(snap: &Snap) -> bool {
     let regs = HandoverRegs {
         pwr0: snap.pwr,
         pwr1: snap.pwr1,
@@ -785,11 +783,11 @@ pub fn note_warm_handover(snap: &Snap) -> bool {
         pv2: snap.pv,
         pv4: snap.pv4,
     };
-    let warm = warm_handover(regs);
+    if !warm_handover(regs) {
+        return false;
+    }
     let mut line = DbgLine::new();
-    line.push("hdmi warm det=");
-    line.dec(u64::from(warm));
-    line.push(" pwr=");
+    line.push("hdmi warm det=1 pwr=");
     line.hex8(snap.pwr);
     line.push("/");
     line.hex8(snap.pwr1);
@@ -799,9 +797,8 @@ pub fn note_warm_handover(snap: &Snap) -> bool {
     let pv = u64::from((snap.pv & 1) != 0) | (u64::from((snap.pv4 & 1) != 0) << 1);
     line.dec(pv);
     set_dbg(0, &line);
-    crate::logger::save_early(line.text());
-    WARM_DEFER.store(warm, Ordering::Relaxed);
-    warm
+    WARM_DEFER.store(true, Ordering::Relaxed);
+    true
 }
 
 /// `run` is 1 when the re-bring-up path was entered. `cfg` is the JSON key.
@@ -902,7 +899,8 @@ pub fn copy_warm_debug(out: &mut [u8]) -> usize {
     n
 }
 
-/// UART plus the log queue. Lines are already capped at 80.
+/// UART and the telnet ring. Not `logger::post`, so these lines are not
+/// appended to `LOG.TXT`. Each line is already under 80 bytes.
 pub fn announce_warm_debug() {
     let mut lines = [[0u8; DBG_W]; DBG_SLOTS];
     let mut lens = [0usize; DBG_SLOTS];
@@ -921,8 +919,9 @@ pub fn announce_warm_debug() {
     }
     for i in 0..count {
         if let Ok(text) = core::str::from_utf8(&lines[i][..lens[i]]) {
+            // Ring and UART. `post` with the persist flag would append
+            // `LOG.TXT` on every warm boot.
             crate::logger::announce(text);
-            crate::logger::post(1, 1, text.as_bytes());
         }
     }
 }
@@ -965,15 +964,24 @@ pub fn run_warm_rebringup() -> bool {
     hpd_ok
 }
 
+/// Firmware DispmanX ids. `vc4_get_display_type` in
+/// `drivers/gpu/drm/vc4/vc4_firmware_kms.c` maps 0 to MAIN_LCD, 1 to
+/// AUX_LCD, 2 to HDMI0, and 7 to HDMI1. `vc4_crtc_mode_valid` uses the
+/// same 2 and 7.
+const FW_DISPLAY_HDMI0: u32 = 2;
+const FW_DISPLAY_HDMI1: u32 = 7;
+
 /// Firmware display timing is in kHz (`vc4_firmware_kms.c`
 /// `vc4_fkms_get_fw_mode`, tag `RPI_FIRMWARE_GET_DISPLAY_TIMING`).
+/// The value word is the firmware display id, not a connector index.
 /// Clocks 9, 13, and 14 are shared, so the programmed rate is the faster
 /// non-zero display. A port with no timing uses that shared rate.
 fn pixel_rates() -> PixelRates {
     let mut port = [0u64; 2];
+    let ids = [FW_DISPLAY_HDMI0, FW_DISPLAY_HDMI1];
     let mut i = 0;
     while i < 2 {
-        if let Some(timing) = crate::fb_con::display_timing(i as u32) {
+        if let Some(timing) = crate::fb_con::display_timing(ids[i]) {
             port[i] = u64::from(timing.clock_khz).saturating_mul(1_000);
         }
         i += 1;

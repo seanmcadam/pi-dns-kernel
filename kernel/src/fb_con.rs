@@ -1187,6 +1187,10 @@ pub fn announce() {
         crate::console::write_str("x");
         write_dec(MODE_H.load(Ordering::Relaxed));
         crate::console::write_str("\r\n");
+    } else if crate::hdmi_hw::warm_deferred() {
+        // The handover waits for CONFIG.JSN. "unavailable" would be wrong:
+        // the existing recover has not run yet.
+        crate::console::write_str("HDMI console deferred\r\n");
     } else {
         crate::console::write_str("[WARN] HDMI console unavailable\r\n");
     }
@@ -1356,15 +1360,14 @@ pub fn paint_pinned_row(row: u32, text: &str) {
 }
 
 fn bring_up() -> bool {
-    // Initial snapshot - read-only
-    record_regs(false);
-
-    // The firmware warm handover (pwr 0x7ff, vid 001c0000, valves off)
-    // waits until CONFIG.JSN is loaded. Running the existing recover now
-    // would overwrite the PHY before an opt-in re-bring-up can see it.
-    let snap = crate::hdmi_hw::snapshot();
-    if crate::hdmi_hw::note_warm_handover(&snap) {
-        save_line("hdmi warm defer");
+    // Initial snapshot - read-only. Classification uses this same sample.
+    // A cold boot then follows the original recover and size query.
+    let snap = record_regs(false);
+    // The firmware warm handover waits until CONFIG.JSN is loaded.
+    // Running the existing recover now would overwrite the PHY before an
+    // opt-in re-bring-up can see it. Key 0 still defers, then runs that
+    // same recover.
+    if crate::hdmi_hw::defer_if_warm_handover(&snap) {
         return false;
     }
 
@@ -1430,19 +1433,16 @@ fn finish_bring_up(warm_recovery_attempted: bool) -> bool {
     false
 }
 
-/// After `CONFIG.JSN` is loaded. Cold boots already finished in `start_early`.
+/// After `CONFIG.JSN` is loaded. Cold boots already finished in `start_early`
+/// and return here without a watchdog pet, another snapshot, or a log line.
 /// A deferred warm handover either runs the Linux re-bring-up or the
 /// existing recover, then the same framebuffer query.
 pub fn finish_warm_hdmi() {
-    crate::boot::keepalive();
-    let cfg = crate::config_manager::hdmi_warm_rebringup();
     if !crate::hdmi_hw::warm_deferred() {
-        crate::hdmi_hw::note_rebring(false, cfg);
-        crate::hdmi_hw::note_steps(5, 5, 5, 5, 0);
-        note_warm_final();
-        crate::hdmi_hw::announce_warm_debug();
         return;
     }
+    crate::boot::keepalive();
+    let cfg = crate::config_manager::hdmi_warm_rebringup();
     let brought_up = if cfg {
         crate::hdmi_hw::run_warm_rebringup()
     } else {
@@ -1699,12 +1699,13 @@ fn set_port(text: &str) {
     store_text(text, addr_of_mut!(PORT).cast(), PORT_CAP, &PORT_LEN);
 }
 
-fn record_regs(draw: bool) {
+fn record_regs(draw: bool) -> crate::hdmi_hw::Snap {
     let snap = crate::hdmi_hw::snapshot();
     log_bases(draw);
     log_snap(&snap, draw);
     set_regs(format_snap(&snap).text());
     set_port(crate::hdmi_hw::port_text());
+    snap
 }
 
 fn log_bases(draw: bool) {
