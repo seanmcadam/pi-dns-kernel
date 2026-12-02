@@ -1257,12 +1257,20 @@ fn finish_power_gap(now_ms: u64) -> Option<WarmHpdDone> {
     })
 }
 
-/// `RPI_FIRMWARE_SET_DISPLAY_POWER` for each hot HDMI port. The PHY is
-/// not written. Response codes are kept for `/debug`.
-fn cycle_display_power() {
+/// Display ids `displays_to_power` would power: the hot HDMI port,
+/// or both when both or neither are hot.
+pub fn hot_display_ids() -> (u8, [u32; 2]) {
     let hot0 = port_connected_low_or_hi(LOW.hdmi0 + HOTPLUG, HI.hdmi0 + HOTPLUG);
     let hot1 = port_connected_low_or_hi(LOW.hdmi1 + HOTPLUG, HI.hdmi1 + HOTPLUG);
     let targets = displays_to_power(hot0, hot1);
+    (targets.count, targets.ids)
+}
+
+/// `RPI_FIRMWARE_SET_DISPLAY_POWER` for each hot HDMI port. The PHY is
+/// not written. Response codes are kept for `/debug`.
+fn cycle_display_power() {
+    let (count, ids) = hot_display_ids();
+    let targets = hdmi_decision::PowerTargets { ids, count };
     let mut note = FwPower {
         n: targets.count,
         id: [0; 2],

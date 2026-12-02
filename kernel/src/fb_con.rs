@@ -107,8 +107,9 @@ const TAG_GET_TIMING: u32 = 0x0004_0017;
 /// `RPI_FIRMWARE_GET_EDID_BLOCK_DISPLAY` (`0x00030023`) in
 /// `include/soc/bcm2835/raspberrypi-firmware.h` (`rpi-6.12.y`).
 /// `vc4_fkms_get_edid_block` sends block, display id, then 128 bytes
-/// (`128 + 8` value bytes). Logging only. The wiki `GET_EDID_BLOCK`
-/// (`0x00030020`) has no display id, so it does not name HDMI1.
+/// (`128 + 8` value bytes). Logging only. The display id is whichever
+/// port `displays_to_power` selects (2, 7, or both). The wiki
+/// `GET_EDID_BLOCK` (`0x00030020`) has no display id.
 const TAG_GET_EDID_DISPLAY: u32 = 0x0003_0023;
 /// `RPI_FIRMWARE_SET_DISPLAY_POWER` (`0x00048019`) in
 /// `include/soc/bcm2835/raspberrypi-firmware.h`. `vc4_fkms_display_power`
@@ -1593,7 +1594,19 @@ fn finish_fw_reprobe(done: crate::hdmi_hw::WarmHpdDone) {
 fn install_firmware_fb(mode: u8) -> bool {
     crate::boot::keepalive();
     crate::act::note_progress(crate::timer::millis());
-    let (edid_rc, edid, edid_len) = read_edid_hdmi1();
+    let (edid_n, edid_id) = crate::hdmi_hw::hot_display_ids();
+    let mut edid_rc = [None; 2];
+    let mut edid = [[0u8; 8]; 2];
+    let mut edid_len = [0u8; 2];
+    let mut edid_i = 0;
+    while edid_i < edid_n as usize && edid_i < 2 {
+        let (rc, bytes, len) = read_edid_display(edid_id[edid_i]);
+        edid_rc[edid_i] = Some(rc);
+        edid[edid_i] = bytes;
+        edid_len[edid_i] = len;
+        crate::boot::keepalive();
+        edid_i += 1;
+    }
     crate::boot::keepalive();
     let (tim0, khz0) = read_display_timing(crate::hdmi_hw::FW_HDMI0);
     crate::boot::keepalive();
@@ -1630,7 +1643,9 @@ fn install_firmware_fb(mode: u8) -> bool {
     view.pwr_id = power.id;
     view.pwr_off = power.off;
     view.pwr_on = power.on;
-    view.edid_rc = Some(edid_rc);
+    view.edid_n = edid_i as u8;
+    view.edid_id = edid_id;
+    view.edid_rc = edid_rc;
     view.edid = edid;
     view.edid_len = edid_len;
     view.tim_rc = [Some(tim0), Some(tim1)];
@@ -1890,10 +1905,10 @@ fn read_display_timing(display: u32) -> (u32, u32) {
     (code, khz)
 }
 
-/// Block 0 of HDMI1 (`GET_EDID_BLOCK_DISPLAY`, display id 7).
-/// Bytes are copied when the mailbox code is success. Linux fkms does
-/// not treat the display-id word as a status.
-fn read_edid_hdmi1() -> (u32, [u8; 8], u8) {
+/// Block 0 of one display (`GET_EDID_BLOCK_DISPLAY`). Bytes are copied
+/// when the mailbox code is success. Linux fkms does not treat the
+/// display-id word as a status.
+fn read_edid_display(display: u32) -> (u32, [u8; 8], u8) {
     let mut code = 0u32;
     let mut bytes = [0u8; 8];
     let mut n = 0u8;
@@ -1903,7 +1918,7 @@ fn read_edid_hdmi1() -> (u32, [u8; 8], u8) {
         msg[2] = TAG_GET_EDID_DISPLAY;
         msg[3] = 136;
         msg[5] = 0;
-        msg[6] = crate::hdmi_hw::FW_HDMI1;
+        msg[6] = display;
         if !exchange(&mut msg, alias) {
             continue;
         }

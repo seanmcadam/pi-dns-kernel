@@ -52,12 +52,7 @@ fn panic(info: &PanicInfo) -> ! {
 fn halt() -> ! {
     crate::boot::disarm();
     #[cfg(feature = "board-pi4")]
-    {
-        // Pi 4 parks in `act::hold`, which waits with its own `wfe`.
-        // Name the crate here so this package still depends on it.
-        let _park: fn() = cortex_a::asm::wfe;
-        crate::act::halt_blink();
-    }
+    crate::act::halt_blink();
     #[cfg(not(feature = "board-pi4"))]
     loop {
         cortex_a::asm::wfe();

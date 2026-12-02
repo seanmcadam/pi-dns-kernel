@@ -246,9 +246,13 @@ pub struct ReprobeView {
     pub pwr_id: [u32; 2],
     pub pwr_off: [u32; 2],
     pub pwr_on: [u32; 2],
-    pub edid_rc: Option<u32>,
-    pub edid: [u8; 8],
-    pub edid_len: u8,
+    /// How many displays were queried. 0 prints `edid=n/a`.
+    /// Ids are the same set `displays_to_power` returns.
+    pub edid_n: u8,
+    pub edid_id: [u32; 2],
+    pub edid_rc: [Option<u32>; 2],
+    pub edid: [[u8; 8]; 2],
+    pub edid_len: [u8; 2],
     pub tim_rc: [Option<u32>; 2],
     pub tim_khz: [u32; 2],
     pub size_rc: Option<u32>,
@@ -271,9 +275,11 @@ impl ReprobeView {
             pwr_id: [0; 2],
             pwr_off: [0; 2],
             pwr_on: [0; 2],
-            edid_rc: None,
-            edid: [0; 8],
-            edid_len: 0,
+            edid_n: 0,
+            edid_id: [0; 2],
+            edid_rc: [None, None],
+            edid: [[0; 8]; 2],
+            edid_len: [0; 2],
             tim_rc: [None, None],
             tim_khz: [0, 0],
             size_rc: None,
@@ -344,22 +350,33 @@ fn write_head(view: &ReprobeView, dest: &mut [u8; 80]) -> usize {
 
 fn write_edid(view: &ReprobeView, dest: &mut [u8; 80]) -> usize {
     let mut w = Buf::new();
-    w.push("hdmi reprobe edid=");
-    match view.edid_rc {
-        None => w.push("n/a"),
-        Some(code) => {
-            w.hex8(code);
-            w.push("/");
-            if view.edid_len == 0 {
-                w.push("n/a");
-            } else {
-                let mut i = 0;
-                while i < view.edid_len as usize && i < view.edid.len() {
-                    w.hex2(view.edid[i]);
-                    i += 1;
+    w.push("hdmi reprobe edid");
+    if view.edid_n == 0 {
+        w.push("=n/a");
+        return w.copy(dest);
+    }
+    let mut i = 0;
+    while i < view.edid_n as usize && i < 2 {
+        w.push(" d");
+        w.dec(u64::from(view.edid_id[i]));
+        w.push("=");
+        match view.edid_rc[i] {
+            None => w.push("n/a"),
+            Some(code) => {
+                w.hex8(code);
+                w.push("/");
+                if view.edid_len[i] == 0 {
+                    w.push("n/a");
+                } else {
+                    let mut b = 0;
+                    while b < view.edid_len[i] as usize && b < view.edid[i].len() {
+                        w.hex2(view.edid[i][b]);
+                        b += 1;
+                    }
                 }
             }
         }
+        i += 1;
     }
     w.copy(dest)
 }
@@ -914,9 +931,11 @@ mod handover_tests {
         view.pwr_id = [FW_HDMI0, FW_HDMI1];
         view.pwr_off = [0x8000_0000, 0x8000_0001];
         view.pwr_on = [0x8000_0000, 0];
-        view.edid_rc = Some(0x8000_0000);
-        view.edid = [0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00];
-        view.edid_len = 8;
+        view.edid_n = 1;
+        view.edid_id = [FW_HDMI1, 0];
+        view.edid_rc = [Some(0x8000_0000), None];
+        view.edid[0] = [0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00];
+        view.edid_len = [8, 0];
         view.tim_rc = [Some(0x8000_0000), Some(0x8000_0001)];
         view.tim_khz = [148_500, 0];
         view.size_rc = Some(0x8000_0000);
@@ -932,7 +951,7 @@ mod handover_tests {
         for code in ["80000000", "80000001", "00000000"] {
             assert!(joined.contains(code), "{code} missing in {joined}");
         }
-        assert!(joined.contains("edid=80000000/00ffffffffffff"));
+        assert!(joined.contains("edid d7=80000000/00ffffffffffff00"));
         assert!(joined.contains("pwr=2:80000000/80000000,7:80000001/00000000"));
         assert!(joined.contains("tim d2=80000000/148500 d7=80000001/0"));
         assert!(joined.contains("size=80000000 0x0 rel=n/a"));
@@ -940,6 +959,38 @@ mod handover_tests {
         for line in &lines[..n] {
             assert!(text(line).len() <= 80, "{}", text(line));
         }
+    }
+
+    #[test]
+    fn edid_line_names_each_display_displays_to_power_would_query() {
+        let bytes = [0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00];
+        let mut hdmi0 = ReprobeView::skipped(FW_REPROBE_ALLOC);
+        hdmi0.run = true;
+        hdmi0.edid_n = 1;
+        hdmi0.edid_id = [FW_HDMI0, 0];
+        hdmi0.edid_rc = [Some(0x8000_0000), None];
+        hdmi0.edid[0] = bytes;
+        hdmi0.edid_len = [8, 0];
+        let (_n, lines) = lines_of(&hdmi0);
+        assert_eq!(
+            text(&lines[1]),
+            "hdmi reprobe edid d2=80000000/00ffffffffffff00"
+        );
+        assert!(text(&lines[1]).len() <= 80);
+
+        let mut both = hdmi0;
+        both.edid_n = 2;
+        both.edid_id = [FW_HDMI0, FW_HDMI1];
+        both.edid_rc = [Some(0x8000_0000), Some(0x8000_0001)];
+        both.edid[1] = bytes;
+        both.edid_len = [8, 8];
+        let (_n, lines) = lines_of(&both);
+        let edid = text(&lines[1]);
+        assert_eq!(
+            edid,
+            "hdmi reprobe edid d2=80000000/00ffffffffffff00 d7=80000001/00ffffffffffff00"
+        );
+        assert!(edid.len() <= 80, "{edid} len {}", edid.len());
     }
 
     #[test]
