@@ -1118,8 +1118,8 @@ pub fn prepare_reboot() {
         log_shut("hdmi shut notify", n, true);
         n
     } else {
-        log_shut("hdmi shut notify skipped", (false, 0), false);
-        (false, 0xFFFFFFFF) // skipped marker
+        log_shut("hdmi shut notify skipped", (false, 0, 0), false);
+        (false, 0xFFFFFFFF, 0) // skipped marker (ok=false, code=0xFFFFFFFF, us=0)
     };
 
     // Log notify result (use announce so it reaches UART before watchdog)
