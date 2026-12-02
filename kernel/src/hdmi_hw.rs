@@ -849,30 +849,29 @@ static mut PREV_SHUTDOWN_STATUS: ShutdownRecordStatus = ShutdownRecordStatus::No
 /// Get previous shutdown record for /debug display (single line, <=80 chars).
 pub fn get_prev_shutdown_status() -> alloc::string::String {
     use alloc::format;
-    unsafe {
-        match &PREV_SHUTDOWN_STATUS {
-            ShutdownRecordStatus::None => "none".into(),
-            ShutdownRecordStatus::NoFile => "nofile".into(),
-            ShutdownRecordStatus::ReadErr => "rderr".into(),
-            ShutdownRecordStatus::Short => "short".into(),
-            ShutdownRecordStatus::BadMagic => "badmagic".into(),
-            ShutdownRecordStatus::Valid(rec, has_final) => {
-                if *has_final {
-                    format!(
-                        "valid mode={} p0_fin={:x}/{:x} p1_fin={:x}/{:x} pv={:x}/{:x} ntf={}/{}",
-                        rec.mode,
-                        rec.phy0_final,
-                        rec.pwr0_final,
-                        rec.phy1_final,
-                        rec.pwr1_final,
-                        rec.pv2_final,
-                        rec.pv4_final,
-                        rec.notify_ok,
-                        rec.notify_code
-                    )
-                } else {
-                    "valid (old fmt, no final fields)".into()
-                }
+    let status = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(PREV_SHUTDOWN_STATUS)) };
+    match status {
+        ShutdownRecordStatus::None => "none".into(),
+        ShutdownRecordStatus::NoFile => "nofile".into(),
+        ShutdownRecordStatus::ReadErr => "rderr".into(),
+        ShutdownRecordStatus::Short => "short".into(),
+        ShutdownRecordStatus::BadMagic => "badmagic".into(),
+        ShutdownRecordStatus::Valid(rec, has_final) => {
+            if has_final {
+                format!(
+                    "valid mode={} p0_fin={:x}/{:x} p1_fin={:x}/{:x} pv={:x}/{:x} ntf={}/{}",
+                    rec.mode,
+                    rec.phy0_final,
+                    rec.pwr0_final,
+                    rec.phy1_final,
+                    rec.pwr1_final,
+                    rec.pv2_final,
+                    rec.pv4_final,
+                    rec.notify_ok,
+                    rec.notify_code
+                )
+            } else {
+                "valid (old fmt, no final fields)".into()
             }
         }
     }
