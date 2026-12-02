@@ -7,6 +7,7 @@ members = [
     "dns-cache",
     "rfb",
     "edid",
+    "hdmi-native",
     "display-console",
     "fault-log",
     "fwupd",

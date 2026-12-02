@@ -140,6 +140,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "hdmi-native"
+version = "0.1.0"
+
+[[package]]
 name = "hdmi-record"
 version = "0.1.0"
 
@@ -211,6 +215,7 @@ dependencies = [
  "embedded-hal",
  "embedded-sdmmc",
  "fwupd",
+ "hdmi-native",
  "hdmi-record",
  "heapless",
  "kalloc",

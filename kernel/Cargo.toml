@@ -9,22 +9,22 @@ default = ["board-virt"]
 # Boot with the DHCP client (static address remains the fallback).
 dhcp-default = []
 # QEMU virt. The default image.
-board-virt = []
+board-virt = ["dep:cortex-a"]
 # Raspberry Pi 4: link at 0xFFFF000000080000, PL011, EMMC, GENET.
 # Build with --no-default-features --features board-pi4. Enabling it on
 # top of the default features selects two boards and does not compile.
-board-pi4 = ["dep:display-console", "dep:edid", "dep:hdmi-record"]
+board-pi4 = ["dep:display-console", "dep:edid", "dep:hdmi-native", "dep:hdmi-record"]
 # Raspberry Pi 5: link at 0xFFFF000000200000, image name kernel_2712.img.
 # Build with --no-default-features --features board-pi5. Enabling it on
 # top of another board feature does not compile. RP1 Ethernet is not driven.
-board-pi5 = []
+board-pi5 = ["dep:cortex-a"]
 # Pi 4 diagnostic: advertise 100 Mbit full duplex only. Gigabit RGMII
 # delay mistakes are invisible at 100 Mbit because the MAC turns its
 # internal delay off. `./scripts/build.sh pi4 --features phy-100`.
 phy-100 = []
 
 [dependencies]
-cortex-a = { workspace = true }
+cortex-a = { workspace = true, optional = true }
 smoltcp = { workspace = true }
 heapless = { workspace = true }
 spin = { workspace = true }
@@ -41,6 +41,7 @@ ntp = { path = "../ntp" }
 fwupd = { path = "../fwupd", default-features = false }
 version = { path = "../version" }
 edid = { path = "../edid", optional = true }
+hdmi-native = { path = "../hdmi-native", optional = true }
 display-console = { path = "../display-console", optional = true }
 
 [[bin]]

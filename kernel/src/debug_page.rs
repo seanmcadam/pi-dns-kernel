@@ -6,8 +6,9 @@
 //! the maximum those writers actually emit. The page buffer is this length,
 //! so a full page is not truncated.
 
-/// Warm-debug slots: the seven original lines plus five firmware-reprobe lines.
-pub const WARM_SLOTS: usize = 12;
+/// Warm-debug slots: seven original lines, five firmware-reprobe lines,
+/// and two native-HDMI lines. Keep this equal to `hdmi_hw::DBG_SLOTS`.
+pub const WARM_SLOTS: usize = 14;
 /// Logger cap. Each warm line is at most this many bytes, then a newline.
 pub const WARM_LINE: usize = 80;
 /// Bytes `copy_warm_debug` can append.
@@ -167,10 +168,10 @@ mod tests {
         let n = debug_page_worst_case();
         assert!(n > 2048, "worst case {n}");
         assert!(n > 4096, "syscall cap must rise with the page");
-        assert_eq!(n, 4185);
+        assert_eq!(n, 4347);
         assert_eq!(n, DEBUG_PAGE_CAP);
         assert!(WARM_BYTES <= 1280);
-        assert_eq!(WARM_BYTES, 972);
+        assert_eq!(WARM_BYTES, 1134);
     }
 
     #[test]

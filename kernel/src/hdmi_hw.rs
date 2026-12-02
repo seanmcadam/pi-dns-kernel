@@ -44,7 +44,7 @@ mod hdmi_decision;
 mod hdmi_phy;
 use hdmi_decision::{
     decide_boot_action, displays_to_power, fw_mode_of, hpd_on_sample, hpd_sample_due, warm_after,
-    warm_handover, warm_path, warm_resets_phy, warm_stop_after, BootDecision, HandoverRegs,
+    warm_handover, warm_path, warm_resets_phy, warm_stop_samples, BootDecision, HandoverRegs,
     HpdTrack, WarmAfter, WarmPath, FW_POWER_SETTLE_MS, HPD_COLD_POLL_MS, HPD_COLD_WAIT_MS,
     REPROBE_LINES,
 };
@@ -759,7 +759,8 @@ fn log_post_recover_regs() {
 const RM0: u64 = 0xFEF0_0F80;
 const RM1: u64 = 0xFEF0_5F80;
 
-const DBG_SLOTS: usize = 7 + REPROBE_LINES;
+const NATIVE_LINES: usize = 2;
+const DBG_SLOTS: usize = 7 + REPROBE_LINES + NATIVE_LINES;
 const DBG_W: usize = 80;
 
 struct Dbg {
@@ -1057,6 +1058,7 @@ const ST_GAP: u8 = 4;
 static WARM_PHASE: AtomicU8 = AtomicU8::new(ST_IDLE);
 static WARM_REBRING: AtomicBool = AtomicBool::new(false);
 static WARM_FW: AtomicU8 = AtomicU8::new(0);
+static WARM_NATIVE: AtomicBool = AtomicBool::new(false);
 static WARM_BUDGET: AtomicU64 = AtomicU64::new(0);
 static WARM_START: AtomicU64 = AtomicU64::new(0);
 static WARM_LAST: AtomicU64 = AtomicU64::new(0);
@@ -1117,8 +1119,9 @@ pub fn fw_power_note() -> FwPowerNote {
 /// sample immediately and leave the PHY alone. Legacy resets the stuck
 /// PHY on the first poll, then samples, so the budget is not spent
 /// before hot-plug can be read. `fw_mode` is ignored when `rebringup` is set.
-pub fn arm_warm_hpd(rebringup: bool, fw_mode: u8, budget_ms: u64) {
+pub fn arm_warm_hpd(rebringup: bool, fw_mode: u8, budget_ms: u64, native: bool) {
     let path = warm_path(rebringup, fw_mode);
+    WARM_NATIVE.store(native, Ordering::Relaxed);
     WARM_REBRING.store(matches!(path, WarmPath::Rebringup), Ordering::Relaxed);
     WARM_FW.store(fw_mode_of(path), Ordering::Relaxed);
     WARM_BUDGET.store(budget_ms, Ordering::Relaxed);
@@ -1196,7 +1199,7 @@ pub fn poll_warm_hpd(now_ms: u64) -> Option<WarmHpdDone> {
     track.rose = WARM_ROSE.load(Ordering::Relaxed);
     let rebringup = WARM_REBRING.load(Ordering::Relaxed);
     let path = warm_path(rebringup, WARM_FW.load(Ordering::Relaxed));
-    let stop_after = warm_stop_after(path);
+    let stop_after = warm_stop_samples(path, WARM_NATIVE.load(Ordering::Relaxed));
     let (track, view) = hpd_on_sample(
         track,
         connected,
@@ -1255,6 +1258,32 @@ fn finish_power_gap(now_ms: u64) -> Option<WarmHpdDone> {
         legacy_reset: false,
         fw_mode: WARM_FW.load(Ordering::Relaxed),
     })
+}
+
+/// Hot display for the native EDID read. HDMI1 wins when both ports are
+/// hot, because this stage's plan targets HDMI1 / pixelvalve-4. `None`
+/// when neither `HDMI_HOTPLUG` bit 0 is set.
+pub fn native_hot_display() -> Option<u32> {
+    let hot1 = port_connected_low_or_hi(LOW.hdmi1 + HOTPLUG, HI.hdmi1 + HOTPLUG);
+    let hot0 = port_connected_low_or_hi(LOW.hdmi0 + HOTPLUG, HI.hdmi0 + HOTPLUG);
+    if hot1 {
+        Some(FW_HDMI1)
+    } else if hot0 {
+        Some(FW_HDMI0)
+    } else {
+        None
+    }
+}
+
+/// Two `/debug` lines for the native EDID read and the unapplied plan.
+/// Slots sit after the firmware-reprobe lines. Each line is capped at 80.
+pub fn note_native(edid_line: &str, plan_line: &str) {
+    let mut edid = DbgLine::new();
+    edid.push(edid_line);
+    set_dbg(7 + REPROBE_LINES, &edid);
+    let mut plan = DbgLine::new();
+    plan.push(plan_line);
+    set_dbg(7 + REPROBE_LINES + 1, &plan);
 }
 
 /// Display ids `displays_to_power` would power: the hot HDMI port,
