@@ -759,7 +759,7 @@ fn log_post_recover_regs() {
 const RM0: u64 = 0xFEF0_0F80;
 const RM1: u64 = 0xFEF0_5F80;
 
-const NATIVE_LINES: usize = 4;
+const NATIVE_LINES: usize = 9;
 const DBG_SLOTS: usize = 7 + REPROBE_LINES + NATIVE_LINES;
 const _: () = assert!(DBG_SLOTS == crate::debug_page::WARM_SLOTS);
 const DBG_W: usize = 80;
@@ -1276,9 +1276,9 @@ pub fn native_hot_display() -> Option<u32> {
     }
 }
 
-/// Four `/debug` lines: EDID, plan, apply, and verify. Slots sit after
-/// the firmware-reprobe lines. Each line is capped at 80. An empty apply
-/// or verify string clears that slot.
+/// Nine `/debug` lines: EDID, plan, apply, verify, then five scan lines.
+/// Slots sit after the firmware-reprobe lines. Each line is capped at 80.
+/// An empty apply or verify string clears that slot.
 pub fn note_native(edid_line: &str, plan_line: &str) {
     let mut edid = DbgLine::new();
     edid.push(edid_line);
@@ -1296,6 +1296,17 @@ pub fn note_native_apply(apply_line: &str, verify_line: &str) {
     let mut verify = DbgLine::new();
     verify.push(verify_line);
     set_dbg(7 + REPROBE_LINES + 3, &verify);
+}
+
+/// Scan lines. Slots follow [`note_native_apply`]. Each entry is capped at 80.
+pub fn note_native_scan(lines: [&str; 5]) {
+    let mut i = 0;
+    while i < lines.len() {
+        let mut line = DbgLine::new();
+        line.push(lines[i]);
+        set_dbg(7 + REPROBE_LINES + 4 + i, &line);
+        i += 1;
+    }
 }
 
 /// Display ids `displays_to_power` would power: the hot HDMI port,

@@ -2145,6 +2145,10 @@ fn native_apply(live: &mut bool) -> (bool, &'static str) {
     let Some(mut planned) = plan(&input) else {
         return (false, "plan");
     };
+    let pixel_hz = u64::from(timing.pixel_clock_khz).saturating_mul(1000);
+    if !planned.extend_scanout(pixel_hz) {
+        return (false, "plan");
+    }
     let base = dlist_base(crate::hdmi_apply::probe_dlist());
     if !planned.retarget_dlist(base) {
         return (false, "dlist");
@@ -2191,6 +2195,37 @@ fn log_native_apply(ok: bool, step: &str, ms: u64, verify: bool) {
         ""
     };
     crate::hdmi_hw::note_native_apply(apply, verify_text);
+    log_native_scan(verify);
+}
+
+fn log_native_scan(hdmi_live: bool) {
+    use hdmi_native::hdmi_native_apply::{
+        format_scan_dlist, format_scan_link, format_scan_regs, SCAN_AGAIN_MS,
+    };
+    let early = crate::hdmi_apply::sample_scan(hdmi_live);
+    let mut regs_a = [0u8; 80];
+    let mut link_a = [0u8; 80];
+    let mut list = [0u8; 80];
+    let n_regs_a = format_scan_regs(&mut regs_a, false, &early);
+    let n_link_a = format_scan_link(&mut link_a, false, &early);
+    let n_list = format_scan_dlist(&mut list, &early);
+    crate::hdmi_apply::pause_ms(SCAN_AGAIN_MS);
+    let late = crate::hdmi_apply::sample_scan(hdmi_live);
+    let mut regs_b = [0u8; 80];
+    let mut link_b = [0u8; 80];
+    let n_regs_b = format_scan_regs(&mut regs_b, true, &late);
+    let n_link_b = format_scan_link(&mut link_b, true, &late);
+    crate::hdmi_hw::note_native_scan([
+        bytes_line(&regs_a, n_regs_a),
+        bytes_line(&link_a, n_link_a),
+        bytes_line(&list, n_list),
+        bytes_line(&regs_b, n_regs_b),
+        bytes_line(&link_b, n_link_b),
+    ]);
+}
+
+fn bytes_line(buf: &[u8], n: usize) -> &str {
+    core::str::from_utf8(&buf[..n]).unwrap_or("")
 }
 
 fn zero_frame(pa: u64, bytes: u64) {

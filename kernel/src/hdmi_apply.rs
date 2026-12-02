@@ -6,11 +6,11 @@
 use core::ptr::addr_of;
 
 use hdmi_native::hdmi_native_apply::{
-    apply_items, hvs_global_enable, ApplyStep, DlistProbe, DISPSTAT_MODE_INIT, DISPSTAT_MODE_RUN,
-    DISPSTAT_MODE_SHIFT, FB_PHYS, FB_REGION, HDMI_ACTIVE_WAIT_MS, RECENTER_GAP_MS,
-    RECENTER_WAIT_MS,
+    apply_items, hvs_global_enable, ApplyStep, DlistProbe, ScanSnap, DISPSTAT_GAP_MS,
+    DISPSTAT_MODE_INIT, DISPSTAT_MODE_RUN, DISPSTAT_MODE_SHIFT, DLIST_WORDS, FB_PHYS, FB_REGION,
+    HDMI_ACTIVE_WAIT_MS, RECENTER_GAP_MS, RECENTER_WAIT_MS,
 };
-use hdmi_native::hdmi_native_plan::{Block, Op, Plan, Write, CLOCK_M2MC};
+use hdmi_native::hdmi_native_plan::{Block, Op, Plan, Write, CLOCK_CORE, CLOCK_M2MC};
 
 use crate::exception::read_u32_catching;
 
@@ -118,6 +118,13 @@ pub fn program(plan: &Plan, hdmi_mode: bool) -> ApplyResult {
             i += 1;
         }
         let after = match step {
+            ApplyStep::Dlist => {
+                if dlist_landed(plan) {
+                    Ok(())
+                } else {
+                    Err("dlist")
+                }
+            }
             ApplyStep::Mode => {
                 if wait_active(hdmi_mode) {
                     Ok(())
@@ -155,6 +162,112 @@ fn fail(step: &'static str, hdmi_live: bool) -> ApplyResult {
         step,
         hdmi_live,
     }
+}
+
+/// Context words are the `0xc0c0c0c0` placeholder. The HVS replaces them
+/// once the channel runs, so a mismatch there is not a missed store.
+fn dlist_landed(plan: &Plan) -> bool {
+    let mut checked = false;
+    for write in plan.writes() {
+        if write.block != Block::Dlist || write.value == 0xc0c0_c0c0 {
+            continue;
+        }
+        checked = true;
+        let Some(got) = read_ok(HVS + DLIST + u64::from(write.offset) * 4) else {
+            return false;
+        };
+        if got != write.value {
+            return false;
+        }
+    }
+    checked
+}
+
+/// `SCALER_DISPCTRL`, two `DISPSTAT0` samples, `DISPLIST0`, `PV_STAT`,
+/// the HDMI1 scheduler, PHY reset, and hot-plug, plus the core clock.
+/// HDMI-block reads are skipped when `hdmi_live` is false.
+pub fn sample_scan(hdmi_live: bool) -> ScanSnap {
+    let dispctrl = read_ok(HVS).unwrap_or(0xffff_ffff);
+    let stat_a = read_ok(HVS + 0x48).unwrap_or(0xffff_ffff);
+    pause_ms(DISPSTAT_GAP_MS);
+    let stat_b = read_ok(HVS + 0x48).unwrap_or(0xffff_ffff);
+    let displist = read_ok(HVS + 0x20).unwrap_or(0xffff_ffff);
+    let pv_stat = read_ok(PV4 + 0x2c).unwrap_or(0xffff_ffff);
+    let (sch, phy, hpd) = if hdmi_live {
+        (
+            Some(read_ok(HDMI1 + 0xe0).unwrap_or(0xffff_ffff)),
+            Some(read_ok(PHY1).unwrap_or(0xffff_ffff)),
+            Some(read_ok(HDMI1 + 0x1a8).unwrap_or(0xffff_ffff)),
+        )
+    } else {
+        (None, None, None)
+    };
+    let (ctl0, fb, pitch, end_marker) = dlist_sample(displist);
+    ScanSnap {
+        dispctrl,
+        stat_a,
+        stat_b,
+        displist,
+        pv_stat,
+        sch,
+        phy,
+        hpd,
+        core_hz: clock_rate(u32::from(CLOCK_CORE)),
+        ctl0,
+        fb,
+        pitch,
+        end_marker,
+    }
+}
+
+fn dlist_sample(displist: u32) -> (u32, u32, u32, u32) {
+    (
+        dlist_word(displist, 0),
+        dlist_word(displist, 5),
+        dlist_word(displist, 7),
+        dlist_word(displist, 8),
+    )
+}
+
+fn dlist_word(base: u32, index: u32) -> u32 {
+    let word = base.saturating_add(index);
+    if word >= DLIST_WORDS {
+        return 0xffff_ffff;
+    }
+    read_ok(HVS + DLIST + u64::from(word) * 4).unwrap_or(0xffff_ffff)
+}
+
+fn clock_rate(id: u32) -> u32 {
+    touch();
+    let get = crate::fb_con::msg_get_clock_rate(id);
+    let (ok, _, rate) = crate::fb_con::mbox_tag(&get);
+    if ok {
+        rate
+    } else {
+        0
+    }
+}
+
+/// Spin until `ms` of timer time has passed. A stuck tick counter stops
+/// at the same cap as the other polls.
+pub fn pause_ms(ms: u64) {
+    let start = crate::timer::millis();
+    let mut spins = 0u32;
+    loop {
+        let elapsed = crate::timer::millis().saturating_sub(start);
+        if elapsed >= ms {
+            break;
+        }
+        if spins >= SPIN_CAP && elapsed == 0 {
+            break;
+        }
+        spins = spins.wrapping_add(1);
+        if spins & 0xfff == 0 {
+            touch();
+        }
+        core::hint::spin_loop();
+    }
+    touch();
 }
 
 fn enable_hvs() -> bool {

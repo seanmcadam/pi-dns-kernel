@@ -7,8 +7,8 @@
 //! so a full page is not truncated.
 
 /// Warm-debug slots: seven original lines, five firmware-reprobe lines,
-/// and four native-HDMI lines. Keep this equal to `hdmi_hw::DBG_SLOTS`.
-pub const WARM_SLOTS: usize = 16;
+/// and nine native-HDMI lines. Keep this equal to `hdmi_hw::DBG_SLOTS`.
+pub const WARM_SLOTS: usize = 21;
 /// Logger cap. Each warm line is at most this many bytes, then a newline.
 pub const WARM_LINE: usize = 80;
 /// Bytes `copy_warm_debug` can append.
@@ -62,7 +62,7 @@ pub const fn debug_page_worst_case() -> usize {
 /// Buffer that holds [`debug_page_worst_case`] with nothing dropped.
 pub const DEBUG_PAGE_CAP: usize = debug_page_worst_case();
 
-const _: () = assert!(DEBUG_PAGE_CAP == 4509);
+const _: () = assert!(DEBUG_PAGE_CAP == 4914);
 
 const fn shut_bytes() -> usize {
     // `get_prev_shutdown_status`, every integer at its type maximum.
@@ -170,9 +170,9 @@ mod tests {
         let n = debug_page_worst_case();
         assert!(n > 2048, "worst case {n}");
         assert!(n > 4096, "syscall cap must rise with the page");
-        assert_eq!(n, 4509);
+        assert_eq!(n, 4914);
         assert_eq!(n, DEBUG_PAGE_CAP);
-        assert_eq!(WARM_BYTES, 1296);
+        assert_eq!(WARM_BYTES, 1701);
     }
 
     #[test]
