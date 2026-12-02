@@ -78,7 +78,8 @@ pub struct DisplayConfig {
     pub hdmi_warm_fw_reprobe: u8,
     /// `display.hdmi_warm_native`. 0 does nothing. 1 reads the EDID and
     /// logs a native HDMI1 modeset plan after stable hot-plug on a warm
-    /// handover. The plan is not written to the hardware. Pi 4 only.
+    /// handover. 2 applies that plan: HDMI1, pixelvalve-4, HVS channel 0,
+    /// and a framebuffer reserved after the block table. Pi 4 only.
     /// Omitted when the config is written at 0.
     pub hdmi_warm_native: u8,
 }
@@ -1602,9 +1603,10 @@ fn config_from_value(value: &Value) -> Result<Config, String> {
     let hdmi_warm_native = match display.get("hdmi_warm_native").and_then(Value::as_u64) {
         None | Some(0) => 0,
         Some(1) => 1,
+        Some(2) => 2,
         Some(_) => {
             return Err(String::from(
-                "display.hdmi_warm_native: out of bounds (0..=1)",
+                "display.hdmi_warm_native: out of bounds (0..=2)",
             ))
         }
     };
@@ -2350,11 +2352,18 @@ mod tests {
         assert!(written.contains('\n'));
         assert!(written.contains("\"hdmi_warm_native\": 1"));
 
+        let two = text.replace("\"hdmi\": 0", "\"hdmi\": 0,\n    \"hdmi_warm_native\": 2");
+        let loaded = config_from_text(&two).unwrap();
+        assert_eq!(loaded.display.hdmi_warm_native, 2);
+        let written = serialize_config(&loaded).unwrap();
+        assert!(written.contains('\n'));
+        assert!(written.contains("\"hdmi_warm_native\": 2"));
+
         let err = config_from_text(
-            &text.replace("\"hdmi\": 0", "\"hdmi\": 0,\n    \"hdmi_warm_native\": 2"),
+            &text.replace("\"hdmi\": 0", "\"hdmi\": 0,\n    \"hdmi_warm_native\": 3"),
         )
         .unwrap_err();
         assert!(err.contains("hdmi_warm_native"));
-        assert!(err.contains("0..=1"));
+        assert!(err.contains("0..=2"));
     }
 }

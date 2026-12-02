@@ -104,7 +104,7 @@ fn release(bus: u32) {
 fn paint(fb: &Fb) {
     let mut log_buf = [0u8; 1024];
     // `kernel/src/debug_page.rs` `DEBUG_PAGE_CAP`.
-    let mut debug_buf = [0u8; 4347];
+    let mut debug_buf = [0u8; 4509];
     let log_n = sys(LOG_RECENT, log_buf.as_mut_ptr() as u64, log_buf.len() as u64, 0, 0, 0, 0);
     let debug_n = sys(
         DEBUG_STATUS,

@@ -110,4 +110,19 @@ SECTIONS
     }
     ASSERT(__block_start > __heap_end, "block region overlaps the heap")
     ASSERT(__block_start > __crash_end, "block region overlaps crash")
+
+    /* HDMI scanout. The block table is the last fixed reservation below
+       the GPU split, so the framebuffer is the next object. 8 MiB is four
+       2 MiB blocks: one 1920x1080 XRGB frame is 8,294,400 bytes, and the
+       strict map retargets whole 2 MiB blocks to non-cacheable. Not loaded
+       and not zeroed. */
+    .hdmi_fb 0xFFFF000006000000 (NOLOAD) :
+    {
+        __hdmi_fb_start = .;
+        . += 0x800000;
+        __hdmi_fb_end = .;
+    }
+    ASSERT(__hdmi_fb_start >= __block_end, "hdmi fb overlaps the block table")
+    ASSERT(__hdmi_fb_start > __heap_end, "hdmi fb overlaps the heap")
+    ASSERT(__hdmi_fb_end - __hdmi_fb_start == 0x800000, "hdmi fb size")
 }
