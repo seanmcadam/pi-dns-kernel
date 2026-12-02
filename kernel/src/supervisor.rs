@@ -393,6 +393,11 @@ pub fn status(ptr: u64, cap: u64) -> i64 {
         out.push("hdmi_reboot_notify ");
         out.push(if notify_enabled { "on" } else { "off" });
         out.push("\n");
+        let mut warm = [0u8; 420];
+        let n = crate::hdmi_hw::copy_warm_debug(&mut warm);
+        if let Ok(text) = core::str::from_utf8(&warm[..n]) {
+            out.push(text);
+        }
     }
 
     let mut i = 0;

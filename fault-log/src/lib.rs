@@ -25,6 +25,9 @@ mod dhcp_rx;
 #[path = "../../kernel/src/hdmi_decision.rs"]
 mod hdmi_decision;
 
+#[path = "../../kernel/src/hdmi_phy.rs"]
+mod hdmi_phy;
+
 #[path = "../../dns-el0/src/failover.rs"]
 mod failover;
 

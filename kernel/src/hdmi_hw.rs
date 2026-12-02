@@ -40,7 +40,9 @@
 
 #[path = "hdmi_decision.rs"]
 mod hdmi_decision;
-use hdmi_decision::{decide_boot_action, BootDecision};
+#[path = "hdmi_phy.rs"]
+mod hdmi_phy;
+use hdmi_decision::{decide_boot_action, warm_handover, BootDecision, HandoverRegs};
 
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -562,15 +564,25 @@ pub fn detect_warm_reboot_phy_state() -> WarmRebootState {
 pub fn boot_warm_recovery() -> bool {
     let pwr0 = read(LOW.phy0 + PHY_POWER);
     let pwr1 = read(LOW.phy1 + PHY_POWER);
-
     let decision = decide_boot_action(pwr0, pwr1);
-
     if decision == BootDecision::ColdBoot {
         // Cold boot: HDMI kept as-is. Log clock state for comparison (read-only).
         log_cold_clocks();
         return false;
     }
+    recover_warm(decision, pwr0, pwr1)
+}
 
+/// Same warm sequence as [`boot_warm_recovery`], forced on both ports.
+/// Used when a re-bring-up already changed PHY power, so the `0x7ff`
+/// classifier would no longer see the firmware handover.
+pub fn recover_warm_both() -> bool {
+    let pwr0 = read(LOW.phy0 + PHY_POWER);
+    let pwr1 = read(LOW.phy1 + PHY_POWER);
+    recover_warm(BootDecision::WarmRebootBoth, pwr0, pwr1)
+}
+
+fn recover_warm(decision: BootDecision, pwr0: u32, pwr1: u32) -> bool {
     // Warm reboot detected - log with actual values (early, before heap init)
     let mut log = EarlyLog::new();
     log.push("hdmi warm reboot detected pwr0=0x");
@@ -685,6 +697,482 @@ pub fn boot_warm_recovery() -> bool {
     log.save();
 
     true
+}
+
+/// Low-peripheral `rm` regions. `bcm2711.dtsi` lists HDMI0 `rm` at
+/// `0x7ef00f80` and HDMI1 at `0x7ef05f80`.
+const RM0: u64 = 0xFEF0_0F80;
+const RM1: u64 = 0xFEF0_5F80;
+
+const DBG_SLOTS: usize = 5;
+const DBG_W: usize = 80;
+
+struct Dbg {
+    line: [[u8; DBG_W]; DBG_SLOTS],
+    len: [u8; DBG_SLOTS],
+}
+
+static DEBUG: spin::Mutex<Dbg> = spin::Mutex::new(Dbg {
+    line: [[0; DBG_W]; DBG_SLOTS],
+    len: [0; DBG_SLOTS],
+});
+
+static WARM_DEFER: AtomicBool = AtomicBool::new(false);
+
+struct DbgLine {
+    buf: [u8; DBG_W],
+    n: usize,
+}
+
+impl DbgLine {
+    fn new() -> Self {
+        Self {
+            buf: [0; DBG_W],
+            n: 0,
+        }
+    }
+
+    fn push(&mut self, text: &str) {
+        for byte in text.bytes() {
+            if self.n >= self.buf.len() {
+                break;
+            }
+            self.buf[self.n] = byte;
+            self.n += 1;
+        }
+    }
+
+    fn hex8(&mut self, value: u32) {
+        let mut tmp = [0u8; 8];
+        let n = minfmt::push_hex(&mut tmp, 0, u64::from(value), 8);
+        self.push(core::str::from_utf8(&tmp[..n]).unwrap_or("00000000"));
+    }
+
+    fn dec(&mut self, value: u64) {
+        let mut tmp = [0u8; 20];
+        let n = minfmt::push_dec(&mut tmp, 0, value);
+        self.push(core::str::from_utf8(&tmp[..n]).unwrap_or("0"));
+    }
+
+    fn text(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.n]).unwrap_or("hdmi")
+    }
+}
+
+fn set_dbg(slot: usize, line: &DbgLine) {
+    if slot >= DBG_SLOTS {
+        return;
+    }
+    let mut guard = DEBUG.lock();
+    let n = line.n.min(DBG_W);
+    guard.line[slot][..n].copy_from_slice(&line.buf[..n]);
+    guard.len[slot] = n as u8;
+}
+
+/// True when this boot's first snapshot was the firmware warm handover.
+/// The existing recover is deferred until `display.hdmi_warm_rebringup` is known.
+pub fn warm_deferred() -> bool {
+    WARM_DEFER.load(Ordering::Relaxed)
+}
+
+/// Classify `snap` and keep one `/debug` line. Returns whether bring-up
+/// should wait for the config key. Also queues the line for the early UART.
+pub fn note_warm_handover(snap: &Snap) -> bool {
+    let regs = HandoverRegs {
+        pwr0: snap.pwr,
+        pwr1: snap.pwr1,
+        vid: snap.vid,
+        pv2: snap.pv,
+        pv4: snap.pv4,
+    };
+    let warm = warm_handover(regs);
+    let mut line = DbgLine::new();
+    line.push("hdmi warm det=");
+    line.dec(u64::from(warm));
+    line.push(" pwr=");
+    line.hex8(snap.pwr);
+    line.push("/");
+    line.hex8(snap.pwr1);
+    line.push(" vid=");
+    line.hex8(snap.vid);
+    line.push(" pv=");
+    let pv = u64::from((snap.pv & 1) != 0) | (u64::from((snap.pv4 & 1) != 0) << 1);
+    line.dec(pv);
+    set_dbg(0, &line);
+    crate::logger::save_early(line.text());
+    WARM_DEFER.store(warm, Ordering::Relaxed);
+    warm
+}
+
+/// `run` is 1 when the re-bring-up path was entered. `cfg` is the JSON key.
+pub fn note_rebring(ran: bool, cfg: bool) {
+    let mut line = DbgLine::new();
+    line.push("hdmi rebring run=");
+    line.dec(u64::from(ran));
+    line.push(" cfg=");
+    line.dec(u64::from(cfg));
+    set_dbg(1, &line);
+}
+
+/// Step codes: 0 ok, 1 mailbox fail, 2 no pixel rate, 3 register fault,
+/// 4 HPD timeout, 5 not run. `hz` is the TMDS rate programmed, or 0.
+pub fn note_steps(clk: u8, rst: u8, phy: u8, hpd: u8, hz: u32) {
+    let mut line = DbgLine::new();
+    line.push("hdmi step clk=");
+    line.dec(u64::from(clk));
+    line.push(" rst=");
+    line.dec(u64::from(rst));
+    line.push(" phy=");
+    line.dec(u64::from(phy));
+    line.push(" hpd=");
+    line.dec(u64::from(hpd));
+    line.push(" hz=");
+    line.dec(u64::from(hz));
+    set_dbg(2, &line);
+}
+
+/// Final PHY, HPD, video control, and framebuffer mode. Call after fallback.
+pub fn note_final(width: u32, height: u32) {
+    let snap = snapshot();
+    let mut phy = DbgLine::new();
+    phy.push("hdmi fin rst=");
+    phy.hex8(snap.phy);
+    phy.push("/");
+    phy.hex8(snap.phy1);
+    phy.push(" pwr=");
+    phy.hex8(snap.pwr);
+    phy.push("/");
+    phy.hex8(snap.pwr1);
+    set_dbg(3, &phy);
+
+    let mut mode = DbgLine::new();
+    mode.push("hdmi fin hpd=");
+    mode.push(hpd_name(&snap));
+    mode.push(" vid=");
+    mode.hex8(snap.vid);
+    mode.push(" mode=");
+    if width == 0 || height == 0 {
+        mode.push("0x0");
+    } else {
+        mode.dec(u64::from(width));
+        mode.push("x");
+        mode.dec(u64::from(height));
+    }
+    set_dbg(4, &mode);
+}
+
+fn hpd_name(snap: &Snap) -> &'static str {
+    let mut mask = 0u8;
+    if connected(snap.hot) || connected(snap.hi) {
+        mask |= 1;
+    }
+    if connected(snap.h1) || connected(snap.hi1) {
+        mask |= 2;
+    }
+    match mask {
+        1 => "hdmi0",
+        2 => "hdmi1",
+        3 => "hdmi0+hdmi1",
+        _ => "none",
+    }
+}
+
+/// Copy the re-bring-up lines for `/debug`, each already under 80 bytes.
+pub fn copy_warm_debug(out: &mut [u8]) -> usize {
+    let guard = DEBUG.lock();
+    let mut n = 0;
+    for slot in 0..DBG_SLOTS {
+        let len = guard.len[slot] as usize;
+        if len == 0 {
+            continue;
+        }
+        for &byte in &guard.line[slot][..len] {
+            if n >= out.len() {
+                return n;
+            }
+            out[n] = byte;
+            n += 1;
+        }
+        if n >= out.len() {
+            return n;
+        }
+        out[n] = b'\n';
+        n += 1;
+    }
+    n
+}
+
+/// UART plus the log queue. Lines are already capped at 80.
+pub fn announce_warm_debug() {
+    let mut lines = [[0u8; DBG_W]; DBG_SLOTS];
+    let mut lens = [0usize; DBG_SLOTS];
+    let mut count = 0usize;
+    {
+        let guard = DEBUG.lock();
+        for slot in 0..DBG_SLOTS {
+            let len = guard.len[slot] as usize;
+            if len == 0 {
+                continue;
+            }
+            lines[count][..len].copy_from_slice(&guard.line[slot][..len]);
+            lens[count] = len;
+            count += 1;
+        }
+    }
+    for i in 0..count {
+        if let Ok(text) = core::str::from_utf8(&lines[i][..lens[i]]) {
+            crate::logger::announce(text);
+            crate::logger::post(1, 1, text.as_bytes());
+        }
+    }
+}
+
+struct PixelRates {
+    shared: u64,
+    port: [u64; 2],
+}
+
+/// Opt-in Linux re-bring-up. `true` only when HPD is set before the timeout.
+/// Any earlier failure returns `false` and leaves the caller to run the
+/// existing warm recover. No step waits without a bound.
+pub fn run_warm_rebringup() -> bool {
+    crate::boot::keepalive();
+    note_rebring(true, true);
+    let rates = pixel_rates();
+    if rates.shared == 0 || rates.shared > u64::from(u32::MAX) {
+        note_steps(2, 5, 5, 5, 0);
+        return false;
+    }
+    let hz = rates.shared as u32;
+    let clk = enable_clocks(rates.shared);
+    if clk != 0 {
+        note_steps(clk, 5, 5, 5, hz);
+        return false;
+    }
+    let rst = vc5_reset_ports();
+    if rst != 0 {
+        note_steps(0, rst, 5, 5, hz);
+        return false;
+    }
+    let phy = phy_init_ports(&rates);
+    if phy != 0 {
+        note_steps(0, 0, phy, 5, hz);
+        return false;
+    }
+    crate::boot::keepalive();
+    let hpd_ok = wait_hpd();
+    note_steps(0, 0, 0, if hpd_ok { 0 } else { 4 }, hz);
+    hpd_ok
+}
+
+/// Firmware display timing is in kHz (`vc4_firmware_kms.c`
+/// `vc4_fkms_get_fw_mode`, tag `RPI_FIRMWARE_GET_DISPLAY_TIMING`).
+/// Clocks 9, 13, and 14 are shared, so the programmed rate is the faster
+/// non-zero display. A port with no timing uses that shared rate.
+fn pixel_rates() -> PixelRates {
+    let mut port = [0u64; 2];
+    let mut i = 0;
+    while i < 2 {
+        if let Some(timing) = crate::fb_con::display_timing(i as u32) {
+            port[i] = u64::from(timing.clock_khz).saturating_mul(1_000);
+        }
+        i += 1;
+    }
+    let mut shared = port[0].max(port[1]);
+    if shared == 0 {
+        shared = clock_rate(crate::fb_con::CLOCK_PIXEL);
+        if shared == 0 {
+            shared = clock_measured(crate::fb_con::CLOCK_PIXEL);
+        }
+    }
+    if port[0] == 0 {
+        port[0] = shared;
+    }
+    if port[1] == 0 {
+        port[1] = shared;
+    }
+    PixelRates { shared, port }
+}
+
+fn clock_rate(id: u32) -> u64 {
+    let msg = crate::fb_con::msg_get_clock_rate(id);
+    let (ok, _, hz) = crate::fb_con::mbox_tag(&msg);
+    if ok {
+        u64::from(hz)
+    } else {
+        0
+    }
+}
+
+fn clock_measured(id: u32) -> u64 {
+    let msg = crate::fb_con::msg_get_clock_measured(id);
+    let (ok, _, hz) = crate::fb_con::mbox_tag(&msg);
+    if ok {
+        u64::from(hz)
+    } else {
+        0
+    }
+}
+
+/// `vc4_hdmi_runtime_resume` then `vc4_hdmi_encoder_pre_crtc_configure`.
+/// Mailbox tags are `RPI_FIRMWARE_SET_CLOCK_STATE` / `SET_CLOCK_RATE`
+/// (`clk-raspberrypi.c`). Returns 0, or 1 when a tag fails.
+fn enable_clocks(tmds_hz: u64) -> u8 {
+    // runtime_resume: clk_prepare_enable(hsm_clock), id 13.
+    if !set_state(crate::fb_con::CLOCK_HSM, 1) {
+        return 1;
+    }
+    let hsm_now = clock_rate(crate::fb_con::CLOCK_HSM);
+    // clk-raspberrypi.c sets M2MC min_rate to HSM_MIN when the firmware
+    // left the rate at 0, so register access does not stall.
+    if hsm_now == 0 && !set_rate(crate::fb_con::CLOCK_HSM, hdmi_phy::HSM_MIN_HZ as u32) {
+        return 1;
+    }
+    if clock_rate(crate::fb_con::CLOCK_HSM) == 0 {
+        return 1;
+    }
+    // pre_crtc_configure: clk_set_min_rate(hsm, max(HSM_MIN, tmds/100*101)).
+    let hsm = hdmi_phy::hsm_rate_hz(tmds_hz);
+    if hsm > u64::from(u32::MAX) || !set_rate(crate::fb_con::CLOCK_HSM, hsm as u32) {
+        return 1;
+    }
+    // clk_set_rate(pixel_clock, tmds) then clk_prepare_enable, id 9.
+    if !set_rate(crate::fb_con::CLOCK_PIXEL, tmds_hz as u32) {
+        return 1;
+    }
+    if !set_state(crate::fb_con::CLOCK_PIXEL, 1) {
+        return 1;
+    }
+    // clk_set_min_rate(pixel_bvb) then clk_prepare_enable, id 14.
+    let bvb = hdmi_phy::bvb_rate_hz(tmds_hz);
+    if bvb > u64::from(u32::MAX) || !set_rate(crate::fb_con::CLOCK_PIXEL_BVB, bvb as u32) {
+        return 1;
+    }
+    if !set_state(crate::fb_con::CLOCK_PIXEL_BVB, 1) {
+        return 1;
+    }
+    0
+}
+
+fn set_rate(id: u32, hz: u32) -> bool {
+    let msg = crate::fb_con::msg_set_clock_rate(id, hz);
+    crate::fb_con::mbox_tag(&msg).0
+}
+
+fn set_state(id: u32, state: u32) -> bool {
+    let msg = crate::fb_con::msg_set_clock_state(id, state);
+    crate::fb_con::mbox_tag(&msg).0
+}
+
+/// `vc5_hdmi_reset` in `vc4_hdmi.c`: pulse the DVP reset line, write
+/// `HDMI_DVP_CTL` 0, then set `VC4_DVP_HT_CLOCK_STOP_PIXEL`.
+fn vc5_reset_ports() -> u8 {
+    if vc5_reset_port(0) != 0 || vc5_reset_port(1) != 0 {
+        3
+    } else {
+        0
+    }
+}
+
+fn vc5_reset_port(port: u8) -> u8 {
+    let (dvp, rst, clk) = if port == 0 {
+        (LOW.dvp, DVP_RST0, DVP_CLK0)
+    } else {
+        (LOW.dvp1, DVP_RST1, DVP_CLK1)
+    };
+    // clk-bcm2711-dvp.c gates the 108 MHz clock with SET_TO_DISABLE.
+    ungate_bit(&LOW, clk);
+    // reset_control_reset of `resets = <&dvp N>` pulses DVP_HT_RPI_SW_INIT.
+    // HDMI_DVP_CTL is the shared HD block, so each port writes it after its own pulse.
+    pulse_dvp_bit(&LOW, rst);
+    if !write(LOW.hd + HD_VID_CTL, 0) {
+        return 3;
+    }
+    let pa = dvp + DVP_CLOCK_STOP;
+    let Some(cur) = read_ok(pa) else {
+        return 3;
+    };
+    if write(pa, cur | (1 << 1)) {
+        0
+    } else {
+        3
+    }
+}
+
+/// `vc5_hdmi_phy_init` / `vc5_hdmi_reset_phy` in `vc4_hdmi_phy.c`.
+fn phy_init_ports(rates: &PixelRates) -> u8 {
+    let spec = [
+        (LOW.phy0, RM0, rates.port[0], hdmi_phy::HDMI0_LANES),
+        (LOW.phy1, RM1, rates.port[1], hdmi_phy::HDMI1_LANES),
+    ];
+    for (phy, rm, tmds, lanes) in spec {
+        match apply_phy(phy, rm, tmds, lanes) {
+            0 => {}
+            code => return code,
+        }
+    }
+    0
+}
+
+fn apply_phy(phy: u64, rm: u64, tmds: u64, lanes: [u8; 4]) -> u8 {
+    let Some(seq) = hdmi_phy::phy_init_ops(tmds, lanes) else {
+        return 2;
+    };
+    for op in seq.ops() {
+        if !apply_op(phy, rm, *op) {
+            return 3;
+        }
+    }
+    0
+}
+
+fn apply_op(phy: u64, rm: u64, op: hdmi_phy::PhyOp) -> bool {
+    let (bank, off, value) = match op {
+        hdmi_phy::PhyOp::Write { bank, off, value } => (bank, off, value),
+        hdmi_phy::PhyOp::Modify {
+            bank,
+            off,
+            clear,
+            set,
+        } => {
+            let base = phy_bank(bank, phy, rm);
+            let Some(cur) = read_ok(base + u64::from(off)) else {
+                return false;
+            };
+            (bank, off, (cur & !clear) | set)
+        }
+    };
+    write(phy_bank(bank, phy, rm) + u64::from(off), value)
+}
+
+fn phy_bank(bank: hdmi_phy::Bank, phy: u64, rm: u64) -> u64 {
+    match bank {
+        hdmi_phy::Bank::Phy => phy,
+        hdmi_phy::Bank::Rm => rm,
+    }
+}
+
+/// Same 500 ms cap as `wait_for_hpd_recovery` (50 polls of 10 ms).
+/// The first sample does not wait.
+fn wait_hpd() -> bool {
+    const MAX_POLLS: u32 = 50;
+    const POLL_MS: u64 = 10;
+    let mut poll = 0u32;
+    loop {
+        if hpd_any() {
+            return true;
+        }
+        if poll >= MAX_POLLS {
+            return false;
+        }
+        wait_ms(POLL_MS);
+        poll += 1;
+    }
+}
+
+fn hpd_any() -> bool {
+    port_connected_low_or_hi(LOW.hdmi0 + HOTPLUG, HI.hdmi0 + HOTPLUG)
+        || port_connected_low_or_hi(LOW.hdmi1 + HOTPLUG, HI.hdmi1 + HOTPLUG)
 }
 
 /// Aggressive PHY and controller reset for warm reboot recovery.
