@@ -840,22 +840,39 @@ enum ShutdownRecordStatus {
     ReadErr,
     Short,
     BadMagic,
-    Valid(hdmi_record::ShutdownRecord),
+    Valid(hdmi_record::ShutdownRecord, bool), // record, has_final_fields
 }
 
 /// Previous boot's shutdown record status (for /debug exposure and delayed logging).
 static mut PREV_SHUTDOWN_STATUS: ShutdownRecordStatus = ShutdownRecordStatus::None;
 
-/// Get previous shutdown record for /debug display.
-pub fn get_prev_shutdown_status() -> &'static str {
-    unsafe {
-        match PREV_SHUTDOWN_STATUS {
-            ShutdownRecordStatus::None => "none",
-            ShutdownRecordStatus::NoFile => "nofile",
-            ShutdownRecordStatus::ReadErr => "rderr",
-            ShutdownRecordStatus::Short => "short",
-            ShutdownRecordStatus::BadMagic => "badmagic",
-            ShutdownRecordStatus::Valid(_) => "valid",
+/// Get previous shutdown record for /debug display (single line, <=80 chars).
+pub fn get_prev_shutdown_status() -> alloc::string::String {
+    use alloc::format;
+    let status = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(PREV_SHUTDOWN_STATUS)) };
+    match status {
+        ShutdownRecordStatus::None => "none".into(),
+        ShutdownRecordStatus::NoFile => "nofile".into(),
+        ShutdownRecordStatus::ReadErr => "rderr".into(),
+        ShutdownRecordStatus::Short => "short".into(),
+        ShutdownRecordStatus::BadMagic => "badmagic".into(),
+        ShutdownRecordStatus::Valid(rec, has_final) => {
+            if has_final {
+                format!(
+                    "valid mode={} p0_fin={:x}/{:x} p1_fin={:x}/{:x} pv={:x}/{:x} ntf={}/{}",
+                    rec.mode,
+                    rec.phy0_final,
+                    rec.pwr0_final,
+                    rec.phy1_final,
+                    rec.pwr1_final,
+                    rec.pv2_final,
+                    rec.pv4_final,
+                    rec.notify_ok,
+                    rec.notify_code
+                )
+            } else {
+                "valid (old fmt, no final fields)".into()
+            }
         }
     }
 }
@@ -889,7 +906,8 @@ pub fn load_shutdown_record() {
             hdmi_record::RecordClassification::Short => ShutdownRecordStatus::Short,
             hdmi_record::RecordClassification::BadMagic => ShutdownRecordStatus::BadMagic,
             hdmi_record::RecordClassification::Valid => {
-                ShutdownRecordStatus::Valid(rec_opt.unwrap())
+                let has_final = n >= hdmi_record::RECORD_LEN;
+                ShutdownRecordStatus::Valid(rec_opt.unwrap(), has_final)
             }
         };
     }
@@ -915,7 +933,7 @@ pub fn log_shutdown_record() {
             ShutdownRecordStatus::BadMagic => {
                 log::info!("shut prev badmagic");
             }
-            ShutdownRecordStatus::Valid(rec) => {
+            ShutdownRecordStatus::Valid(rec, has_final) => {
                 log::info!(
                     "shut prev ran=1 steps=0x{:x} bl={} rel={}",
                     rec.steps,
@@ -933,6 +951,37 @@ pub fn log_shutdown_record() {
                     rec.pwr1_pre
                 );
                 log::info!("shut prev hsm=0x{:x} pm=0x{:x}", rec.hsm_pre, rec.pm_pre);
+
+                // Log final readback values only for 108-byte format (has mode/notify/final fields)
+                if has_final {
+                    let mode_name = match rec.mode {
+                        0 => "current",
+                        1 => "linux",
+                        2 => "untouched",
+                        _ => "unknown",
+                    };
+                    log::info!("shut prev mode={} ({})", rec.mode, mode_name);
+                    log::info!(
+                        "shut prev final phy0=0x{:x} pwr0=0x{:x}",
+                        rec.phy0_final,
+                        rec.pwr0_final
+                    );
+                    log::info!(
+                        "shut prev final phy1=0x{:x} pwr1=0x{:x}",
+                        rec.phy1_final,
+                        rec.pwr1_final
+                    );
+                    log::info!(
+                        "shut prev final pv2=0x{:x} pv4=0x{:x}",
+                        rec.pv2_final,
+                        rec.pv4_final
+                    );
+                    log::info!(
+                        "shut prev notify ok={} code=0x{:x}",
+                        rec.notify_ok,
+                        rec.notify_code
+                    );
+                }
 
                 // Invalidate the record now that it's been logged
                 // Zeroed record (magic==0) decodes as None
@@ -976,7 +1025,8 @@ fn write_hex(buf: &mut [u8], cursor: &mut usize, prefix: &[u8], value: u32) -> R
 ///   vc4_crtc_disable (disable pixelvalve PV_CONTROL enable bit)
 /// - Mode 2 (untouched): no HDMI/PHY/pixelvalve register writes
 /// Mode takes precedence. When mode is 0, hdmi_skip_phy_powerdown maps to untouched.
-pub fn clean_shutdown_before_reboot() {
+/// Returns the shutdown record for final notify info to be added before writing.
+pub fn clean_shutdown_before_reboot() -> hdmi_record::ShutdownRecord {
     let mut rec = hdmi_record::ShutdownRecord::new();
     rec.start();
 
@@ -1023,6 +1073,14 @@ pub fn clean_shutdown_before_reboot() {
             rec.clk1_post = read(LOW.dvp1 + DVP_CLOCK_STOP);
             rec.phy0_post = read(LOW.phy0 + PHY_POWER);
             rec.phy1_post = read(LOW.phy1 + PHY_POWER);
+
+            // Record final values (same as post since no writes)
+            rec.phy0_final = read(LOW.phy0 + PHY_RESET);
+            rec.pwr0_final = read(LOW.phy0 + PHY_POWER);
+            rec.phy1_final = read(LOW.phy1 + PHY_RESET);
+            rec.pwr1_final = read(LOW.phy1 + PHY_POWER);
+            rec.pv2_final = read(PV2);
+            rec.pv4_final = read(PV4);
         }
         1 => {
             // Mode 1: linux - blank, stop pixelvalve, HD_VID_CTL=0, clock stop, PHY 0xf/0x400
@@ -1083,6 +1141,14 @@ pub fn clean_shutdown_before_reboot() {
             let phy1_post = read(LOW.phy1 + PHY_RESET);
             let pwr1_post = read(LOW.phy1 + PHY_POWER);
 
+            // Record final values after wait
+            rec.phy0_final = phy0_post;
+            rec.pwr0_final = pwr0_post;
+            rec.phy1_final = phy1_post;
+            rec.pwr1_final = pwr1_post;
+            rec.pv2_final = read(PV2);
+            rec.pv4_final = read(PV4);
+
             let mut buf0 = [0u8; 64];
             let mut cursor0 = 0;
             let _ = write_hex(&mut buf0, &mut cursor0, b"shut p0: phy=0x", phy0_post);
@@ -1142,12 +1208,26 @@ pub fn clean_shutdown_before_reboot() {
             let _ = write(LOW.phy1 + PHY_POWER, 0);
             rec.phy1_post = read(LOW.phy1 + PHY_POWER);
             rec.set_step(6);
+
+            // Record final values (same as post for mode 0)
+            rec.phy0_final = read(LOW.phy0 + PHY_RESET);
+            rec.pwr0_final = read(LOW.phy0 + PHY_POWER);
+            rec.phy1_final = read(LOW.phy1 + PHY_RESET);
+            rec.pwr1_final = read(LOW.phy1 + PHY_POWER);
+            rec.pv2_final = read(PV2);
+            rec.pv4_final = read(PV4);
         }
     }
 
-    // Write record to HDMIREC.BIN
-    // Note: At this point (pre-watchdog), log may not be persisted yet.
-    // The record itself is the durable artifact; don't rely on log lines.
+    // Record effective mode
+    rec.mode = effective_mode as u32;
+
+    // Return record for notify info to be added before writing
+    rec
+}
+
+/// Write shutdown record to HDMIREC.BIN after notify info is added.
+pub fn write_shutdown_record(rec: &hdmi_record::ShutdownRecord) {
     const REC_FILE: &str = "HDMIREC.BIN";
     let buf = rec.encode();
     if let Err(e) = crate::fs::write_named(REC_FILE, &buf, false) {

@@ -244,7 +244,10 @@ pub extern "C" fn kernel_main(entry_el: u64) -> ! {
     #[cfg(feature = "board-pi4")]
     hdmi_hw::log_shutdown_record();
 
-    // Log HDMI warm reboot config
+    // Log HDMI warm reboot config (3 destinations: UART via announce, LOG.TXT + FAN via log::info)
+    // announce: reaches UART immediately, synchronous write, cannot be dropped.
+    // log::info: queued to log task, reaches LOG.TXT and FAN ring.
+    // Drain loop below guarantees delivery before continuing, so lines cannot be lost.
     #[cfg(feature = "board-pi4")]
     {
         let mode = config_manager::hdmi_warm_reboot_mode();
@@ -254,10 +257,15 @@ pub extern "C" fn kernel_main(entry_el: u64) -> ! {
             2 => "untouched",
             _ => "unknown",
         };
-        log::info!("hdmi warm_reboot_mode {} ({})", mode, mode_name);
+        use alloc::format;
+        let mode_line = format!("hdmi warm_reboot_mode {} ({})", mode, mode_name);
+        logger::announce(&mode_line);
+        log::info!("{}", mode_line);
 
         if config_manager::hdmi_skip_phy_powerdown() {
-            log::info!("hdmi skip_phy_powerdown (cfg, maps to untouched when mode=0)");
+            let skip_line = "hdmi skip_phy_powerdown (cfg, maps to untouched when mode=0)";
+            logger::announce(skip_line);
+            log::info!("{}", skip_line);
         }
     }
 
