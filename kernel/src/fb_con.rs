@@ -1478,10 +1478,26 @@ pub fn finish_warm_hdmi() {
     );
 }
 
+/// When the late scan sample is due. 0 means none is waiting.
+static SCAN_AT: AtomicU64 = AtomicU64::new(0);
+static SCAN_LIVE: AtomicBool = AtomicBool::new(false);
+
+struct ScanEarly {
+    line: [[u8; 80]; 3],
+    len: [u8; 3],
+}
+
+static SCAN_EARLY: spin::Mutex<ScanEarly> = spin::Mutex::new(ScanEarly {
+    line: [[0; 80]; 3],
+    len: [0; 3],
+});
+
 /// One step of a deferred warm-handover HPD wait. Returns immediately
 /// unless a sample is due. Programming and the framebuffer query run
-/// once, when the wait stops.
+/// once, when the wait stops. A key-2 scan that already started the HVS
+/// fills its late `/debug` lines here once 500 ms have passed, without spinning.
 pub fn poll_warm_hdmi() {
+    poll_native_scan();
     if !crate::hdmi_hw::warm_hpd_armed() {
         return;
     }
@@ -2075,29 +2091,30 @@ fn try_native_apply() -> bool {
     }
     let started = crate::timer::millis();
     let mut live = false;
-    let (ok, step) = native_apply(&mut live);
+    let (ok, step, hvs_started) = native_apply(&mut live);
     log_native_apply(
         ok,
         step,
         crate::timer::millis().saturating_sub(started),
         live,
+        hvs_started,
     );
     ok
 }
 
-fn native_apply(live: &mut bool) -> (bool, &'static str) {
+fn native_apply(live: &mut bool) -> (bool, &'static str, bool) {
     use hdmi_native::hdmi_native_apply::{dlist_base, hvs_bus, map_bytes, pitch_bytes, FB_PHYS};
     use hdmi_native::hdmi_native_plan::{plan, Input, Timing};
 
     crate::boot::keepalive();
     if !crate::hdmi_apply::region_ok() {
-        return (false, "fb");
+        return (false, "fb", false);
     }
     let Some(display) = crate::hdmi_hw::native_hot_display() else {
-        return (false, "edid");
+        return (false, "edid", false);
     };
     let Some(block0) = read_edid_block(display, 0) else {
-        return (false, "miss");
+        return (false, "miss", false);
     };
     let mut bytes = [0u8; 256];
     bytes[..128].copy_from_slice(&block0);
@@ -2111,16 +2128,16 @@ fn native_apply(live: &mut bool) -> (bool, &'static str) {
     }
     let report = edid::parse(&bytes[..len]);
     let Some(timing) = report.timing else {
-        return (false, "edid");
+        return (false, "edid", false);
     };
     let Some(pitch) = pitch_bytes(u32::from(timing.h_active)) else {
-        return (false, "fit");
+        return (false, "fit", false);
     };
     let Some(mapped) = map_bytes(u32::from(timing.h_active), u32::from(timing.v_active)) else {
-        return (false, "fit");
+        return (false, "fit", false);
     };
     let Some(bus) = hvs_bus(FB_PHYS) else {
-        return (false, "fb");
+        return (false, "fb", false);
     };
     let hdmi = len == 256 && bytes[128] == 0x02;
     let input = Input {
@@ -2143,17 +2160,21 @@ fn native_apply(live: &mut bool) -> (bool, &'static str) {
         fb_addr: bus,
     };
     let Some(mut planned) = plan(&input) else {
-        return (false, "plan");
+        return (false, "plan", false);
     };
+    let pixel_hz = u64::from(timing.pixel_clock_khz).saturating_mul(1000);
+    if !planned.extend_scanout(pixel_hz) {
+        return (false, "plan", false);
+    }
     let base = dlist_base(crate::hdmi_apply::probe_dlist());
     if !planned.retarget_dlist(base) {
-        return (false, "dlist");
+        return (false, "dlist", false);
     }
     zero_frame(FB_PHYS, mapped);
     let result = crate::hdmi_apply::program(&planned, hdmi);
     *live = result.hdmi_live;
     if !result.ok {
-        return (false, result.step);
+        return (false, result.step, result.hvs_started);
     }
     let mode = Mode {
         width: u32::from(timing.h_active),
@@ -2173,12 +2194,12 @@ fn native_apply(live: &mut bool) -> (bool, &'static str) {
     }
     unlock(held);
     if !painted {
-        return (false, "fb");
+        return (false, "fb", result.hvs_started);
     }
-    (true, "done")
+    (true, "done", result.hvs_started)
 }
 
-fn log_native_apply(ok: bool, step: &str, ms: u64, verify: bool) {
+fn log_native_apply(ok: bool, step: &str, ms: u64, verify: bool, hvs_started: bool) {
     let mut apply_buf = [0u8; 80];
     let n = hdmi_native::hdmi_native_apply::format_apply(&mut apply_buf, ok, step, ms);
     let apply = core::str::from_utf8(&apply_buf[..n]).unwrap_or("hdmi native apply ok=0 step=log");
@@ -2191,6 +2212,86 @@ fn log_native_apply(ok: bool, step: &str, ms: u64, verify: bool) {
         ""
     };
     crate::hdmi_hw::note_native_apply(apply, verify_text);
+    if hvs_started {
+        arm_native_scan(verify);
+    } else {
+        disarm_native_scan();
+    }
+}
+
+fn arm_native_scan(hdmi_live: bool) {
+    use hdmi_native::hdmi_native_apply::{
+        format_scan_dlist, format_scan_link, format_scan_regs, SCAN_AGAIN_MS, SCAN_PENDING,
+    };
+    let early = crate::hdmi_apply::sample_scan(hdmi_live);
+    let mut regs_a = [0u8; 80];
+    let mut link_a = [0u8; 80];
+    let mut list = [0u8; 80];
+    let n_regs_a = format_scan_regs(&mut regs_a, false, &early);
+    let n_link_a = format_scan_link(&mut link_a, false, &early);
+    let n_list = format_scan_dlist(&mut list, &early);
+    store_scan_early([&regs_a[..n_regs_a], &link_a[..n_link_a], &list[..n_list]]);
+    SCAN_LIVE.store(hdmi_live, Ordering::Release);
+    let at = crate::timer::millis().saturating_add(SCAN_AGAIN_MS).max(1);
+    SCAN_AT.store(at, Ordering::Release);
+    crate::hdmi_hw::note_native_scan([
+        bytes_line(&regs_a, n_regs_a),
+        bytes_line(&link_a, n_link_a),
+        bytes_line(&list, n_list),
+        SCAN_PENDING,
+        "",
+    ]);
+}
+
+fn disarm_native_scan() {
+    SCAN_AT.store(0, Ordering::Release);
+}
+
+fn store_scan_early(lines: [&[u8]; 3]) {
+    let mut guard = SCAN_EARLY.lock();
+    let mut i = 0;
+    while i < 3 {
+        let n = lines[i].len().min(80);
+        guard.line[i][..n].copy_from_slice(&lines[i][..n]);
+        guard.len[i] = n as u8;
+        i += 1;
+    }
+}
+
+/// Take the late sample once the deadline published by [`arm_native_scan`]
+/// has passed. One successful claim, then the slots are replaced.
+fn poll_native_scan() {
+    let deadline = SCAN_AT.load(Ordering::Acquire);
+    if deadline == 0 || crate::timer::millis() < deadline {
+        return;
+    }
+    if SCAN_AT
+        .compare_exchange(deadline, 0, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let live = SCAN_LIVE.load(Ordering::Acquire);
+    let (saved, lens) = {
+        let guard = SCAN_EARLY.lock();
+        (guard.line, guard.len)
+    };
+    let late = crate::hdmi_apply::sample_scan(live);
+    let mut regs_b = [0u8; 80];
+    let mut link_b = [0u8; 80];
+    let n_regs_b = hdmi_native::hdmi_native_apply::format_scan_regs(&mut regs_b, true, &late);
+    let n_link_b = hdmi_native::hdmi_native_apply::format_scan_link(&mut link_b, true, &late);
+    crate::hdmi_hw::note_native_scan([
+        bytes_line(&saved[0], lens[0] as usize),
+        bytes_line(&saved[1], lens[1] as usize),
+        bytes_line(&saved[2], lens[2] as usize),
+        bytes_line(&regs_b, n_regs_b),
+        bytes_line(&link_b, n_link_b),
+    ]);
+}
+
+fn bytes_line(buf: &[u8], n: usize) -> &str {
+    core::str::from_utf8(&buf[..n]).unwrap_or("")
 }
 
 fn zero_frame(pa: u64, bytes: u64) {

@@ -3,7 +3,7 @@
 //! Nothing here touches hardware. The kernel supplies the mailbox and
 //! the MMIO, in the order [`apply_items`] returns.
 
-use crate::hdmi_native_plan::{Block, Op, Plan, DLIST_WORD_BASE};
+use crate::hdmi_native_plan::{Block, Op, Plan, CLOCK_CORE, DLIST_WORD_BASE, HDMI_SCRAMBLER};
 
 /// Bytes in one HVS5 display-list SRAM (`SCALER_DLIST_SIZE` / 4).
 /// `rpi-6.12.y` `vc4_regs.h`.
@@ -127,9 +127,12 @@ pub fn hvs_bus(phys: u64) -> Option<u32> {
 
 /// One plan write, in the order the kernel should issue it.
 ///
-/// Linux `vc4_crtc_atomic_enable` runs HVS channel setup, then
-/// `pre_crtc_configure` (clocks, PHY, timings), then the pixel valve,
-/// then `pre_crtc_enable` (CSC and the FIFO master), then
+/// The HVS core clock is first. `vc4_hvs_bind` enables it before
+/// `vc4_hvs_hw_init` and `vc4_hvs_cob_init`, and a register write in that
+/// clock domain does not start the channel while the clock reads as zero.
+/// Linux `vc4_crtc_atomic_enable` then runs HVS channel setup, then
+/// `pre_crtc_configure` (HDMI clocks, scrambler, PHY, timings), then the
+/// pixel valve, then `pre_crtc_enable` (CSC and the FIFO master), then
 /// `post_crtc_enable`. The plane words are copied in
 /// `vc4_hvs_atomic_flush`, which returns before the function does.
 /// This kernel polls `HDMI_ACTIVE` for up to a second, so the words are
@@ -138,30 +141,39 @@ pub fn hvs_bus(phys: u64) -> Option<u32> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum ApplyStep {
-    Dlist = 0,
-    HvsEarly = 1,
-    Clock = 2,
-    Resume = 3,
-    Phy = 4,
-    Timing = 5,
-    Pv = 6,
-    PvEn = 7,
-    Csc = 8,
-    PvViden = 9,
-    Vid = 10,
-    Mode = 11,
-    Packet = 12,
-    RecenterHi = 13,
-    RecenterLo = 14,
-    Fill = 15,
+    /// Firmware clock 4, before any HVS MMIO.
+    Core = 0,
+    /// `vc4_hvs_hw_init`, the PV4 mux, and `vc4_hvs_cob_init`.
+    HvsBind = 1,
+    Dlist = 2,
+    HvsEarly = 3,
+    Clock = 4,
+    /// Scrambler enable bit. After the HSM clock, before the PHY.
+    Scram = 5,
+    Resume = 6,
+    Phy = 7,
+    Timing = 8,
+    Pv = 9,
+    PvEn = 10,
+    Csc = 11,
+    PvViden = 12,
+    Vid = 13,
+    Mode = 14,
+    Packet = 15,
+    RecenterHi = 16,
+    RecenterLo = 17,
+    Fill = 18,
 }
 
 impl ApplyStep {
     pub fn name(self) -> &'static str {
         match self {
+            ApplyStep::Core => "core",
+            ApplyStep::HvsBind => "bind",
             ApplyStep::Dlist => "dlist",
             ApplyStep::HvsEarly => "hvs",
             ApplyStep::Clock => "clock",
+            ApplyStep::Scram => "scram",
             ApplyStep::Resume => "resume",
             ApplyStep::Phy => "phy",
             ApplyStep::Timing => "timing",
@@ -178,7 +190,7 @@ impl ApplyStep {
     }
 }
 
-const APPLY_MAX: usize = 96;
+const APPLY_MAX: usize = 112;
 
 pub struct ApplySeq {
     items: [(ApplyStep, u16); APPLY_MAX],
@@ -217,9 +229,11 @@ pub fn apply_items(plan: &Plan) -> Option<ApplySeq> {
         let write = &plan.writes()[i];
         let step = match write.block {
             Block::Dlist => ApplyStep::Dlist,
+            Block::Clock if write.offset == CLOCK_CORE => ApplyStep::Core,
             Block::Clock => ApplyStep::Clock,
             Block::Phy | Block::Rm => ApplyStep::Phy,
             Block::Csc => ApplyStep::Csc,
+            Block::Hvs if hvs_bind(write.offset) => ApplyStep::HvsBind,
             Block::Hvs if write.offset == 0x44 && write.op == Op::Or => ApplyStep::Fill,
             Block::Hvs => ApplyStep::HvsEarly,
             Block::Hd if write.offset == 0x0000 => ApplyStep::Resume,
@@ -230,6 +244,7 @@ pub fn apply_items(plan: &Plan) -> Option<ApplySeq> {
             Block::Dvp if write.offset == 0x00bc => ApplyStep::Timing,
             Block::Hdmi if write.offset == 0x00bc && write.op == Op::Write => ApplyStep::Resume,
             Block::Hdmi if write.offset == 0x00bc => ApplyStep::Packet,
+            Block::Hdmi if write.offset == HDMI_SCRAMBLER => ApplyStep::Scram,
             Block::Hdmi if write.offset == 0x00e0 => {
                 sched = sched.saturating_add(1);
                 if sched == 1 {
@@ -265,6 +280,15 @@ pub fn apply_items(plan: &Plan) -> Option<ApplySeq> {
     Some(ApplySeq { items, len: i })
 }
 
+/// `vc4_hvs_hw_init`, `vc5_hvs_pv_muxing_commit` for pixelvalve output 5,
+/// and `vc4_hvs_cob_init`. Not the per-channel registers at `0x20`/`0x40`.
+fn hvs_bind(offset: u16) -> bool {
+    matches!(
+        offset,
+        0x0000 | 0x000c | 0x0014 | 0x0018 | 0x004c | 0x005c | 0x006c
+    )
+}
+
 /// Stable, and small enough that a scan is fine. `sort_by_key` is not in
 /// `core` for this crate.
 fn sort_steps(items: &mut [(ApplyStep, u16)]) {
@@ -287,6 +311,78 @@ pub fn format_apply(out: &mut [u8], ok: bool, step: &str, ms: u64) -> usize {
     n = push_str(out, n, step);
     n = push_str(out, n, " ms=");
     push_dec(out, n, ms)
+}
+
+/// Gap between the two `DISPSTAT0` reads in one snapshot. A 1080p line is
+/// about 15 µs, so 1 ms moves the line counter when the channel is in RUN.
+pub const DISPSTAT_GAP_MS: u64 = 1;
+/// Second snapshot. The line and frame counters have to move if channel 0
+/// is scanning. The main loop waits until this deadline instead of spinning.
+pub const SCAN_AGAIN_MS: u64 = 500;
+/// Placeholder in the late `/debug` slots until [`SCAN_AGAIN_MS`] has passed.
+pub const SCAN_PENDING: &str = "hdmi sc b pending";
+
+/// One hardware snapshot for the scan lines.
+#[derive(Clone, Copy)]
+pub struct ScanSnap {
+    pub dispctrl: u32,
+    pub stat_a: u32,
+    pub stat_b: u32,
+    pub displist: u32,
+    pub pv_stat: u32,
+    /// `None` when the HSM clock is off and an HDMI read could stall.
+    pub sch: Option<u32>,
+    pub phy: Option<u32>,
+    pub hpd: Option<u32>,
+    pub core_hz: u32,
+    /// Display-list word 0, the framebuffer pointer, its pitch, and the end marker.
+    pub ctl0: u32,
+    pub fb: u32,
+    pub pitch: u32,
+    pub end_marker: u32,
+}
+
+/// `hdmi sc <a|b> dc=<hex> ds=<hex>/<hex> dl=<hex>`. At most 80 bytes.
+pub fn format_scan_regs(out: &mut [u8], later: bool, snap: &ScanSnap) -> usize {
+    let mut n = push_str(out, 0, "hdmi sc ");
+    n = push_str(out, n, if later { "b" } else { "a" });
+    n = push_str(out, n, " dc=");
+    n = push_hex8(out, n, snap.dispctrl);
+    n = push_str(out, n, " ds=");
+    n = push_hex8(out, n, snap.stat_a);
+    n = push_str(out, n, "/");
+    n = push_hex8(out, n, snap.stat_b);
+    n = push_str(out, n, " dl=");
+    push_hex8(out, n, snap.displist)
+}
+
+/// `hdmi sc <a|b> pv=<hex> sch=<hex|held> phy=<hex|held> hpd=<hex|held> clk=<dec>`.
+/// At most 80 bytes.
+pub fn format_scan_link(out: &mut [u8], later: bool, snap: &ScanSnap) -> usize {
+    let mut n = push_str(out, 0, "hdmi sc ");
+    n = push_str(out, n, if later { "b" } else { "a" });
+    n = push_str(out, n, " pv=");
+    n = push_hex8(out, n, snap.pv_stat);
+    n = push_str(out, n, " sch=");
+    n = push_opt_hex(out, n, snap.sch);
+    n = push_str(out, n, " phy=");
+    n = push_opt_hex(out, n, snap.phy);
+    n = push_str(out, n, " hpd=");
+    n = push_opt_hex(out, n, snap.hpd);
+    n = push_str(out, n, " clk=");
+    push_dec(out, n, u64::from(snap.core_hz))
+}
+
+/// `hdmi sc dlist fb=<hex> pitch=<dec> w0=<hex> end=<hex>`. At most 80 bytes.
+pub fn format_scan_dlist(out: &mut [u8], snap: &ScanSnap) -> usize {
+    let mut n = push_str(out, 0, "hdmi sc dlist fb=");
+    n = push_hex8(out, n, snap.fb);
+    n = push_str(out, n, " pitch=");
+    n = push_dec(out, n, u64::from(snap.pitch));
+    n = push_str(out, n, " w0=");
+    n = push_hex8(out, n, snap.ctl0);
+    n = push_str(out, n, " end=");
+    push_hex8(out, n, snap.end_marker)
 }
 
 /// Scheduler, PHY reset, pixel-valve control, and HVS `DISPSTAT0`.
@@ -330,6 +426,13 @@ fn push_dec(out: &mut [u8], n: usize, mut value: u64) -> usize {
     push_bytes(out, n, &tmp[i..])
 }
 
+fn push_opt_hex(out: &mut [u8], n: usize, value: Option<u32>) -> usize {
+    match value {
+        Some(word) => push_hex8(out, n, word),
+        None => push_str(out, n, "held"),
+    }
+}
+
 fn push_hex8(out: &mut [u8], n: usize, value: u32) -> usize {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut tmp = [0u8; 8];
@@ -345,7 +448,7 @@ fn push_hex8(out: &mut [u8], n: usize, value: u32) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hdmi_native_plan::{plan, Block, Input, Op, Timing};
+    use crate::hdmi_native_plan::{plan, Block, Input, Op, Timing, CLOCK_M2MC};
 
     fn hdmi_1080p(fb: u32) -> Input {
         Input {
@@ -587,5 +690,140 @@ mod tests {
         );
         assert!(n <= 80);
         assert!(text(&buf, n).starts_with("hdmi native apply ok=0 step="));
+    }
+
+    fn running() -> ScanSnap {
+        ScanSnap {
+            dispctrl: 0xaa0c_000e,
+            stat_a: 0xa014_014d,
+            stat_b: 0xa014_0150,
+            displist: 54,
+            pv_stat: 0x0000_0c44,
+            sch: Some(0x000c_b00b),
+            phy: Some(0x30),
+            hpd: Some(1),
+            core_hz: 200_000_000,
+            ctl0: 0x4800_d807,
+            fb: 0xc600_0000,
+            pitch: 7680,
+            end_marker: 0x8000_0000,
+        }
+    }
+
+    #[test]
+    fn scan_lines_name_the_capture_and_fit() {
+        let snap = running();
+        let mut buf = [0u8; 80];
+        let n = format_scan_regs(&mut buf, false, &snap);
+        assert_eq!(
+            text(&buf, n),
+            "hdmi sc a dc=aa0c000e ds=a014014d/a0140150 dl=00000036"
+        );
+        assert!(n <= 80);
+        let n = format_scan_link(&mut buf, false, &snap);
+        assert_eq!(
+            text(&buf, n),
+            "hdmi sc a pv=00000c44 sch=000cb00b phy=00000030 hpd=00000001 clk=200000000"
+        );
+        assert!(n <= 80);
+        let n = format_scan_dlist(&mut buf, &snap);
+        assert_eq!(
+            text(&buf, n),
+            "hdmi sc dlist fb=c6000000 pitch=7680 w0=4800d807 end=80000000"
+        );
+        assert!(n <= 80);
+        let n = format_scan_regs(&mut buf, true, &snap);
+        assert!(text(&buf, n).starts_with("hdmi sc b dc="));
+        let mut held = snap;
+        held.sch = None;
+        held.phy = None;
+        held.hpd = None;
+        held.core_hz = 0;
+        let n = format_scan_link(&mut buf, true, &held);
+        assert_eq!(
+            text(&buf, n),
+            "hdmi sc b pv=00000c44 sch=held phy=held hpd=held clk=0"
+        );
+        assert!(n <= 80);
+        let mut wide = snap;
+        wide.core_hz = u32::MAX;
+        wide.pitch = u32::MAX;
+        wide.dispctrl = u32::MAX;
+        assert!(format_scan_regs(&mut buf, true, &wide) <= 80);
+        assert!(format_scan_link(&mut buf, true, &wide) <= 80);
+        assert!(format_scan_dlist(&mut buf, &wide) <= 80);
+        assert_eq!(DISPSTAT_GAP_MS, 1);
+        assert_eq!(SCAN_AGAIN_MS, 500);
+        assert_eq!(SCAN_PENDING, "hdmi sc b pending");
+        assert!(SCAN_PENDING.len() <= 80);
+    }
+
+    #[test]
+    fn scanout_clock_and_bind_run_before_the_channel() {
+        let fb = hvs_bus(FB_PHYS).unwrap();
+        let mut built = plan(&hdmi_1080p(fb)).unwrap();
+        assert!(built.extend_scanout(148_500_000));
+        let seq = apply_items(&built).unwrap();
+        assert_eq!(seq.len(), built.len());
+        let mut core_at = None;
+        let mut bind_at = None;
+        let mut dlist_at = None;
+        let mut channel_at = None;
+        let mut hsm_at = None;
+        let mut scram_at = None;
+        let mut phy_at = None;
+        let mut i = 0;
+        while i < seq.len() {
+            let (step, index) = seq.get(i).unwrap();
+            let write = &built.writes()[index as usize];
+            if step == ApplyStep::Core && core_at.is_none() {
+                assert_eq!(write.offset, CLOCK_CORE);
+                assert_eq!(write.value, 200_000_000);
+                core_at = Some(i);
+            }
+            if step == ApplyStep::HvsBind && bind_at.is_none() {
+                bind_at = Some(i);
+            }
+            if step == ApplyStep::Dlist && dlist_at.is_none() {
+                dlist_at = Some(i);
+            }
+            if step == ApplyStep::HvsEarly && channel_at.is_none() {
+                channel_at = Some(i);
+            }
+            if write.block == Block::Clock && write.offset == CLOCK_M2MC {
+                hsm_at = Some(i);
+            }
+            if step == ApplyStep::Scram {
+                assert_eq!(write.value, 0);
+                scram_at = Some(i);
+            }
+            if step == ApplyStep::Phy && phy_at.is_none() {
+                phy_at = Some(i);
+            }
+            if i + 1 < seq.len() {
+                assert!(seq.get(i + 1).unwrap().0 >= step);
+            }
+            i += 1;
+        }
+        let core_at = core_at.unwrap();
+        let bind_at = bind_at.unwrap();
+        let dlist_at = dlist_at.unwrap();
+        let channel_at = channel_at.unwrap();
+        let hsm_at = hsm_at.unwrap();
+        let scram_at = scram_at.unwrap();
+        let phy_at = phy_at.unwrap();
+        assert!(core_at < bind_at);
+        assert!(bind_at < dlist_at);
+        assert!(dlist_at < channel_at);
+        assert!(channel_at < hsm_at);
+        assert!(hsm_at < scram_at);
+        assert!(scram_at < phy_at);
+        assert_eq!(seq.get(seq.len() - 1).unwrap().0, ApplyStep::Fill);
+        assert_eq!(built.folded(Block::Dlist, DLIST_WORD_BASE + 5), Some(fb));
+        assert_eq!(built.folded(Block::Dlist, DLIST_WORD_BASE + 7), Some(7680));
+        assert_eq!(
+            built.folded(Block::Dlist, DLIST_WORD_BASE + 8),
+            Some(0x8000_0000)
+        );
     }
 }

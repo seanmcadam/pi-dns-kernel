@@ -6,11 +6,11 @@
 use core::ptr::addr_of;
 
 use hdmi_native::hdmi_native_apply::{
-    apply_items, hvs_global_enable, ApplyStep, DlistProbe, DISPSTAT_MODE_INIT, DISPSTAT_MODE_RUN,
-    DISPSTAT_MODE_SHIFT, FB_PHYS, FB_REGION, HDMI_ACTIVE_WAIT_MS, RECENTER_GAP_MS,
-    RECENTER_WAIT_MS,
+    apply_items, hvs_global_enable, ApplyStep, DlistProbe, ScanSnap, DISPSTAT_GAP_MS,
+    DISPSTAT_MODE_INIT, DISPSTAT_MODE_RUN, DISPSTAT_MODE_SHIFT, DLIST_WORDS, FB_PHYS, FB_REGION,
+    HDMI_ACTIVE_WAIT_MS, RECENTER_GAP_MS, RECENTER_WAIT_MS,
 };
-use hdmi_native::hdmi_native_plan::{Block, Op, Plan, Write, CLOCK_M2MC};
+use hdmi_native::hdmi_native_plan::{core_raise, Block, Op, Plan, Write, CLOCK_CORE, CLOCK_M2MC};
 
 use crate::exception::read_u32_catching;
 
@@ -43,6 +43,9 @@ pub struct ApplyResult {
     /// Clock 13 was programmed, so an HDMI register read will not stall
     /// on a stopped HSM clock.
     pub hdmi_live: bool,
+    /// True once the HVS bind step is reached. A failure before that,
+    /// including a core clock that reads back as 0, wrote no HVS register.
+    pub hvs_started: bool,
 }
 
 /// Linker reservation against [`FB_PHYS`] / [`FB_REGION`].
@@ -82,17 +85,21 @@ pub fn sample() -> (u32, u32, u32, u32) {
 /// `HDMI_ACTIVE` poll (set for HDMI, clear for DVI).
 pub fn program(plan: &Plan, hdmi_mode: bool) -> ApplyResult {
     let Some(seq) = apply_items(plan) else {
-        return fail("plan", false);
+        return fail("plan", false, false);
     };
     let mut hdmi_live = false;
+    let mut hvs_started = false;
     let mut i = 0usize;
     while i < seq.len() {
         let Some((step, _)) = seq.get(i) else {
-            return fail("plan", hdmi_live);
+            return fail("plan", hdmi_live, hvs_started);
         };
         touch();
+        if step == ApplyStep::HvsBind {
+            hvs_started = true;
+        }
         if step == ApplyStep::HvsEarly && !enable_hvs() {
-            return fail("hvs", hdmi_live);
+            return fail("hvs", hdmi_live, hvs_started);
         }
         while i < seq.len() {
             let Some((next, index)) = seq.get(i) else {
@@ -113,11 +120,18 @@ pub fn program(plan: &Plan, hdmi_mode: bool) -> ApplyResult {
                 apply_mmio(write)
             };
             if !ok {
-                return fail(step.name(), hdmi_live);
+                return fail(step.name(), hdmi_live, hvs_started);
             }
             i += 1;
         }
         let after = match step {
+            ApplyStep::Dlist => {
+                if dlist_landed(plan) {
+                    Ok(())
+                } else {
+                    Err("dlist")
+                }
+            }
             ApplyStep::Mode => {
                 if wait_active(hdmi_mode) {
                     Ok(())
@@ -139,22 +153,136 @@ pub fn program(plan: &Plan, hdmi_mode: bool) -> ApplyResult {
             _ => Ok(()),
         };
         if let Err(name) = after {
-            return fail(name, hdmi_live);
+            return fail(name, hdmi_live, hvs_started);
         }
     }
     ApplyResult {
         ok: true,
         step: "done",
         hdmi_live,
+        hvs_started,
     }
 }
 
-fn fail(step: &'static str, hdmi_live: bool) -> ApplyResult {
+fn fail(step: &'static str, hdmi_live: bool, hvs_started: bool) -> ApplyResult {
     ApplyResult {
         ok: false,
         step,
         hdmi_live,
+        hvs_started,
     }
+}
+
+/// Context words are the `0xc0c0c0c0` placeholder. The HVS replaces them
+/// once the channel runs, so a mismatch there is not a missed store.
+fn dlist_landed(plan: &Plan) -> bool {
+    let mut checked = false;
+    for write in plan.writes() {
+        if write.block != Block::Dlist || write.value == 0xc0c0_c0c0 {
+            continue;
+        }
+        checked = true;
+        let Some(got) = read_ok(HVS + DLIST + u64::from(write.offset) * 4) else {
+            return false;
+        };
+        if got != write.value {
+            return false;
+        }
+    }
+    checked
+}
+
+/// `SCALER_DISPCTRL`, two `DISPSTAT0` samples, `DISPLIST0`, `PV_STAT`,
+/// the HDMI1 scheduler, PHY reset, and hot-plug, plus the core clock.
+/// HDMI-block reads are skipped when `hdmi_live` is false.
+///
+/// The two status reads are [`DISPSTAT_GAP_MS`] apart (1 ms). A 1080p
+/// line is about 15 µs, so a back-to-back pair can land on the same line.
+/// The wait stops at that deadline, or at [`SPIN_CAP`] if the tick counter
+/// is stuck.
+pub fn sample_scan(hdmi_live: bool) -> ScanSnap {
+    let dispctrl = read_ok(HVS).unwrap_or(0xffff_ffff);
+    let stat_a = read_ok(HVS + 0x48).unwrap_or(0xffff_ffff);
+    pause_ms(DISPSTAT_GAP_MS);
+    let stat_b = read_ok(HVS + 0x48).unwrap_or(0xffff_ffff);
+    let displist = read_ok(HVS + 0x20).unwrap_or(0xffff_ffff);
+    let pv_stat = read_ok(PV4 + 0x2c).unwrap_or(0xffff_ffff);
+    let (sch, phy, hpd) = if hdmi_live {
+        (
+            Some(read_ok(HDMI1 + 0xe0).unwrap_or(0xffff_ffff)),
+            Some(read_ok(PHY1).unwrap_or(0xffff_ffff)),
+            Some(read_ok(HDMI1 + 0x1a8).unwrap_or(0xffff_ffff)),
+        )
+    } else {
+        (None, None, None)
+    };
+    let (ctl0, fb, pitch, end_marker) = dlist_sample(displist);
+    ScanSnap {
+        dispctrl,
+        stat_a,
+        stat_b,
+        displist,
+        pv_stat,
+        sch,
+        phy,
+        hpd,
+        core_hz: clock_rate(u32::from(CLOCK_CORE)),
+        ctl0,
+        fb,
+        pitch,
+        end_marker,
+    }
+}
+
+fn dlist_sample(displist: u32) -> (u32, u32, u32, u32) {
+    (
+        dlist_word(displist, 0),
+        dlist_word(displist, 5),
+        dlist_word(displist, 7),
+        dlist_word(displist, 8),
+    )
+}
+
+fn dlist_word(base: u32, index: u32) -> u32 {
+    let word = base.saturating_add(index);
+    if word >= DLIST_WORDS {
+        return 0xffff_ffff;
+    }
+    read_ok(HVS + DLIST + u64::from(word) * 4).unwrap_or(0xffff_ffff)
+}
+
+fn clock_rate(id: u32) -> u32 {
+    touch();
+    let get = crate::fb_con::msg_get_clock_rate(id);
+    let (ok, _, rate) = crate::fb_con::mbox_tag(&get);
+    if ok {
+        rate
+    } else {
+        0
+    }
+}
+
+/// Spin until `ms` of timer time has passed. Used for the 1 ms
+/// `DISPSTAT0` pair. A stuck tick counter stops at the same cap as the
+/// other polls.
+pub fn pause_ms(ms: u64) {
+    let start = crate::timer::millis();
+    let mut spins = 0u32;
+    loop {
+        let elapsed = crate::timer::millis().saturating_sub(start);
+        if elapsed >= ms {
+            break;
+        }
+        if spins >= SPIN_CAP && elapsed == 0 {
+            break;
+        }
+        spins = spins.wrapping_add(1);
+        if spins & 0xfff == 0 {
+            touch();
+        }
+        core::hint::spin_loop();
+    }
+    touch();
 }
 
 fn enable_hvs() -> bool {
@@ -219,6 +347,14 @@ fn set_clock(id: u32, hz: u32) -> bool {
         }
     }
     touch();
+    // Clock 4 is a minimum, matching `clk_set_min_rate` on the HVS core
+    // clock. A firmware rate that is already at least `hz` is left alone.
+    if id == u32::from(CLOCK_CORE) {
+        let current = clock_rate(id);
+        if core_raise(current, hz).is_none() {
+            return current != 0;
+        }
+    }
     let set = crate::fb_con::msg_set_clock_rate(id, hz);
     let (ok, _, _) = crate::fb_con::mbox_tag(&set);
     if !ok {

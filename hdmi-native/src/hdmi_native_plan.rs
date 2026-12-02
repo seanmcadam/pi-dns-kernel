@@ -20,6 +20,103 @@ use crate::hdmi_native_plan::Block::*;
 pub const CLOCK_M2MC: u16 = 13;
 /// `RPI_FIRMWARE_PIXEL_BVB_CLK_ID`. Device tree clock `bvb`.
 pub const CLOCK_PIXEL_BVB: u16 = 14;
+/// `RPI_FIRMWARE_CORE_CLK_ID`. `bcm2711-rpi.dtsi` gives the HVS
+/// `<&firmware_clocks 4>`, which is `fw-clk-core` in the capture.
+pub const CLOCK_CORE: u16 = 4;
+/// Capture `fw-clk-core` `clk_min_rate`. Firmware `GET_MIN_CLOCK_RATE`.
+pub const CORE_HZ_MIN: u32 = 200_000_000;
+/// Capture `fw-clk-core` `clk_max_rate`. Firmware `GET_MAX_CLOCK_RATE`,
+/// stored as `max_core_rate` in `vc4_hvs_bind`.
+pub const CORE_HZ_MAX: u32 = 500_000_000;
+/// `HDMI_14_MAX_TMDS_CLK`. Scrambling stays off at and below this.
+pub const HDMI14_MAX_HZ: u64 = 340_000_000;
+/// HDMI1 `HDMI_SCRAMBLER_CTL` in `vc5_hdmi_hdmi1_fields`.
+pub const HDMI_SCRAMBLER: u16 = 0x01c4;
+/// `VC5_HDMI_SCRAMBLER_CTL_ENABLE`.
+pub const SCRAMBLER_ENABLE: u32 = 1;
+
+/// Minimum HVS core rate for one HDMI1 output.
+///
+/// `vc4_crtc_atomic_check` sets the HDMI1 FIFO load to the pixel clock.
+/// A unity plane's HVS load (`(width * height * refresh) >> 2`, then 60%
+/// in `vc4_core_clock_atomic_check` for a single output) is below that,
+/// so `core_clock_rate` is the pixel clock. `clk-raspberrypi.c` minimizes
+/// this id, and the capture's firmware range is 200..=500 MHz, so
+/// 148.5 MHz becomes a 200 MHz floor (`fw-clk-core` in `clk_summary`).
+/// [`core_raise`] keeps a clock that is already faster.
+pub fn core_hz(pixel_hz: u64) -> u32 {
+    let hz = u32::try_from(pixel_hz).unwrap_or(CORE_HZ_MAX);
+    hz.clamp(CORE_HZ_MIN, CORE_HZ_MAX)
+}
+
+/// `clk_set_min_rate` for firmware clock 4.
+///
+/// `None` when `current` is already at least `minimum`, so the mailbox
+/// must not program a slower rate. `Some(minimum)` when the clock is
+/// slower, including a read of 0. The value is never below `current`.
+pub fn core_raise(current: u32, minimum: u32) -> Option<u32> {
+    if minimum == 0 || current >= minimum {
+        None
+    } else {
+        Some(minimum)
+    }
+}
+
+/// Bits `vc4_hvs_hw_init` sets or clears in `SCALER_DISPCTRL` on HVS5.
+pub const fn dispctrl_mask() -> u32 {
+    (1 << 31)
+        | (3 << 28)
+        | (3 << 26)
+        | (3 << 24)
+        | (3 << 18)
+        | (1 << 17)
+        | (1 << 16)
+        | (1 << 15)
+        | (1 << 13)
+        | (1 << 12)
+        | (1 << 11)
+        | (1 << 9)
+        | (1 << 8)
+        | (1 << 7)
+        | (1 << 5)
+        | (1 << 4)
+        | (1 << 3)
+        | (1 << 2)
+        | (1 << 1)
+        | 1
+}
+
+/// Capture `SCALER_DISPCTRL` (`0xaa0c000e`): enable, panic 2, DSP3 mux
+/// disabled, and the three display EOF IRQs. The cleared IRQ bits are 0.
+pub const fn dispctrl_value() -> u32 {
+    (1 << 31) | (2 << 28) | (2 << 26) | (2 << 24) | (3 << 18) | (1 << 3) | (1 << 2) | (1 << 1)
+}
+
+const VC5_COB_SIZE: u32 = 44416;
+const VC5_COB_LINE: u32 = 4096;
+const VC5_COB_LINES: u32 = 3;
+
+/// `vc4_hvs_cob_init` for HVS5. Capture `SCALER_DISPBASE2`.
+pub const fn dispbase2() -> u32 {
+    (VC5_COB_LINE * VC5_COB_LINES) << 16
+}
+
+/// Capture `SCALER_DISPBASE1`.
+pub const fn dispbase1() -> u32 {
+    let gap = VC5_COB_LINE * VC5_COB_LINES;
+    let base = gap + 16;
+    let top = base + gap;
+    (top << 16) | base
+}
+
+/// Capture `SCALER_DISPBASE0`. Channel 0 gets the rest of the 44416-pixel COB.
+pub const fn dispbase0() -> u32 {
+    let gap = VC5_COB_LINE * VC5_COB_LINES;
+    let base1 = gap + 16;
+    let top1 = base1 + gap;
+    let base0 = top1 + 16;
+    (VC5_COB_SIZE << 16) | base0
+}
 
 /// HVS channel for HDMI1 alone. See the module docs.
 pub const HVS_CHANNEL: u8 = 0;
@@ -35,7 +132,7 @@ pub const PIXELS_PER_CLOCK: u16 = 2;
 /// keeps 54 unless the channel is already scanning a later slot.
 pub const DLIST_WORD_BASE: u16 = 32 + 11 + 11;
 
-const MAX: usize = 96;
+const MAX: usize = 112;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -213,6 +310,113 @@ impl Plan {
             }
             i += 1;
         }
+        true
+    }
+
+    /// Key 2. The stage-1 hash does not include these writes.
+    ///
+    /// Order in the list does not matter: [`crate::hdmi_native_apply::apply_items`]
+    /// sorts them. The core clock is issued before any HVS register write.
+    /// `false` when the pixel clock is 0 or the list does not fit.
+    pub fn extend_scanout(&mut self, pixel_hz: u64) -> bool {
+        if pixel_hz == 0 {
+            return false;
+        }
+        let scram = if pixel_hz > HDMI14_MAX_HZ {
+            SCRAMBLER_ENABLE
+        } else {
+            0
+        };
+        // DSP4 (pixelvalve output 4) stays disconnected. HDMI1 is
+        // pixelvalve-4, and `bcm2711_pv4_data.hvs_output` is 5, so the
+        // channel is selected in `SCALER_DISPDITHER`, not here.
+        self.push(
+            Clock,
+            CLOCK_CORE,
+            core_hz(pixel_hz),
+            0xffff_ffff,
+            Op::Write,
+            "vc4_hvs.c vc4_hvs_bind / vc4_kms.c core clock",
+        ) && self.push(
+            Hvs,
+            0x0000,
+            dispctrl_value(),
+            dispctrl_mask(),
+            Op::Rmw,
+            "vc4_hvs.c vc4_hvs_hw_init SCALER_DISPCTRL",
+        ) && self.push(
+            Hvs,
+            0x000c,
+            0,
+            1 << 31,
+            Op::Rmw,
+            "vc4_hvs.c vc4_hvs_hw_init SCALER_DISPECTRL DSP2 mux",
+        ) && self.push(
+            Hvs,
+            0x0018,
+            3 << 30,
+            3 << 30,
+            Op::Rmw,
+            "vc4_hvs.c vc4_hvs_hw_init SCALER_DISPEOLN DSP4 mux",
+        ) && self.push(
+            Hvs,
+            0x0014,
+            0,
+            3 << 30,
+            Op::Rmw,
+            "vc4_kms.c vc5_hvs_pv_muxing_commit SCALER_DISPDITHER DSP5 ch0",
+        ) && self.push(
+            Hvs,
+            0x006c,
+            dispbase2(),
+            0xffff_ffff,
+            Op::Write,
+            "vc4_hvs.c vc4_hvs_cob_init SCALER_DISPBASE2",
+        ) && self.push(
+            Hvs,
+            0x005c,
+            dispbase1(),
+            0xffff_ffff,
+            Op::Write,
+            "vc4_hvs.c vc4_hvs_cob_init SCALER_DISPBASE1",
+        ) && self.push(
+            Hvs,
+            0x004c,
+            dispbase0(),
+            0xffff_ffff,
+            Op::Write,
+            "vc4_hvs.c vc4_hvs_cob_init SCALER_DISPBASE0",
+        ) && self.push(
+            Hdmi,
+            HDMI_SCRAMBLER,
+            scram,
+            SCRAMBLER_ENABLE,
+            Op::Rmw,
+            "vc4_hdmi.c vc4_hdmi_enable_scrambling",
+        )
+    }
+
+    fn push(
+        &mut self,
+        block: Block,
+        offset: u16,
+        value: u32,
+        mask: u32,
+        op: Op,
+        cite: &'static str,
+    ) -> bool {
+        if self.len >= MAX {
+            return false;
+        }
+        self.writes[self.len] = Write {
+            block,
+            op,
+            offset,
+            value,
+            mask,
+            cite,
+        };
+        self.len += 1;
         true
     }
 }
@@ -1501,5 +1705,64 @@ mod tests {
         assert!(plan.count(Hvs) > 0);
         assert_eq!(plan.count(Dlist), 9);
         assert_eq!(plan.count(Clock), 2);
+    }
+
+    #[test]
+    fn scanout_extension_matches_the_capture_and_keeps_the_stage1_hash() {
+        assert_eq!(dispctrl_value(), 0xaa0c_000e);
+        assert_eq!(dispctrl_value() & dispctrl_mask(), dispctrl_value());
+        assert_eq!(dispbase2(), 0x3000_0000);
+        assert_eq!(dispbase1(), 0x6010_3010);
+        assert_eq!(dispbase0(), 0xad80_6020);
+        assert_eq!(core_hz(148_500_000), 200_000_000);
+        assert_eq!(core_hz(200_000_000), 200_000_000);
+        assert_eq!(core_hz(297_000_000), 297_000_000);
+        assert_eq!(core_hz(600_000_000), 500_000_000);
+        assert_eq!(CLOCK_CORE, 4);
+        assert_eq!(core_raise(0, 200_000_000), Some(200_000_000));
+        assert_eq!(core_raise(100_000_000, 200_000_000), Some(200_000_000));
+        assert_eq!(core_raise(200_000_000, 200_000_000), None);
+        assert_eq!(core_raise(500_000_000, 200_000_000), None);
+        assert_eq!(core_raise(250_000_000, 400_000_000), Some(400_000_000));
+        assert_eq!(core_raise(400_000_000, 0), None);
+        let raised = core_raise(150_000_000, 200_000_000).unwrap();
+        assert!(raised >= 150_000_000);
+
+        let mut bare = hdmi_1080p();
+        bare.fb_addr = 0;
+        assert_eq!(plan(&bare).unwrap().crc32(), 0x9137_32d4);
+
+        let mut scan = plan(&hdmi_1080p()).unwrap();
+        let before = scan.crc32();
+        assert!(scan.extend_scanout(148_500_000));
+        assert_ne!(scan.crc32(), before);
+        assert_eq!(scan.folded(Clock, CLOCK_CORE), Some(200_000_000));
+        assert_eq!(scan.folded(Hvs, 0x0000), Some(0xaa0c_000e));
+        assert_eq!(scan.folded(Hvs, 0x000c), Some(0));
+        assert_eq!(scan.folded(Hvs, 0x0018), Some(0xc000_0000));
+        assert_eq!(scan.folded(Hvs, 0x0014), Some(0));
+        assert_eq!(scan.folded(Hvs, 0x006c), Some(0x3000_0000));
+        assert_eq!(scan.folded(Hvs, 0x005c), Some(0x6010_3010));
+        assert_eq!(scan.folded(Hvs, 0x004c), Some(0xad80_6020));
+        assert_eq!(scan.folded(Hdmi, HDMI_SCRAMBLER), Some(0));
+        let end = scan
+            .writes()
+            .iter()
+            .filter(|w| w.block == Dlist)
+            .map(|w| w.value)
+            .last();
+        assert_eq!(end, Some(0x8000_0000));
+        assert!(!scan.extend_scanout(0));
+
+        let mut fast = plan(&hdmi_1080p()).unwrap();
+        assert!(fast.extend_scanout(400_000_000));
+        assert_eq!(fast.folded(Hdmi, HDMI_SCRAMBLER), Some(1));
+        assert_eq!(fast.folded(Clock, CLOCK_CORE), Some(400_000_000));
+
+        // Prior bits outside the mask survive, which is the Linux read-modify.
+        let prior = 0xffff_ffffu32;
+        let kept = (prior & !dispctrl_mask()) | dispctrl_value();
+        assert_eq!(kept & dispctrl_mask(), dispctrl_value());
+        assert_ne!(kept, dispctrl_value());
     }
 }
