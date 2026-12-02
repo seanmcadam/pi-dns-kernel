@@ -35,17 +35,31 @@ pub const HDMI_SCRAMBLER: u16 = 0x01c4;
 /// `VC5_HDMI_SCRAMBLER_CTL_ENABLE`.
 pub const SCRAMBLER_ENABLE: u32 = 1;
 
-/// Steady HVS core rate for one HDMI1 output.
+/// Minimum HVS core rate for one HDMI1 output.
 ///
 /// `vc4_crtc_atomic_check` sets the HDMI1 FIFO load to the pixel clock.
 /// A unity plane's HVS load (`(width * height * refresh) >> 2`, then 60%
 /// in `vc4_core_clock_atomic_check` for a single output) is below that,
 /// so `core_clock_rate` is the pixel clock. `clk-raspberrypi.c` minimizes
 /// this id, and the capture's firmware range is 200..=500 MHz, so
-/// 148.5 MHz is requested as 200 MHz (`fw-clk-core` in `clk_summary`).
+/// 148.5 MHz becomes a 200 MHz floor (`fw-clk-core` in `clk_summary`).
+/// [`core_raise`] keeps a clock that is already faster.
 pub fn core_hz(pixel_hz: u64) -> u32 {
     let hz = u32::try_from(pixel_hz).unwrap_or(CORE_HZ_MAX);
     hz.clamp(CORE_HZ_MIN, CORE_HZ_MAX)
+}
+
+/// `clk_set_min_rate` for firmware clock 4.
+///
+/// `None` when `current` is already at least `minimum`, so the mailbox
+/// must not program a slower rate. `Some(minimum)` when the clock is
+/// slower, including a read of 0. The value is never below `current`.
+pub fn core_raise(current: u32, minimum: u32) -> Option<u32> {
+    if minimum == 0 || current >= minimum {
+        None
+    } else {
+        Some(minimum)
+    }
 }
 
 /// Bits `vc4_hvs_hw_init` sets or clears in `SCALER_DISPCTRL` on HVS5.
@@ -1705,6 +1719,14 @@ mod tests {
         assert_eq!(core_hz(297_000_000), 297_000_000);
         assert_eq!(core_hz(600_000_000), 500_000_000);
         assert_eq!(CLOCK_CORE, 4);
+        assert_eq!(core_raise(0, 200_000_000), Some(200_000_000));
+        assert_eq!(core_raise(100_000_000, 200_000_000), Some(200_000_000));
+        assert_eq!(core_raise(200_000_000, 200_000_000), None);
+        assert_eq!(core_raise(500_000_000, 200_000_000), None);
+        assert_eq!(core_raise(250_000_000, 400_000_000), Some(400_000_000));
+        assert_eq!(core_raise(400_000_000, 0), None);
+        let raised = core_raise(150_000_000, 200_000_000).unwrap();
+        assert!(raised >= 150_000_000);
 
         let mut bare = hdmi_1080p();
         bare.fb_addr = 0;

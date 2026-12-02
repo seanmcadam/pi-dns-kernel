@@ -317,8 +317,10 @@ pub fn format_apply(out: &mut [u8], ok: bool, step: &str, ms: u64) -> usize {
 /// about 15 µs, so 1 ms moves the line counter when the channel is in RUN.
 pub const DISPSTAT_GAP_MS: u64 = 1;
 /// Second snapshot. The line and frame counters have to move if channel 0
-/// is scanning.
+/// is scanning. The main loop waits until this deadline instead of spinning.
 pub const SCAN_AGAIN_MS: u64 = 500;
+/// Placeholder in the late `/debug` slots until [`SCAN_AGAIN_MS`] has passed.
+pub const SCAN_PENDING: &str = "hdmi sc b pending";
 
 /// One hardware snapshot for the scan lines.
 #[derive(Clone, Copy)]
@@ -752,6 +754,8 @@ mod tests {
         assert!(format_scan_dlist(&mut buf, &wide) <= 80);
         assert_eq!(DISPSTAT_GAP_MS, 1);
         assert_eq!(SCAN_AGAIN_MS, 500);
+        assert_eq!(SCAN_PENDING, "hdmi sc b pending");
+        assert!(SCAN_PENDING.len() <= 80);
     }
 
     #[test]

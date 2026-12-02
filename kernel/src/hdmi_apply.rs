@@ -10,7 +10,7 @@ use hdmi_native::hdmi_native_apply::{
     DISPSTAT_MODE_INIT, DISPSTAT_MODE_RUN, DISPSTAT_MODE_SHIFT, DLIST_WORDS, FB_PHYS, FB_REGION,
     HDMI_ACTIVE_WAIT_MS, RECENTER_GAP_MS, RECENTER_WAIT_MS,
 };
-use hdmi_native::hdmi_native_plan::{Block, Op, Plan, Write, CLOCK_CORE, CLOCK_M2MC};
+use hdmi_native::hdmi_native_plan::{core_raise, Block, Op, Plan, Write, CLOCK_CORE, CLOCK_M2MC};
 
 use crate::exception::read_u32_catching;
 
@@ -43,6 +43,9 @@ pub struct ApplyResult {
     /// Clock 13 was programmed, so an HDMI register read will not stall
     /// on a stopped HSM clock.
     pub hdmi_live: bool,
+    /// True once the HVS bind step is reached. A failure before that,
+    /// including a core clock that reads back as 0, wrote no HVS register.
+    pub hvs_started: bool,
 }
 
 /// Linker reservation against [`FB_PHYS`] / [`FB_REGION`].
@@ -82,17 +85,21 @@ pub fn sample() -> (u32, u32, u32, u32) {
 /// `HDMI_ACTIVE` poll (set for HDMI, clear for DVI).
 pub fn program(plan: &Plan, hdmi_mode: bool) -> ApplyResult {
     let Some(seq) = apply_items(plan) else {
-        return fail("plan", false);
+        return fail("plan", false, false);
     };
     let mut hdmi_live = false;
+    let mut hvs_started = false;
     let mut i = 0usize;
     while i < seq.len() {
         let Some((step, _)) = seq.get(i) else {
-            return fail("plan", hdmi_live);
+            return fail("plan", hdmi_live, hvs_started);
         };
         touch();
+        if step == ApplyStep::HvsBind {
+            hvs_started = true;
+        }
         if step == ApplyStep::HvsEarly && !enable_hvs() {
-            return fail("hvs", hdmi_live);
+            return fail("hvs", hdmi_live, hvs_started);
         }
         while i < seq.len() {
             let Some((next, index)) = seq.get(i) else {
@@ -113,7 +120,7 @@ pub fn program(plan: &Plan, hdmi_mode: bool) -> ApplyResult {
                 apply_mmio(write)
             };
             if !ok {
-                return fail(step.name(), hdmi_live);
+                return fail(step.name(), hdmi_live, hvs_started);
             }
             i += 1;
         }
@@ -146,21 +153,23 @@ pub fn program(plan: &Plan, hdmi_mode: bool) -> ApplyResult {
             _ => Ok(()),
         };
         if let Err(name) = after {
-            return fail(name, hdmi_live);
+            return fail(name, hdmi_live, hvs_started);
         }
     }
     ApplyResult {
         ok: true,
         step: "done",
         hdmi_live,
+        hvs_started,
     }
 }
 
-fn fail(step: &'static str, hdmi_live: bool) -> ApplyResult {
+fn fail(step: &'static str, hdmi_live: bool, hvs_started: bool) -> ApplyResult {
     ApplyResult {
         ok: false,
         step,
         hdmi_live,
+        hvs_started,
     }
 }
 
@@ -186,6 +195,11 @@ fn dlist_landed(plan: &Plan) -> bool {
 /// `SCALER_DISPCTRL`, two `DISPSTAT0` samples, `DISPLIST0`, `PV_STAT`,
 /// the HDMI1 scheduler, PHY reset, and hot-plug, plus the core clock.
 /// HDMI-block reads are skipped when `hdmi_live` is false.
+///
+/// The two status reads are [`DISPSTAT_GAP_MS`] apart (1 ms). A 1080p
+/// line is about 15 µs, so a back-to-back pair can land on the same line.
+/// The wait stops at that deadline, or at [`SPIN_CAP`] if the tick counter
+/// is stuck.
 pub fn sample_scan(hdmi_live: bool) -> ScanSnap {
     let dispctrl = read_ok(HVS).unwrap_or(0xffff_ffff);
     let stat_a = read_ok(HVS + 0x48).unwrap_or(0xffff_ffff);
@@ -248,8 +262,9 @@ fn clock_rate(id: u32) -> u32 {
     }
 }
 
-/// Spin until `ms` of timer time has passed. A stuck tick counter stops
-/// at the same cap as the other polls.
+/// Spin until `ms` of timer time has passed. Used for the 1 ms
+/// `DISPSTAT0` pair. A stuck tick counter stops at the same cap as the
+/// other polls.
 pub fn pause_ms(ms: u64) {
     let start = crate::timer::millis();
     let mut spins = 0u32;
@@ -332,6 +347,14 @@ fn set_clock(id: u32, hz: u32) -> bool {
         }
     }
     touch();
+    // Clock 4 is a minimum, matching `clk_set_min_rate` on the HVS core
+    // clock. A firmware rate that is already at least `hz` is left alone.
+    if id == u32::from(CLOCK_CORE) {
+        let current = clock_rate(id);
+        if core_raise(current, hz).is_none() {
+            return current != 0;
+        }
+    }
     let set = crate::fb_con::msg_set_clock_rate(id, hz);
     let (ok, _, _) = crate::fb_con::mbox_tag(&set);
     if !ok {

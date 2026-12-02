@@ -30,13 +30,17 @@ hdmi sc dlist fb=<8 hex> pitch=<bytes> w0=<8 hex> end=<8 hex>
 ```
 
 Key 1 logs the first two lines. Key 2 logs the first four when the apply
-gets far enough to turn the HSM clock on, then the scan lines. A failure
-before that clock omits the verify line and prints `held` for the
-scheduler, PHY, and hot-plug: `vc4_hdmi_runtime_resume` will not touch
-the HDMI block while that clock reads as zero, because the read can
-stall the CPU. `a` is the sample taken when the apply returns. `b` is
-the same sample about 500 ms later. `ds` is two `SCALER_DISPSTAT0`
+gets far enough to turn the HSM clock on. A failure before that clock
+omits the verify line and prints `held` for the scheduler, PHY, and
+hot-plug: `vc4_hdmi_runtime_resume` will not touch the HDMI block while
+that clock reads as zero, because the read can stall the CPU. Scan
+lines are logged only after the HVS bind step has been reached. A
+failure before that, including a core clock that reads back as 0, logs
+none of them. `a` is taken when apply returns. The late slots then
+read `hdmi sc b pending`. The main-loop poll fills the `b` lines once
+500 ms have passed. It does not spin. `ds` is two `SCALER_DISPSTAT0`
 reads 1 ms apart, so a channel in RUN shows the line counter move.
+That wait stops at 1 ms.
 `dc` is `SCALER_DISPCTRL`, `dl` is `SCALER_DISPLIST0`, `pv` is
 `PV_STAT`, `sch` is `HDMI_SCHEDULER_CONTROL`, `phy` is the PHY reset
 register, `hpd` is `HDMI_HOTPLUG`, and `clk` is firmware clock 4 read
@@ -124,15 +128,18 @@ These writes are not in the stage-1 plan, so key 1's hash does not
 change. Each one is checked against the capture.
 
 - Firmware clock 4 (`RPI_FIRMWARE_CORE_CLK_ID`, DT `<&firmware_clocks 4>`
-  on `&hvs`) before any HVS write. The rate is the pixel clock clamped
-  to the capture's firmware range, 200..=500 MHz. 148.5 MHz becomes
-  200 MHz, which is `fw-clk-core` in `clk_summary` (enable count 2,
-  because `vc4_hvs_bind` prepares the same clock as both `core_clk` and
-  `disp_clk` on BCM2711). The mailbox enables the clock with
-  `SET_CLOCK_STATE` when it is off, then `SET_CLOCK_RATE`, then reads
-  the rate back. A read of 0 aborts at step `core`. The 500 MHz raise
-  `vc4_atomic_commit_tail` uses during the modeset is not requested:
-  the capture's steady rate is 200 MHz.
+  on `&hvs`) before any HVS write. The requested minimum is the pixel
+  clock clamped to the capture's firmware range, 200..=500 MHz.
+  148.5 MHz becomes a 200 MHz floor, which is `fw-clk-core` in
+  `clk_summary` (enable count 2, because `vc4_hvs_bind` prepares the
+  same clock as both `core_clk` and `disp_clk` on BCM2711). The mailbox
+  enables the clock with `SET_CLOCK_STATE` when it is off, reads
+  `GET_CLOCK_RATE`, and calls `SET_CLOCK_RATE` only when that rate is
+  lower than the floor. A clock that is already faster is left alone,
+  the same rule as Linux `clk_set_min_rate` on this id. A read of 0
+  aborts at step `core`. The 500 MHz raise `vc4_atomic_commit_tail`
+  uses during the modeset is not requested: the capture's steady rate
+  is 200 MHz.
 - `SCALER_DISPCTRL` read-modify to the capture word `aa0c000e`: scaler
   enable, panic threshold 2 on all three channels, DSP3 mux disabled
   (value 3), and `DISPEIRQ` 0..2. The HVS5 error-IRQ bits
@@ -183,7 +190,12 @@ unity plane does not sample the filter kernels, so those slots are left
 alone. Key 2 then replaces that single-bit enable with the read-modify
 in the section above. Key 1 does not write the register.
 
-On a 1920x1080@60 key-2 apply the stable fields of the new lines are:
+Right after apply the late slots are `hdmi sc b pending`. Once the
+main loop has passed the 500 ms deadline they become the `b` lines.
+`clk` is at least 200000000. It is higher when the firmware was already
+running the core clock faster, because that rate is not lowered.
+
+On a 1920x1080@60 key-2 apply the stable fields are:
 
 ```
 hdmi sc a dc=aa0c000e ds=<RUN>/<RUN> dl=00000036
