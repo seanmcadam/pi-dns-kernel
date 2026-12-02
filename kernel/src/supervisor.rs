@@ -387,7 +387,7 @@ pub fn status(ptr: u64, cap: u64) -> i64 {
     {
         let status = crate::hdmi_hw::get_prev_shutdown_status();
         out.push("shut prev ");
-        out.push(status);
+        out.push(&status);
         out.push("\n");
     }
 

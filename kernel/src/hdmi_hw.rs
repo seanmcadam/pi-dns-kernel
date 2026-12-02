@@ -840,22 +840,40 @@ enum ShutdownRecordStatus {
     ReadErr,
     Short,
     BadMagic,
-    Valid(hdmi_record::ShutdownRecord),
+    Valid(hdmi_record::ShutdownRecord, bool), // record, has_final_fields
 }
 
 /// Previous boot's shutdown record status (for /debug exposure and delayed logging).
 static mut PREV_SHUTDOWN_STATUS: ShutdownRecordStatus = ShutdownRecordStatus::None;
 
-/// Get previous shutdown record for /debug display.
-pub fn get_prev_shutdown_status() -> &'static str {
+/// Get previous shutdown record for /debug display (single line, <=80 chars).
+pub fn get_prev_shutdown_status() -> alloc::string::String {
+    use alloc::format;
     unsafe {
-        match PREV_SHUTDOWN_STATUS {
-            ShutdownRecordStatus::None => "none",
-            ShutdownRecordStatus::NoFile => "nofile",
-            ShutdownRecordStatus::ReadErr => "rderr",
-            ShutdownRecordStatus::Short => "short",
-            ShutdownRecordStatus::BadMagic => "badmagic",
-            ShutdownRecordStatus::Valid(_) => "valid",
+        match &PREV_SHUTDOWN_STATUS {
+            ShutdownRecordStatus::None => "none".into(),
+            ShutdownRecordStatus::NoFile => "nofile".into(),
+            ShutdownRecordStatus::ReadErr => "rderr".into(),
+            ShutdownRecordStatus::Short => "short".into(),
+            ShutdownRecordStatus::BadMagic => "badmagic".into(),
+            ShutdownRecordStatus::Valid(rec, has_final) => {
+                if *has_final {
+                    format!(
+                        "valid mode={} p0_fin={:x}/{:x} p1_fin={:x}/{:x} pv={:x}/{:x} ntf={}/{}",
+                        rec.mode,
+                        rec.phy0_final,
+                        rec.pwr0_final,
+                        rec.phy1_final,
+                        rec.pwr1_final,
+                        rec.pv2_final,
+                        rec.pv4_final,
+                        rec.notify_ok,
+                        rec.notify_code
+                    )
+                } else {
+                    "valid (old fmt, no final fields)".into()
+                }
+            }
         }
     }
 }
@@ -889,7 +907,8 @@ pub fn load_shutdown_record() {
             hdmi_record::RecordClassification::Short => ShutdownRecordStatus::Short,
             hdmi_record::RecordClassification::BadMagic => ShutdownRecordStatus::BadMagic,
             hdmi_record::RecordClassification::Valid => {
-                ShutdownRecordStatus::Valid(rec_opt.unwrap())
+                let has_final = n >= hdmi_record::RECORD_LEN;
+                ShutdownRecordStatus::Valid(rec_opt.unwrap(), has_final)
             }
         };
     }
@@ -915,7 +934,7 @@ pub fn log_shutdown_record() {
             ShutdownRecordStatus::BadMagic => {
                 log::info!("shut prev badmagic");
             }
-            ShutdownRecordStatus::Valid(rec) => {
+            ShutdownRecordStatus::Valid(rec, has_final) => {
                 log::info!(
                     "shut prev ran=1 steps=0x{:x} bl={} rel={}",
                     rec.steps,
@@ -934,34 +953,36 @@ pub fn log_shutdown_record() {
                 );
                 log::info!("shut prev hsm=0x{:x} pm=0x{:x}", rec.hsm_pre, rec.pm_pre);
 
-                // Log final readback values (after mode sequence and wait)
-                let mode_name = match rec.mode {
-                    0 => "current",
-                    1 => "linux",
-                    2 => "untouched",
-                    _ => "unknown",
-                };
-                log::info!("shut prev mode={} ({})", rec.mode, mode_name);
-                log::info!(
-                    "shut prev final phy0=0x{:x} pwr0=0x{:x}",
-                    rec.phy0_final,
-                    rec.pwr0_final
-                );
-                log::info!(
-                    "shut prev final phy1=0x{:x} pwr1=0x{:x}",
-                    rec.phy1_final,
-                    rec.pwr1_final
-                );
-                log::info!(
-                    "shut prev final pv2=0x{:x} pv4=0x{:x}",
-                    rec.pv2_final,
-                    rec.pv4_final
-                );
-                log::info!(
-                    "shut prev notify ok={} code=0x{:x}",
-                    rec.notify_ok,
-                    rec.notify_code
-                );
+                // Log final readback values only for 108-byte format (has mode/notify/final fields)
+                if has_final {
+                    let mode_name = match rec.mode {
+                        0 => "current",
+                        1 => "linux",
+                        2 => "untouched",
+                        _ => "unknown",
+                    };
+                    log::info!("shut prev mode={} ({})", rec.mode, mode_name);
+                    log::info!(
+                        "shut prev final phy0=0x{:x} pwr0=0x{:x}",
+                        rec.phy0_final,
+                        rec.pwr0_final
+                    );
+                    log::info!(
+                        "shut prev final phy1=0x{:x} pwr1=0x{:x}",
+                        rec.phy1_final,
+                        rec.pwr1_final
+                    );
+                    log::info!(
+                        "shut prev final pv2=0x{:x} pv4=0x{:x}",
+                        rec.pv2_final,
+                        rec.pv4_final
+                    );
+                    log::info!(
+                        "shut prev notify ok={} code=0x{:x}",
+                        rec.notify_ok,
+                        rec.notify_code
+                    );
+                }
 
                 // Invalidate the record now that it's been logged
                 // Zeroed record (magic==0) decodes as None
