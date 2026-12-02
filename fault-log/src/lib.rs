@@ -22,6 +22,9 @@ mod board_rev;
 #[path = "../../kernel/src/dhcp_rx.rs"]
 mod dhcp_rx;
 
+#[path = "../../kernel/src/debug_page.rs"]
+mod debug_page;
+
 #[path = "../../kernel/src/hdmi_decision.rs"]
 mod hdmi_decision;
 
