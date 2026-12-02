@@ -1435,27 +1435,62 @@ fn finish_bring_up(warm_recovery_attempted: bool) -> bool {
 
 /// After `CONFIG.JSN` is loaded. Cold boots already finished in `start_early`
 /// and return here without a watchdog pet, another snapshot, or a log line.
-/// A deferred warm handover either runs the Linux re-bring-up or the
-/// existing recover, then the same framebuffer query.
+/// A deferred warm handover only arms the HPD poll. [`poll_warm_hdmi`]
+/// runs it from the main loop, after the network is up, so DNS is not
+/// held for the KVM.
 pub fn finish_warm_hdmi() {
     if !crate::hdmi_hw::warm_deferred() {
         return;
     }
     crate::boot::keepalive();
     let cfg = crate::config_manager::hdmi_warm_rebringup();
-    let brought_up = if cfg {
-        crate::hdmi_hw::run_warm_rebringup()
+    if cfg {
+        crate::hdmi_hw::note_rebring(true, true);
     } else {
         crate::hdmi_hw::note_rebring(false, cfg);
         crate::hdmi_hw::note_steps(5, 5, 5, 5, 0);
+    }
+    crate::hdmi_hw::arm_warm_hpd(cfg, crate::config_manager::hdmi_hpd_wait_ms());
+}
+
+/// One step of a deferred warm-handover HPD wait. Returns immediately
+/// unless a sample is due. Programming and the framebuffer query run
+/// once, when the wait stops.
+pub fn poll_warm_hdmi() {
+    if !crate::hdmi_hw::warm_hpd_armed() {
+        return;
+    }
+    crate::boot::keepalive();
+    crate::act::note_progress(crate::timer::millis());
+    let Some(done) = crate::hdmi_hw::poll_warm_hpd(crate::timer::millis()) else {
+        return;
+    };
+    finish_deferred_warm(done);
+}
+
+fn finish_deferred_warm(done: crate::hdmi_hw::WarmHpdDone) {
+    crate::boot::keepalive();
+    crate::act::note_progress(crate::timer::millis());
+    let brought_up = if done.rebringup && done.stable {
+        crate::hdmi_hw::program_warm_link()
+    } else {
         false
     };
+    if done.rebringup && !done.stable {
+        // HPD never went stable, so clocks were not programmed.
+        crate::hdmi_hw::note_steps(5, 5, 5, 4, 0);
+    }
     let warm_attempted = if brought_up {
         true
-    } else if cfg {
+    } else if done.rebringup {
+        crate::boot::keepalive();
+        crate::act::note_progress(crate::timer::millis());
         crate::hdmi_hw::recover_warm_both()
+    } else if done.legacy_reset {
+        crate::hdmi_hw::complete_deferred_legacy(done.timed_out);
+        true
     } else {
-        crate::hdmi_hw::boot_warm_recovery()
+        false
     };
     let held = lock();
     let ok = held && {

@@ -65,6 +65,11 @@ pub struct DisplayConfig {
     /// BCM2711 PHY before the existing framebuffer setup. Pi4-only.
     /// Default 0 is omitted when the config is written.
     pub hdmi_warm_rebringup: bool,
+    /// Milliseconds to poll `HDMI_HOTPLUG` after a warm handover.
+    /// Default [`config::HDMI_HPD_WAIT_DEFAULT_MS`]. Clamped to
+    /// [`config::HDMI_HPD_WAIT_MIN_MS`]..=[`config::HDMI_HPD_WAIT_MAX_MS`].
+    /// The default is omitted when the config is written.
+    pub hdmi_hpd_wait_ms: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -171,6 +176,7 @@ fn publish(config: &Config) {
         HDMI_WARM_REBOOT_MODE.store(config.display.hdmi_warm_reboot_mode, Ordering::Relaxed);
         HDMI_REBOOT_NOTIFY.store(config.display.hdmi_reboot_notify, Ordering::Relaxed);
         HDMI_WARM_REBRINGUP.store(config.display.hdmi_warm_rebringup, Ordering::Relaxed);
+        HDMI_HPD_WAIT_MS.store(config.display.hdmi_hpd_wait_ms, Ordering::Relaxed);
     }
 }
 
@@ -346,6 +352,16 @@ static HDMI_WARM_REBRINGUP: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "board-pi4")]
 pub fn hdmi_warm_rebringup() -> bool {
     HDMI_WARM_REBRINGUP.load(Ordering::Relaxed)
+}
+
+#[cfg(feature = "board-pi4")]
+static HDMI_HPD_WAIT_MS: AtomicU64 = AtomicU64::new(config::HDMI_HPD_WAIT_DEFAULT_MS);
+
+/// `display.hdmi_hpd_wait_ms` from the loaded JSON, clamped to 500..=30000.
+/// Missing means 15000.
+#[cfg(feature = "board-pi4")]
+pub fn hdmi_hpd_wait_ms() -> u64 {
+    HDMI_HPD_WAIT_MS.load(Ordering::Relaxed)
 }
 
 pub fn load_config() -> Config {
@@ -722,6 +738,7 @@ pub fn set_display(vnc: u64, port: u64, password: &str, hdmi: u64) -> Result<(),
     let hdmi_warm_reboot_mode = next.display.hdmi_warm_reboot_mode;
     let hdmi_reboot_notify = next.display.hdmi_reboot_notify;
     let hdmi_warm_rebringup = next.display.hdmi_warm_rebringup;
+    let hdmi_hpd_wait_ms = next.display.hdmi_hpd_wait_ms;
     next.display = DisplayConfig {
         vnc: vnc != 0,
         vnc_port: port as u16,
@@ -732,6 +749,7 @@ pub fn set_display(vnc: u64, port: u64, password: &str, hdmi: u64) -> Result<(),
         hdmi_warm_reboot_mode,
         hdmi_reboot_notify,
         hdmi_warm_rebringup,
+        hdmi_hpd_wait_ms,
     };
     let text = serialize_config(&next)?;
     match crate::fs::replace_file(crate::fs::CONFIG_NAME, text.as_bytes()) {
@@ -1213,6 +1231,7 @@ fn default_config() -> Config {
             hdmi_warm_reboot_mode: 0,
             hdmi_reboot_notify: true,
             hdmi_warm_rebringup: false,
+            hdmi_hpd_wait_ms: config::HDMI_HPD_WAIT_DEFAULT_MS,
         },
         timeout_ms: 3_000,
         board_detect: crate::board_rev::DETECT_DEFAULT,
@@ -1529,6 +1548,10 @@ fn config_from_value(value: &Value) -> Result<Config, String> {
             ))
         }
     };
+    let hdmi_hpd_wait_ms = match display.get("hdmi_hpd_wait_ms").and_then(Value::as_u64) {
+        None => config::HDMI_HPD_WAIT_DEFAULT_MS,
+        Some(ms) => config::clamp_hdmi_hpd_wait_ms(ms),
+    };
     let vnc_port = display
         .get("vnc_port")
         .and_then(Value::as_u64)
@@ -1669,6 +1692,7 @@ fn config_from_value(value: &Value) -> Result<Config, String> {
             hdmi_warm_reboot_mode,
             hdmi_reboot_notify,
             hdmi_warm_rebringup,
+            hdmi_hpd_wait_ms,
         },
         timeout_ms,
         board_detect,
@@ -2041,6 +2065,12 @@ fn display_fields(config: &Config) -> Vec<(String, Value)> {
     if config.display.hdmi_warm_rebringup {
         fields.push((String::from("hdmi_warm_rebringup"), Value::Number(1)));
     }
+    if config.display.hdmi_hpd_wait_ms != config::HDMI_HPD_WAIT_DEFAULT_MS {
+        fields.push((
+            String::from("hdmi_hpd_wait_ms"),
+            Value::Number(config.display.hdmi_hpd_wait_ms),
+        ));
+    }
     fields
 }
 
@@ -2099,5 +2129,81 @@ mod tests {
         assert!(text.contains("\"hdmi_warm_rebringup\": 1"));
         let parsed = config_from_text(&text).unwrap();
         assert!(parsed.display.hdmi_warm_rebringup);
+    }
+
+    fn with_hpd_wait(text: &str, ms: u64) -> String {
+        text.replace(
+            "\"hdmi\": 0",
+            &alloc::format!("\"hdmi\": 0,\n    \"hdmi_hpd_wait_ms\": {ms}"),
+        )
+    }
+
+    #[test]
+    fn hpd_wait_defaults_clamps_omits_and_round_trips() {
+        let config = default_config();
+        assert_eq!(
+            config.display.hdmi_hpd_wait_ms,
+            config::HDMI_HPD_WAIT_DEFAULT_MS
+        );
+        let text = serialize_config(&config).unwrap();
+        assert!(!text.contains("hdmi_hpd_wait_ms"));
+        assert!(text.contains('\n'));
+        let parsed = config_from_text(&text).unwrap();
+        assert_eq!(parsed.display.hdmi_hpd_wait_ms, 15_000);
+
+        let low = config_from_text(&with_hpd_wait(&text, 100)).unwrap();
+        assert_eq!(low.display.hdmi_hpd_wait_ms, 500);
+        let low_text = serialize_config(&low).unwrap();
+        assert!(low_text.contains("\"hdmi_hpd_wait_ms\": 500"));
+        assert!(!low_text.contains("\"hdmi_hpd_wait_ms\": 100"));
+        assert_eq!(
+            config_from_text(&low_text)
+                .unwrap()
+                .display
+                .hdmi_hpd_wait_ms,
+            500
+        );
+
+        let high = config_from_text(&with_hpd_wait(&text, 40_000)).unwrap();
+        assert_eq!(high.display.hdmi_hpd_wait_ms, 30_000);
+        let high_text = serialize_config(&high).unwrap();
+        assert!(high_text.contains("\"hdmi_hpd_wait_ms\": 30000"));
+        assert_eq!(
+            config_from_text(&high_text)
+                .unwrap()
+                .display
+                .hdmi_hpd_wait_ms,
+            30_000
+        );
+
+        let edges = config_from_text(&with_hpd_wait(&text, 15_000)).unwrap();
+        assert_eq!(edges.display.hdmi_hpd_wait_ms, 15_000);
+        assert!(!serialize_config(&edges)
+            .unwrap()
+            .contains("hdmi_hpd_wait_ms"));
+        let min = config_from_text(&with_hpd_wait(&text, 500)).unwrap();
+        assert_eq!(min.display.hdmi_hpd_wait_ms, 500);
+        let max = config_from_text(&with_hpd_wait(&text, 30_000)).unwrap();
+        assert_eq!(max.display.hdmi_hpd_wait_ms, 30_000);
+
+        let mut custom = config;
+        custom.display.hdmi_hpd_wait_ms = 8_000;
+        let custom_text = serialize_config(&custom).unwrap();
+        assert!(custom_text.contains('\n'));
+        assert!(custom_text.contains("\"hdmi_hpd_wait_ms\": 8000"));
+        assert_eq!(
+            config_from_text(&custom_text)
+                .unwrap()
+                .display
+                .hdmi_hpd_wait_ms,
+            8_000
+        );
+
+        let bad = text.replace(
+            "\"hdmi\": 0",
+            "\"hdmi\": 0,\n    \"hdmi_hpd_wait_ms\": \"15000\"",
+        );
+        let err = config_from_text(&bad).unwrap_err();
+        assert!(err.contains("hdmi_hpd_wait_ms"));
     }
 }

@@ -338,6 +338,8 @@ pub extern "C" fn kernel_main(entry_el: u64) -> ! {
     act::enter_loop();
     loop {
         net::poll();
+        #[cfg(feature = "board-pi4")]
+        fb_con::poll_warm_hdmi();
         task::poll_dns();
         task::poll_http();
         task::poll_block();

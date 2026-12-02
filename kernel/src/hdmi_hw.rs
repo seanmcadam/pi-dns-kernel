@@ -42,9 +42,12 @@
 mod hdmi_decision;
 #[path = "hdmi_phy.rs"]
 mod hdmi_phy;
-use hdmi_decision::{decide_boot_action, warm_handover, BootDecision, HandoverRegs};
+use hdmi_decision::{
+    decide_boot_action, hpd_on_sample, hpd_sample_due, warm_handover, BootDecision, HandoverRegs,
+    HpdTrack, HPD_COLD_POLL_MS, HPD_COLD_WAIT_MS, HPD_STABLE_SAMPLES,
+};
 
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 
 /// Stack-only early logging before heap init. No allocation.
 /// Buffer increased to 256 to avoid truncation of long hex address lines.
@@ -583,6 +586,16 @@ pub fn recover_warm_both() -> bool {
 }
 
 fn recover_warm(decision: BootDecision, pwr0: u32, pwr1: u32) -> bool {
+    let state = begin_warm_reset(decision, pwr0, pwr1);
+    // Not the deferred handover. This cap stays 500 ms.
+    let hpd_returned = wait_for_hpd_recovery(&state);
+    log_hpd_ports(&state, &hpd_returned, true);
+    log_post_recover_regs();
+    true
+}
+
+/// Mailbox re-enable and the PHY reset. No HPD wait.
+fn begin_warm_reset(decision: BootDecision, pwr0: u32, pwr1: u32) -> WarmRebootState {
     // Warm reboot detected - log with actual values (early, before heap init)
     let mut log = EarlyLog::new();
     log.push("hdmi warm reboot detected pwr0=0x");
@@ -630,22 +643,59 @@ fn recover_warm(decision: BootDecision, pwr0: u32, pwr1: u32) -> bool {
     // The hdmi_last_shut record captures the working PHY state; future work could use it as target.
     reset_warm_reboot_phy(&state);
     crate::logger::save_early("hdmi phy reset done");
+    state
+}
 
-    // Wait for HPD to return
-    let hpd_returned = wait_for_hpd_recovery(&state);
+/// First poll of a deferred legacy handover. Resets a stuck PHY, then the
+/// caller waits for `HDMI_HOTPLUG` without the 500 ms cap.
+fn begin_deferred_legacy() -> bool {
+    let pwr0 = read(LOW.phy0 + PHY_POWER);
+    let pwr1 = read(LOW.phy1 + PHY_POWER);
+    let decision = decide_boot_action(pwr0, pwr1);
+    if decision == BootDecision::ColdBoot {
+        return false;
+    }
+    let state = begin_warm_reset(decision, pwr0, pwr1);
+    LEGACY_P0.store(state.port0_bad, Ordering::Relaxed);
+    LEGACY_P1.store(state.port1_bad, Ordering::Relaxed);
+    true
+}
 
-    if hpd_returned.port0 && state.port0_bad {
+/// Logs after the deferred legacy HPD poll. `timed_out` is the budget,
+/// not an unused connector: a port that stayed low is a timeout only then.
+pub fn complete_deferred_legacy(timed_out: bool) {
+    let state = WarmRebootState {
+        port0_bad: LEGACY_P0.load(Ordering::Relaxed),
+        port1_bad: LEGACY_P1.load(Ordering::Relaxed),
+    };
+    let hpd = hpd_recovery_now(&state);
+    log_hpd_ports(&state, &hpd, timed_out);
+    log_post_recover_regs();
+}
+
+fn hpd_recovery_now(state: &WarmRebootState) -> HpdRecovery {
+    HpdRecovery {
+        port0: !state.port0_bad
+            || port_connected_low_or_hi(LOW.hdmi0 + HOTPLUG, HI.hdmi0 + HOTPLUG),
+        port1: !state.port1_bad
+            || port_connected_low_or_hi(LOW.hdmi1 + HOTPLUG, HI.hdmi1 + HOTPLUG),
+    }
+}
+
+fn log_hpd_ports(state: &WarmRebootState, hpd: &HpdRecovery, announce_timeout: bool) {
+    if hpd.port0 && state.port0_bad {
         crate::logger::save_early("hdmi port0 hpd recovered");
-    } else if state.port0_bad {
+    } else if announce_timeout && state.port0_bad {
         crate::logger::save_early("hdmi port0 hpd timeout");
     }
-
-    if hpd_returned.port1 && state.port1_bad {
+    if hpd.port1 && state.port1_bad {
         crate::logger::save_early("hdmi port1 hpd recovered");
-    } else if state.port1_bad {
+    } else if announce_timeout && state.port1_bad {
         crate::logger::save_early("hdmi port1 hpd timeout");
     }
+}
 
+fn log_post_recover_regs() {
     // Log post-recovery state with addresses for verification (LOW and HI aliases)
     let post_pwr0 = read(LOW.phy0 + PHY_POWER);
     let post_pwr1 = read(LOW.phy1 + PHY_POWER);
@@ -695,8 +745,6 @@ fn recover_warm(decision: BootDecision, pwr0: u32, pwr1: u32) -> bool {
     log.push("=0x");
     log.hex8(post_hpd1_hi);
     log.save();
-
-    true
 }
 
 /// Low-peripheral `rm` regions. `bcm2711.dtsi` lists HDMI0 `rm` at
@@ -704,7 +752,7 @@ fn recover_warm(decision: BootDecision, pwr0: u32, pwr1: u32) -> bool {
 const RM0: u64 = 0xFEF0_0F80;
 const RM1: u64 = 0xFEF0_5F80;
 
-const DBG_SLOTS: usize = 5;
+const DBG_SLOTS: usize = 7;
 const DBG_W: usize = 80;
 
 struct Dbg {
@@ -828,6 +876,30 @@ pub fn note_steps(clk: u8, rst: u8, phy: u8, hpd: u8, hz: u32) {
     set_dbg(2, &line);
 }
 
+/// Elapsed warm-handover HPD poll. `rose` is 1 once bit 0 has been seen.
+/// `stable` is 1 only after three highs.
+fn note_hpd_wait(elapsed_ms: u64, rose: bool, stable: bool) {
+    let mut line = DbgLine::new();
+    line.push("hdmi hpd wait=");
+    line.dec(elapsed_ms);
+    line.push(" rose=");
+    line.dec(u64::from(rose));
+    line.push(" stable=");
+    line.dec(u64::from(stable));
+    set_dbg(5, &line);
+}
+
+/// Pixel rate used after the HPD wait. `fallback` is 1 when neither
+/// display returned `GET_DISPLAY_TIMING` and the pixel clock was used.
+pub fn note_pixel(hz: u64, fallback: bool) {
+    let mut line = DbgLine::new();
+    line.push("hdmi pixel hz=");
+    line.dec(hz);
+    line.push(" fallback=");
+    line.dec(u64::from(fallback));
+    set_dbg(6, &line);
+}
+
 /// Final PHY, HPD, video control, and framebuffer mode. Call after fallback.
 pub fn note_final(width: u32, height: u32) {
     let snap = snapshot();
@@ -929,39 +1001,156 @@ pub fn announce_warm_debug() {
 struct PixelRates {
     shared: u64,
     port: [u64; 2],
+    /// Neither display returned a timing. `shared` is the pixel clock.
+    fallback: bool,
 }
 
-/// Opt-in Linux re-bring-up. `true` only when HPD is set before the timeout.
-/// Any earlier failure returns `false` and leaves the caller to run the
-/// existing warm recover. No step waits without a bound.
-pub fn run_warm_rebringup() -> bool {
-    crate::boot::keepalive();
-    note_rebring(true, true);
+/// Linux re-bring-up after HPD is already stable. Reads the pixel rate
+/// now, then programs clocks and the PHY with that rate. `true` only when
+/// every step returns 0. A failure leaves the caller to run the existing
+/// warm recover. Does not wait on HPD: the deferred poll already did.
+pub fn program_warm_link() -> bool {
+    touch_live();
     let rates = pixel_rates();
+    note_pixel(rates.shared, rates.fallback);
     if rates.shared == 0 || rates.shared > u64::from(u32::MAX) {
-        note_steps(2, 5, 5, 5, 0);
+        note_steps(2, 5, 5, 0, 0);
         return false;
     }
     let hz = rates.shared as u32;
     let clk = enable_clocks(rates.shared);
     if clk != 0 {
-        note_steps(clk, 5, 5, 5, hz);
+        note_steps(clk, 5, 5, 0, hz);
         return false;
     }
+    touch_live();
     let rst = vc5_reset_ports();
     if rst != 0 {
-        note_steps(0, rst, 5, 5, hz);
+        note_steps(0, rst, 5, 0, hz);
         return false;
     }
     let phy = phy_init_ports(&rates);
     if phy != 0 {
-        note_steps(0, 0, phy, 5, hz);
+        note_steps(0, 0, phy, 0, hz);
         return false;
     }
+    touch_live();
+    note_steps(0, 0, 0, 0, hz);
+    true
+}
+
+const ST_IDLE: u8 = 0;
+const ST_PREP: u8 = 1;
+const ST_WAIT: u8 = 2;
+const ST_DONE: u8 = 3;
+
+static WARM_PHASE: AtomicU8 = AtomicU8::new(ST_IDLE);
+static WARM_REBRING: AtomicBool = AtomicBool::new(false);
+static WARM_BUDGET: AtomicU64 = AtomicU64::new(0);
+static WARM_START: AtomicU64 = AtomicU64::new(0);
+static WARM_LAST: AtomicU64 = AtomicU64::new(0);
+static WARM_SEEN: AtomicBool = AtomicBool::new(false);
+static WARM_CONSEC: AtomicU8 = AtomicU8::new(0);
+static WARM_ROSE: AtomicBool = AtomicBool::new(false);
+static LEGACY_RESET: AtomicBool = AtomicBool::new(false);
+static LEGACY_P0: AtomicBool = AtomicBool::new(false);
+static LEGACY_P1: AtomicBool = AtomicBool::new(false);
+
+/// Result of the deferred warm-handover HPD poll.
+pub struct WarmHpdDone {
+    pub rebringup: bool,
+    pub stable: bool,
+    pub timed_out: bool,
+    /// The legacy path already pulsed the PHY. The 500 ms cold wait did not run.
+    pub legacy_reset: bool,
+}
+
+/// Arm the post-network HPD poll. Re-bring-up samples immediately.
+/// Legacy resets the stuck PHY on the first poll, then samples, so the
+/// budget is not spent before hot-plug can be read.
+pub fn arm_warm_hpd(rebringup: bool, budget_ms: u64) {
+    WARM_REBRING.store(rebringup, Ordering::Relaxed);
+    WARM_BUDGET.store(budget_ms, Ordering::Relaxed);
+    WARM_START.store(0, Ordering::Relaxed);
+    WARM_LAST.store(0, Ordering::Relaxed);
+    WARM_SEEN.store(false, Ordering::Relaxed);
+    WARM_CONSEC.store(0, Ordering::Relaxed);
+    WARM_ROSE.store(false, Ordering::Relaxed);
+    LEGACY_RESET.store(false, Ordering::Relaxed);
+    LEGACY_P0.store(false, Ordering::Relaxed);
+    LEGACY_P1.store(false, Ordering::Relaxed);
+    let phase = if rebringup { ST_WAIT } else { ST_PREP };
+    WARM_PHASE.store(phase, Ordering::Relaxed);
+}
+
+/// True while the main loop should keep polling hot-plug.
+pub fn warm_hpd_armed() -> bool {
+    matches!(WARM_PHASE.load(Ordering::Relaxed), ST_PREP | ST_WAIT)
+}
+
+/// One step of the warm-handover HPD wait. `None` means keep polling.
+/// The first legacy call resets the PHY, then both paths sample
+/// `HDMI_HOTPLUG` at most once per 100 ms.
+pub fn poll_warm_hpd(now_ms: u64) -> Option<WarmHpdDone> {
+    let phase = WARM_PHASE.load(Ordering::Relaxed);
+    if phase == ST_PREP {
+        let did = begin_deferred_legacy();
+        LEGACY_RESET.store(did, Ordering::Relaxed);
+        WARM_SEEN.store(false, Ordering::Relaxed);
+        WARM_PHASE.store(ST_WAIT, Ordering::Relaxed);
+    } else if phase != ST_WAIT {
+        return None;
+    }
+    let first = !WARM_SEEN.load(Ordering::Relaxed);
+    let due = if first {
+        hpd_sample_due(None, now_ms)
+    } else {
+        hpd_sample_due(Some(WARM_LAST.load(Ordering::Relaxed)), now_ms)
+    };
+    if !due {
+        return None;
+    }
+    if first {
+        WARM_START.store(now_ms, Ordering::Relaxed);
+    }
+    WARM_SEEN.store(true, Ordering::Relaxed);
+    WARM_LAST.store(now_ms, Ordering::Relaxed);
+    let elapsed = if first {
+        0
+    } else {
+        now_ms.saturating_sub(WARM_START.load(Ordering::Relaxed))
+    };
+    let connected = hpd_any();
+    let mut track = HpdTrack::new();
+    track.consecutive = WARM_CONSEC.load(Ordering::Relaxed);
+    track.rose = WARM_ROSE.load(Ordering::Relaxed);
+    let rebringup = WARM_REBRING.load(Ordering::Relaxed);
+    let stop_after = if rebringup { HPD_STABLE_SAMPLES } else { 1 };
+    let (track, view) = hpd_on_sample(
+        track,
+        connected,
+        elapsed,
+        WARM_BUDGET.load(Ordering::Relaxed),
+        stop_after,
+    );
+    WARM_CONSEC.store(track.consecutive, Ordering::Relaxed);
+    WARM_ROSE.store(track.rose, Ordering::Relaxed);
+    note_hpd_wait(view.elapsed_ms, view.rose, view.stable);
+    if !view.stop {
+        return None;
+    }
+    WARM_PHASE.store(ST_DONE, Ordering::Relaxed);
+    Some(WarmHpdDone {
+        rebringup,
+        stable: view.stable,
+        timed_out: view.timed_out,
+        legacy_reset: LEGACY_RESET.load(Ordering::Relaxed),
+    })
+}
+
+fn touch_live() {
     crate::boot::keepalive();
-    let hpd_ok = wait_hpd();
-    note_steps(0, 0, 0, if hpd_ok { 0 } else { 4 }, hz);
-    hpd_ok
+    crate::act::note_progress(crate::timer::millis());
 }
 
 /// Firmware DispmanX ids. `vc4_get_display_type` in
@@ -987,6 +1176,7 @@ fn pixel_rates() -> PixelRates {
         i += 1;
     }
     let mut shared = port[0].max(port[1]);
+    let fallback = shared == 0;
     if shared == 0 {
         shared = clock_rate(crate::fb_con::CLOCK_PIXEL);
         if shared == 0 {
@@ -999,7 +1189,11 @@ fn pixel_rates() -> PixelRates {
     if port[1] == 0 {
         port[1] = shared;
     }
-    PixelRates { shared, port }
+    PixelRates {
+        shared,
+        port,
+        fallback,
+    }
 }
 
 fn clock_rate(id: u32) -> u64 {
@@ -1160,11 +1354,13 @@ fn phy_bank(bank: hdmi_phy::Bank, phy: u64, rm: u64) -> u64 {
     }
 }
 
-/// Same 500 ms cap as `wait_for_hpd_recovery` (50 polls of 10 ms).
-/// The first sample does not wait.
+/// Cold-style 500 ms cap (`HPD_COLD_WAIT_MS`, 50 polls of 10 ms).
+/// The first sample does not wait. Warm handover does not call this:
+/// it polls from the main loop for `display.hdmi_hpd_wait_ms`.
+#[allow(dead_code)]
 fn wait_hpd() -> bool {
-    const MAX_POLLS: u32 = 50;
-    const POLL_MS: u64 = 10;
+    const MAX_POLLS: u32 = (HPD_COLD_WAIT_MS / HPD_COLD_POLL_MS) as u32;
+    const POLL_MS: u64 = HPD_COLD_POLL_MS;
     let mut poll = 0u32;
     loop {
         if hpd_any() {
@@ -1960,10 +2156,11 @@ fn mailbox_reenable_hdmi() {
 }
 
 /// Wait bounded time for HPD to return after warm reboot PHY reset.
-/// Returns which ports recovered HPD. Max wait is 500ms (50 polls of 10ms).
+/// Returns which ports recovered HPD. The cap stays [`HPD_COLD_WAIT_MS`]
+/// (50 polls of 10 ms). The deferred warm handover does not call this.
 fn wait_for_hpd_recovery(state: &WarmRebootState) -> HpdRecovery {
-    const MAX_POLLS: u32 = 50;
-    const POLL_MS: u64 = 10;
+    const MAX_POLLS: u32 = (HPD_COLD_WAIT_MS / HPD_COLD_POLL_MS) as u32;
+    const POLL_MS: u64 = HPD_COLD_POLL_MS;
 
     let mut poll = 0;
     let mut port0_recovered = false;
