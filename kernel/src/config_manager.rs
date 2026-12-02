@@ -60,6 +60,11 @@ pub struct DisplayConfig {
     /// Default true (1). When false (0), prepare_reboot skips the notify and
     /// goes straight to watchdog reset. Pi4-only test option.
     pub hdmi_reboot_notify: bool,
+    /// Off unless `display.hdmi_warm_rebringup` is 1. When the firmware
+    /// warm-boot handover is detected, re-program HDMI clocks and the
+    /// BCM2711 PHY before the existing framebuffer setup. Pi4-only.
+    /// Default 0 is omitted when the config is written.
+    pub hdmi_warm_rebringup: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -165,6 +170,7 @@ fn publish(config: &Config) {
         HDMI_SKIP_PHY_POWERDOWN.store(config.display.hdmi_skip_phy_powerdown, Ordering::Relaxed);
         HDMI_WARM_REBOOT_MODE.store(config.display.hdmi_warm_reboot_mode, Ordering::Relaxed);
         HDMI_REBOOT_NOTIFY.store(config.display.hdmi_reboot_notify, Ordering::Relaxed);
+        HDMI_WARM_REBRINGUP.store(config.display.hdmi_warm_rebringup, Ordering::Relaxed);
     }
 }
 
@@ -331,6 +337,15 @@ pub fn hdmi_warm_reboot_mode() -> u8 {
 #[cfg(feature = "board-pi4")]
 pub fn hdmi_reboot_notify() -> bool {
     HDMI_REBOOT_NOTIFY.load(Ordering::Relaxed)
+}
+
+#[cfg(feature = "board-pi4")]
+static HDMI_WARM_REBRINGUP: AtomicBool = AtomicBool::new(false);
+
+/// `display.hdmi_warm_rebringup` from the loaded JSON. Missing means off.
+#[cfg(feature = "board-pi4")]
+pub fn hdmi_warm_rebringup() -> bool {
+    HDMI_WARM_REBRINGUP.load(Ordering::Relaxed)
 }
 
 pub fn load_config() -> Config {
@@ -706,6 +721,7 @@ pub fn set_display(vnc: u64, port: u64, password: &str, hdmi: u64) -> Result<(),
     let hdmi_skip_phy_powerdown = next.display.hdmi_skip_phy_powerdown;
     let hdmi_warm_reboot_mode = next.display.hdmi_warm_reboot_mode;
     let hdmi_reboot_notify = next.display.hdmi_reboot_notify;
+    let hdmi_warm_rebringup = next.display.hdmi_warm_rebringup;
     next.display = DisplayConfig {
         vnc: vnc != 0,
         vnc_port: port as u16,
@@ -715,6 +731,7 @@ pub fn set_display(vnc: u64, port: u64, password: &str, hdmi: u64) -> Result<(),
         hdmi_skip_phy_powerdown,
         hdmi_warm_reboot_mode,
         hdmi_reboot_notify,
+        hdmi_warm_rebringup,
     };
     let text = serialize_config(&next)?;
     match crate::fs::replace_file(crate::fs::CONFIG_NAME, text.as_bytes()) {
@@ -1195,6 +1212,7 @@ fn default_config() -> Config {
             hdmi_skip_phy_powerdown: false,
             hdmi_warm_reboot_mode: 0,
             hdmi_reboot_notify: true,
+            hdmi_warm_rebringup: false,
         },
         timeout_ms: 3_000,
         board_detect: crate::board_rev::DETECT_DEFAULT,
@@ -1502,6 +1520,15 @@ fn config_from_value(value: &Value) -> Result<Config, String> {
             ))
         }
     };
+    let hdmi_warm_rebringup = match display.get("hdmi_warm_rebringup").and_then(Value::as_u64) {
+        None | Some(0) => false,
+        Some(1) => true,
+        Some(_) => {
+            return Err(String::from(
+                "display.hdmi_warm_rebringup: out of bounds (0..=1)",
+            ))
+        }
+    };
     let vnc_port = display
         .get("vnc_port")
         .and_then(Value::as_u64)
@@ -1641,6 +1668,7 @@ fn config_from_value(value: &Value) -> Result<Config, String> {
             hdmi_skip_phy_powerdown,
             hdmi_warm_reboot_mode,
             hdmi_reboot_notify,
+            hdmi_warm_rebringup,
         },
         timeout_ms,
         board_detect,
@@ -2010,6 +2038,9 @@ fn display_fields(config: &Config) -> Vec<(String, Value)> {
     if !config.display.hdmi_reboot_notify {
         fields.push((String::from("hdmi_reboot_notify"), Value::Number(0)));
     }
+    if config.display.hdmi_warm_rebringup {
+        fields.push((String::from("hdmi_warm_rebringup"), Value::Number(1)));
+    }
     fields
 }
 
@@ -2051,4 +2082,22 @@ fn names_eq(left: &str, right: &str) -> bool {
     let left = left.trim_end_matches('.');
     let right = right.trim_end_matches('.');
     left.eq_ignore_ascii_case(right)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warm_rebringup_is_omitted_at_default() {
+        let config = default_config();
+        let text = serialize_config(&config).unwrap();
+        assert!(!text.contains("hdmi_warm_rebringup"));
+        let mut on = config;
+        on.display.hdmi_warm_rebringup = true;
+        let text = serialize_config(&on).unwrap();
+        assert!(text.contains("\"hdmi_warm_rebringup\": 1"));
+        let parsed = config_from_text(&text).unwrap();
+        assert!(parsed.display.hdmi_warm_rebringup);
+    }
 }

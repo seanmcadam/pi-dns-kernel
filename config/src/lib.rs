@@ -479,6 +479,11 @@ const DISPLAY_FIELDS: &[Field] = &[
         required: false,
         kind: FieldKind::U64 { min: 0, max: 1 },
     },
+    Field {
+        name: "hdmi_warm_rebringup",
+        required: false,
+        kind: FieldKind::U64 { min: 0, max: 1 },
+    },
 ];
 
 const BLOCK_FIELDS: &[Field] = &[
@@ -1753,5 +1758,26 @@ mod tests {
         // 2+ are out of bounds
         let err = check(&parse(&with_hdmi_reboot_notify(2)).unwrap(), main_fields()).unwrap_err();
         assert!(err.message.contains("out of bounds"));
+    }
+
+    fn with_hdmi_warm_rebringup(value: u64) -> String {
+        let base = sample_config("");
+        base.replace(
+            r#""display":{"vnc":0,"vnc_port":5900,"vnc_password":"","hdmi":0}"#,
+            &alloc::format!(
+                r#""display":{{"vnc":0,"vnc_port":5900,"vnc_password":"","hdmi":0,"hdmi_warm_rebringup":{value}}}"#
+            ),
+        )
+    }
+
+    #[test]
+    fn hdmi_warm_rebringup_is_optional_and_boolean() {
+        let missing = parse(&sample_config("")).unwrap();
+        check(&missing, main_fields()).unwrap();
+        check(&parse(&with_hdmi_warm_rebringup(0)).unwrap(), main_fields()).unwrap();
+        check(&parse(&with_hdmi_warm_rebringup(1)).unwrap(), main_fields()).unwrap();
+        let err = check(&parse(&with_hdmi_warm_rebringup(2)).unwrap(), main_fields()).unwrap_err();
+        assert!(err.message.contains("out of bounds"));
+        assert!(err.text().contains("hdmi_warm_rebringup"));
     }
 }

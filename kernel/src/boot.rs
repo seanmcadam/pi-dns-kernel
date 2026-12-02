@@ -426,6 +426,14 @@ fn pet() {
     crate::board::watchdog_pet();
 }
 
+/// Refresh the watchdog without changing the recorded boot stage.
+/// Pi 4 calls this around the HDMI re-bring-up, which can run for the
+/// HPD timeout. Other boards do not take that path.
+#[cfg(feature = "board-pi4")]
+pub fn keepalive() {
+    pet();
+}
+
 fn abandon(text: &str) {
     ACTION.store(ACT_STAY, Ordering::Release);
     if let Some(mut rec) = saved() {

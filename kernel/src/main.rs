@@ -201,6 +201,8 @@ pub extern "C" fn kernel_main(entry_el: u64) -> ! {
     fw::scrub();
     fw::boot_report();
     let config = config_manager::load_config();
+    #[cfg(feature = "board-pi4")]
+    fb_con::finish_warm_hdmi();
     board_id::report();
     uart_write("[OK] Config loaded\r\n");
 

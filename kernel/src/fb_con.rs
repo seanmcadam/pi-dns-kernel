@@ -96,6 +96,12 @@ const TAG_GET_CLOCK_STATE: u32 = 0x0003_0001;
 const TAG_SET_CLOCK_STATE: u32 = 0x0003_8001;
 const TAG_GET_CLOCK_RATE: u32 = 0x0003_0002;
 const TAG_GET_MAX_CLOCK_RATE: u32 = 0x0003_0004;
+/// `RPI_FIRMWARE_SET_CLOCK_RATE`.
+const TAG_SET_CLOCK_RATE: u32 = 0x0003_8002;
+/// `RPI_FIRMWARE_GET_CLOCK_MEASURED`.
+const TAG_GET_CLOCK_MEASURED: u32 = 0x0003_0047;
+/// `RPI_FIRMWARE_GET_DISPLAY_TIMING`. Value is Linux `struct set_timings`.
+const TAG_GET_TIMING: u32 = 0x0004_0017;
 /// Clock IDs: 9 is PIXEL, 13 is HSM (register clock), 14 is PIXEL_BVB.
 /// Linux rpi-6.6.y arch/arm/boot/dts/broadcom/bcm2711-rpi.dtsi line 55:
 /// hdmi0: clocks = <&firmware_clocks 13>, <&firmware_clocks 14>, ...
@@ -1181,6 +1187,10 @@ pub fn announce() {
         crate::console::write_str("x");
         write_dec(MODE_H.load(Ordering::Relaxed));
         crate::console::write_str("\r\n");
+    } else if crate::hdmi_hw::warm_deferred() {
+        // The handover waits for CONFIG.JSN. "unavailable" would be wrong:
+        // the existing recover has not run yet.
+        crate::console::write_str("HDMI console deferred\r\n");
     } else {
         crate::console::write_str("[WARN] HDMI console unavailable\r\n");
     }
@@ -1350,8 +1360,16 @@ pub fn paint_pinned_row(row: u32, text: &str) {
 }
 
 fn bring_up() -> bool {
-    // Initial snapshot - read-only
-    record_regs(false);
+    // Initial snapshot - read-only. Classification uses this same sample.
+    // A cold boot then follows the original recover and size query.
+    let snap = record_regs(false);
+    // The firmware warm handover waits until CONFIG.JSN is loaded.
+    // Running the existing recover now would overwrite the PHY before an
+    // opt-in re-bring-up can see it. Key 0 still defers, then runs that
+    // same recover.
+    if crate::hdmi_hw::defer_if_warm_handover(&snap) {
+        return false;
+    }
 
     // Check for warm reboot (PHY power = 0x7ff) and recover if needed.
     // This runs BEFORE any mailbox queries, so the firmware sees the
@@ -1363,6 +1381,11 @@ fn bring_up() -> bool {
         record_regs(false);
     }
 
+    finish_bring_up(warm_recovery_attempted)
+}
+
+/// Mailbox size query. `warm_recovery_attempted` keeps the extra retries.
+fn finish_bring_up(warm_recovery_attempted: bool) -> bool {
     log_display_mbox();
     // The firmware already chose a mode for the rainbow. With the dtb
     // loaded and no vc4-kms overlay, that scanout is the one to keep.
@@ -1408,6 +1431,56 @@ fn bring_up() -> bool {
     }
     save_line("hdmi none");
     false
+}
+
+/// After `CONFIG.JSN` is loaded. Cold boots already finished in `start_early`
+/// and return here without a watchdog pet, another snapshot, or a log line.
+/// A deferred warm handover either runs the Linux re-bring-up or the
+/// existing recover, then the same framebuffer query.
+pub fn finish_warm_hdmi() {
+    if !crate::hdmi_hw::warm_deferred() {
+        return;
+    }
+    crate::boot::keepalive();
+    let cfg = crate::config_manager::hdmi_warm_rebringup();
+    let brought_up = if cfg {
+        crate::hdmi_hw::run_warm_rebringup()
+    } else {
+        crate::hdmi_hw::note_rebring(false, cfg);
+        crate::hdmi_hw::note_steps(5, 5, 5, 5, 0);
+        false
+    };
+    let warm_attempted = if brought_up {
+        true
+    } else if cfg {
+        crate::hdmi_hw::recover_warm_both()
+    } else {
+        crate::hdmi_hw::boot_warm_recovery()
+    };
+    let held = lock();
+    let ok = held && {
+        if warm_attempted {
+            record_regs(false);
+        }
+        finish_bring_up(warm_attempted)
+    };
+    if ok {
+        replay();
+        paint(b"Pi 4 boot\n");
+    }
+    unlock(held);
+    if ok {
+        switch_to_nc();
+    }
+    note_warm_final();
+    crate::hdmi_hw::announce_warm_debug();
+}
+
+fn note_warm_final() {
+    crate::hdmi_hw::note_final(
+        MODE_W.load(Ordering::Relaxed),
+        MODE_H.load(Ordering::Relaxed),
+    );
 }
 
 /// `Some(true)` is a fallback mode. `Some(false)` kept the firmware size.
@@ -1511,6 +1584,56 @@ pub fn msg_get_max_clock_rate(id: u32) -> [u32; 8] {
     get_clock_msg(TAG_GET_MAX_CLOCK_RATE, id)
 }
 
+/// `RPI_FIRMWARE_SET_CLOCK_RATE`. Twelve value bytes: id, Hz, `disable_turbo`.
+/// Linux `raspberrypi_firmware_prop` leaves `disable_turbo` 0 except on the ARM clock.
+pub fn msg_set_clock_rate(id: u32, hz: u32) -> [u32; 9] {
+    let mut msg = [0u32; 9];
+    msg[0] = 36;
+    msg[2] = TAG_SET_CLOCK_RATE;
+    msg[3] = 12;
+    msg[5] = id;
+    msg[6] = hz;
+    msg[7] = 0;
+    msg
+}
+
+/// `RPI_FIRMWARE_GET_CLOCK_MEASURED`. Same value layout as get-rate.
+pub fn msg_get_clock_measured(id: u32) -> [u32; 8] {
+    get_clock_msg(TAG_GET_CLOCK_MEASURED, id)
+}
+
+/// Firmware display timing. `clock_khz` is Linux `set_timings.clock`.
+pub struct DisplayTiming {
+    pub clock_khz: u32,
+}
+
+/// `vc4_fkms_get_fw_mode`. `None` when the tag fails or the clock is 0.
+pub fn display_timing(display: u32) -> Option<DisplayTiming> {
+    let mut msg = [0u32; 15];
+    msg[0] = 60;
+    msg[2] = TAG_GET_TIMING;
+    msg[3] = 36;
+    msg[5] = display;
+    let mut out = [0u32; 15];
+    if !mbox_exchange(&msg, &mut out) {
+        return None;
+    }
+    let clock_khz = out[6];
+    if clock_khz == 0 {
+        None
+    } else {
+        Some(DisplayTiming { clock_khz })
+    }
+}
+
+/// Run a mailbox property and copy the reply. `false` on timeout or a refused tag.
+pub fn mbox_exchange(template: &[u32], out: &mut [u32]) -> bool {
+    let (ok, msg) = exchange_tag(template);
+    let n = out.len().min(msg.len());
+    out[..n].copy_from_slice(&msg[..n]);
+    ok
+}
+
 /// Clock ID constants for warm recovery.
 pub const CLOCK_PIXEL: u32 = CLK_PIXEL;
 pub const CLOCK_PIXEL_BVB: u32 = CLK_PIXEL_BVB;
@@ -1576,12 +1699,13 @@ fn set_port(text: &str) {
     store_text(text, addr_of_mut!(PORT).cast(), PORT_CAP, &PORT_LEN);
 }
 
-fn record_regs(draw: bool) {
+fn record_regs(draw: bool) -> crate::hdmi_hw::Snap {
     let snap = crate::hdmi_hw::snapshot();
     log_bases(draw);
     log_snap(&snap, draw);
     set_regs(format_snap(&snap).text());
     set_port(crate::hdmi_hw::port_text());
+    snap
 }
 
 fn log_bases(draw: bool) {
