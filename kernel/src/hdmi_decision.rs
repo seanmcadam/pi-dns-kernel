@@ -125,9 +125,13 @@ pub fn warm_path(rebringup: bool, fw_reprobe: u8) -> WarmPath {
         FW_REPROBE_POWER => WarmPath::Firmware {
             mode: FW_REPROBE_POWER,
         },
-        FW_REPROBE_OFF | _ => WarmPath::Legacy,
+        // 0 and any out-of-range value take the legacy path.
+        _ => WarmPath::Legacy,
     }
 }
+
+/// Keeps [`FW_REPROBE_OFF`] live. The match above uses `_` for that value.
+const _: u8 = FW_REPROBE_OFF;
 
 pub fn fw_mode_of(path: WarmPath) -> u8 {
     match path {

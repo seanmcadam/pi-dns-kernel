@@ -104,10 +104,12 @@ const TAG_GET_CLOCK_MEASURED: u32 = 0x0003_0047;
 /// `include/soc/bcm2835/raspberrypi-firmware.h` (`rpi-6.12.y`). The mailbox
 /// property wiki does not list this tag.
 const TAG_GET_TIMING: u32 = 0x0004_0017;
-/// Wiki "Get EDID block" (`0x00030020`). Request is the block number.
-/// Response is the block number, a status word, then 128 bytes. Status 0
-/// means that block was read.
-const TAG_GET_EDID: u32 = 0x0003_0020;
+/// `RPI_FIRMWARE_GET_EDID_BLOCK_DISPLAY` (`0x00030023`) in
+/// `include/soc/bcm2835/raspberrypi-firmware.h` (`rpi-6.12.y`).
+/// `vc4_fkms_get_edid_block` sends block, display id, then 128 bytes
+/// (`128 + 8` value bytes). Logging only. The wiki `GET_EDID_BLOCK`
+/// (`0x00030020`) has no display id, so it does not name HDMI1.
+const TAG_GET_EDID_DISPLAY: u32 = 0x0003_0023;
 /// `RPI_FIRMWARE_SET_DISPLAY_POWER` (`0x00048019`) in
 /// `include/soc/bcm2835/raspberrypi-firmware.h`. `vc4_fkms_display_power`
 /// (`drivers/gpu/drm/vc4/vc4_firmware_kms.c`) sends an 8-byte value:
@@ -1591,7 +1593,7 @@ fn finish_fw_reprobe(done: crate::hdmi_hw::WarmHpdDone) {
 fn install_firmware_fb(mode: u8) -> bool {
     crate::boot::keepalive();
     crate::act::note_progress(crate::timer::millis());
-    let (edid_rc, edid, edid_len) = read_edid_block0();
+    let (edid_rc, edid, edid_len) = read_edid_hdmi1();
     crate::boot::keepalive();
     let (tim0, khz0) = read_display_timing(crate::hdmi_hw::FW_HDMI0);
     crate::boot::keepalive();
@@ -1888,23 +1890,25 @@ fn read_display_timing(display: u32) -> (u32, u32) {
     (code, khz)
 }
 
-/// Block 0 of `GET_EDID_BLOCK`. Bytes are copied only when the mailbox
-/// code is success and the status word is 0.
-fn read_edid_block0() -> (u32, [u8; 8], u8) {
+/// Block 0 of HDMI1 (`GET_EDID_BLOCK_DISPLAY`, display id 7).
+/// Bytes are copied when the mailbox code is success. Linux fkms does
+/// not treat the display-id word as a status.
+fn read_edid_hdmi1() -> (u32, [u8; 8], u8) {
     let mut code = 0u32;
     let mut bytes = [0u8; 8];
     let mut n = 0u8;
     for alias in [true, false] {
         let mut msg = [0u32; 40];
         msg[0] = 160;
-        msg[2] = TAG_GET_EDID;
+        msg[2] = TAG_GET_EDID_DISPLAY;
         msg[3] = 136;
         msg[5] = 0;
+        msg[6] = crate::hdmi_hw::FW_HDMI1;
         if !exchange(&mut msg, alias) {
             continue;
         }
         code = msg[1];
-        if code == REQ_OK && msg[6] == 0 {
+        if code == REQ_OK {
             let mut i = 0;
             while i < 2 {
                 let word = msg[7 + i];
@@ -1915,9 +1919,6 @@ fn read_edid_block0() -> (u32, [u8; 8], u8) {
                 i += 1;
             }
             n = 8;
-            break;
-        }
-        if code == REQ_OK {
             break;
         }
     }

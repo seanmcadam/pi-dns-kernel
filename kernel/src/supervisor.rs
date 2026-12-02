@@ -352,10 +352,12 @@ pub fn arm(slot: usize, worker: bool) -> i64 {
 }
 
 pub fn status(ptr: u64, cap: u64) -> i64 {
-    if cap == 0 || cap > 4096 || !crate::mmu::user_write_ok(ptr, cap) {
+    if cap == 0
+        || cap > crate::debug_page::DEBUG_PAGE_CAP as u64
+        || !crate::mmu::user_write_ok(ptr, cap)
+    {
         return -2;
     }
-    let mut out = Text::new();
     let now = crate::timer::millis();
     let snap = {
         let _hold = guard();
@@ -381,6 +383,13 @@ pub fn status(ptr: u64, cap: u64) -> i64 {
         (rows, pages, asids)
     };
     let fds = crate::user_fd::open_fds();
+
+    // The page is a static so a secondary core's 16 KiB stack does not
+    // hold it. Taken only after the supervisor lock and the FD locks
+    // have been dropped.
+    let _page = PAGE_LOCK.lock();
+    let out = unsafe { &mut *addr_of_mut!(PAGE) };
+    out.clear();
 
     // Add shutdown record status and notify setting for /debug
     #[cfg(feature = "board-pi4")]
@@ -833,7 +842,7 @@ fn phase_name(phase: u8) -> &'static str {
 }
 
 fn say(level: u8, name: &str, what: &str, ec: u64, elr: u64, far: u64) {
-    let mut text = Text::new();
+    let mut text = Note::new();
     text.push("supervisor ");
     text.push(name);
     text.push(" ");
@@ -858,17 +867,31 @@ fn say(level: u8, name: &str, what: &str, ec: u64, elr: u64, far: u64) {
     }
 }
 
-struct Text {
-    data: [u8; 2048],
+/// Short lines (`say`). The `/debug` page uses [`PAGE`], sized to
+/// [`crate::debug_page::DEBUG_PAGE_CAP`].
+struct Text<const N: usize> {
+    data: [u8; N],
     len: usize,
 }
 
-impl Text {
+type Note = Text<2048>;
+
+static PAGE_LOCK: Spin = Spin::new();
+static mut PAGE: Text<{ crate::debug_page::DEBUG_PAGE_CAP }> = Text {
+    data: [0; crate::debug_page::DEBUG_PAGE_CAP],
+    len: 0,
+};
+
+impl<const N: usize> Text<N> {
     const fn new() -> Self {
         Self {
-            data: [0; 2048],
+            data: [0; N],
             len: 0,
         }
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
     }
 
     fn push(&mut self, text: &str) {
