@@ -859,7 +859,7 @@ pub fn get_prev_shutdown_status() -> alloc::string::String {
         ShutdownRecordStatus::Valid(rec, has_final) => {
             if has_final {
                 let ntf_str = if rec.notify_code == 0xFFFFFFFF {
-                    "skip".to_string()
+                    alloc::string::String::from("skip")
                 } else {
                     format!("{}/{:x}", rec.notify_ok, rec.notify_code)
                 };

@@ -269,7 +269,7 @@ pub extern "C" fn kernel_main(entry_el: u64) -> ! {
         logger::post(1, 1, notify_line.as_bytes());
 
         if config_manager::hdmi_skip_phy_powerdown() {
-            let skip_line = "hdmi skip_phy_powerdown (cfg, maps to untouched when mode=0)";
+            let skip_line = "hdmi skip_phy_powerdown (mode=0 -> untouched)";
             logger::announce(skip_line);
             logger::post(1, 1, skip_line.as_bytes());
         }
