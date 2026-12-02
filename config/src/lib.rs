@@ -57,6 +57,17 @@ pub const PORT_MAX: u64 = 65_535;
 pub const VNC_PORT_DEFAULT: u64 = 5900;
 /// RFB password, zero means no authentication. Eight bytes is the DES key.
 pub const VNC_PASS_MAX: usize = 8;
+/// `display.hdmi_hpd_wait_ms`. A missing key means [`HDMI_HPD_WAIT_DEFAULT_MS`].
+/// The kernel clamps a stored integer into this window and omits the key
+/// when it writes the default back.
+pub const HDMI_HPD_WAIT_MIN_MS: u64 = 500;
+pub const HDMI_HPD_WAIT_MAX_MS: u64 = 30_000;
+pub const HDMI_HPD_WAIT_DEFAULT_MS: u64 = 15_000;
+
+/// Clamp `display.hdmi_hpd_wait_ms` into [`HDMI_HPD_WAIT_MIN_MS`]..=[`HDMI_HPD_WAIT_MAX_MS`].
+pub fn clamp_hdmi_hpd_wait_ms(ms: u64) -> u64 {
+    ms.clamp(HDMI_HPD_WAIT_MIN_MS, HDMI_HPD_WAIT_MAX_MS)
+}
 pub const TIMEOUT_MIN: u64 = 100;
 pub const TIMEOUT_MAX: u64 = 60_000;
 /// SNTP servers. Missing `ntp` means these three, a one hour interval, and
@@ -483,6 +494,16 @@ const DISPLAY_FIELDS: &[Field] = &[
         name: "hdmi_warm_rebringup",
         required: false,
         kind: FieldKind::U64 { min: 0, max: 1 },
+    },
+    // Any integer is accepted. `clamp_hdmi_hpd_wait_ms` applies 500..=30000.
+    // A non-integer still fails, the same as every other integer field.
+    Field {
+        name: "hdmi_hpd_wait_ms",
+        required: false,
+        kind: FieldKind::U64 {
+            min: 0,
+            max: u64::MAX,
+        },
     },
 ];
 
@@ -1779,5 +1800,55 @@ mod tests {
         let err = check(&parse(&with_hdmi_warm_rebringup(2)).unwrap(), main_fields()).unwrap_err();
         assert!(err.message.contains("out of bounds"));
         assert!(err.text().contains("hdmi_warm_rebringup"));
+    }
+
+    fn with_hdmi_hpd_wait(value: u64) -> String {
+        let base = sample_config("");
+        base.replace(
+            r#""display":{"vnc":0,"vnc_port":5900,"vnc_password":"","hdmi":0}"#,
+            &alloc::format!(
+                r#""display":{{"vnc":0,"vnc_port":5900,"vnc_password":"","hdmi":0,"hdmi_hpd_wait_ms":{value}}}"#
+            ),
+        )
+    }
+
+    #[test]
+    fn hdmi_hpd_wait_ms_defaults_and_clamps() {
+        assert_eq!(HDMI_HPD_WAIT_DEFAULT_MS, 15_000);
+        assert_eq!(HDMI_HPD_WAIT_MIN_MS, 500);
+        assert_eq!(HDMI_HPD_WAIT_MAX_MS, 30_000);
+        assert_eq!(clamp_hdmi_hpd_wait_ms(0), 500);
+        assert_eq!(clamp_hdmi_hpd_wait_ms(499), 500);
+        assert_eq!(clamp_hdmi_hpd_wait_ms(500), 500);
+        assert_eq!(clamp_hdmi_hpd_wait_ms(15_000), 15_000);
+        assert_eq!(clamp_hdmi_hpd_wait_ms(30_000), 30_000);
+        assert_eq!(clamp_hdmi_hpd_wait_ms(30_001), 30_000);
+        assert_eq!(clamp_hdmi_hpd_wait_ms(u64::MAX), 30_000);
+
+        let missing = parse(&sample_config("")).unwrap();
+        check(&missing, main_fields()).unwrap();
+        assert!(missing
+            .get("display")
+            .unwrap()
+            .get("hdmi_hpd_wait_ms")
+            .is_none());
+
+        check(&parse(&with_hdmi_hpd_wait(500)).unwrap(), main_fields()).unwrap();
+        check(&parse(&with_hdmi_hpd_wait(15_000)).unwrap(), main_fields()).unwrap();
+        check(&parse(&with_hdmi_hpd_wait(30_000)).unwrap(), main_fields()).unwrap();
+        check(&parse(&with_hdmi_hpd_wait(100)).unwrap(), main_fields()).unwrap();
+        check(&parse(&with_hdmi_hpd_wait(40_000)).unwrap(), main_fields()).unwrap();
+
+        let bad =
+            sample_config("").replace(r#""hdmi":0}"#, r#""hdmi":0,"hdmi_hpd_wait_ms":"15000"}"#);
+        let err = check(&parse(&bad).unwrap(), main_fields()).unwrap_err();
+        assert!(err.text().contains("hdmi_hpd_wait_ms"));
+        assert!(err.text().contains("expected integer"));
+
+        let present = parse(&with_hdmi_hpd_wait(500)).unwrap();
+        let formatted = format_document(&present).unwrap();
+        assert!(formatted.starts_with("{\n"));
+        assert!(formatted.contains("\"hdmi_hpd_wait_ms\": 500"));
+        assert_eq!(parse(&formatted).unwrap(), present);
     }
 }
