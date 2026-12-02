@@ -858,8 +858,13 @@ pub fn get_prev_shutdown_status() -> alloc::string::String {
         ShutdownRecordStatus::BadMagic => "badmagic".into(),
         ShutdownRecordStatus::Valid(rec, has_final) => {
             if has_final {
+                let ntf_str = if rec.notify_code == 0xFFFFFFFF {
+                    alloc::string::String::from("skip")
+                } else {
+                    format!("{}/{:x}", rec.notify_ok, rec.notify_code)
+                };
                 format!(
-                    "valid mode={} p0_fin={:x}/{:x} p1_fin={:x}/{:x} pv={:x}/{:x} ntf={}/{}",
+                    "valid mode={} p0_fin={:x}/{:x} p1_fin={:x}/{:x} pv={:x}/{:x} ntf={}",
                     rec.mode,
                     rec.phy0_final,
                     rec.pwr0_final,
@@ -867,8 +872,7 @@ pub fn get_prev_shutdown_status() -> alloc::string::String {
                     rec.pwr1_final,
                     rec.pv2_final,
                     rec.pv4_final,
-                    rec.notify_ok,
-                    rec.notify_code
+                    ntf_str
                 )
             } else {
                 "valid (old fmt, no final fields)".into()
@@ -976,11 +980,15 @@ pub fn log_shutdown_record() {
                         rec.pv2_final,
                         rec.pv4_final
                     );
-                    log::info!(
-                        "shut prev notify ok={} code=0x{:x}",
-                        rec.notify_ok,
-                        rec.notify_code
-                    );
+                    if rec.notify_code == 0xFFFFFFFF {
+                        log::info!("shut prev notify skipped");
+                    } else {
+                        log::info!(
+                            "shut prev notify ok={} code=0x{:x}",
+                            rec.notify_ok,
+                            rec.notify_code
+                        );
+                    }
                 }
 
                 // Invalidate the record now that it's been logged

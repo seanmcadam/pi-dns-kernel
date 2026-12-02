@@ -56,6 +56,10 @@ pub struct DisplayConfig {
     /// Mode takes precedence: when mode is 0, hdmi_skip_phy_powerdown maps to
     /// 'untouched'. Pi4-only.
     pub hdmi_warm_reboot_mode: u8,
+    /// Whether to send RPI_FIRMWARE_NOTIFY_REBOOT mailbox tag before watchdog.
+    /// Default true (1). When false (0), prepare_reboot skips the notify and
+    /// goes straight to watchdog reset. Pi4-only test option.
+    pub hdmi_reboot_notify: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -160,6 +164,7 @@ fn publish(config: &Config) {
         HDMI_RESET.store(config.display.hdmi_reset, Ordering::Relaxed);
         HDMI_SKIP_PHY_POWERDOWN.store(config.display.hdmi_skip_phy_powerdown, Ordering::Relaxed);
         HDMI_WARM_REBOOT_MODE.store(config.display.hdmi_warm_reboot_mode, Ordering::Relaxed);
+        HDMI_REBOOT_NOTIFY.store(config.display.hdmi_reboot_notify, Ordering::Relaxed);
     }
 }
 
@@ -305,6 +310,8 @@ pub fn hdmi_reset() -> bool {
 static HDMI_SKIP_PHY_POWERDOWN: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "board-pi4")]
 static HDMI_WARM_REBOOT_MODE: AtomicU8 = AtomicU8::new(0);
+#[cfg(feature = "board-pi4")]
+static HDMI_REBOOT_NOTIFY: AtomicBool = AtomicBool::new(true);
 
 /// `display.hdmi_skip_phy_powerdown` from the loaded JSON. Missing means off.
 #[cfg(feature = "board-pi4")]
@@ -317,6 +324,13 @@ pub fn hdmi_skip_phy_powerdown() -> bool {
 #[cfg(feature = "board-pi4")]
 pub fn hdmi_warm_reboot_mode() -> u8 {
     HDMI_WARM_REBOOT_MODE.load(Ordering::Relaxed)
+}
+
+/// `display.hdmi_reboot_notify` from the loaded JSON. Missing means true (send notify).
+/// When false, prepare_reboot skips RPI_FIRMWARE_NOTIFY_REBOOT and goes straight to watchdog.
+#[cfg(feature = "board-pi4")]
+pub fn hdmi_reboot_notify() -> bool {
+    HDMI_REBOOT_NOTIFY.load(Ordering::Relaxed)
 }
 
 pub fn load_config() -> Config {
@@ -691,6 +705,7 @@ pub fn set_display(vnc: u64, port: u64, password: &str, hdmi: u64) -> Result<(),
     let hdmi_reset = next.display.hdmi_reset;
     let hdmi_skip_phy_powerdown = next.display.hdmi_skip_phy_powerdown;
     let hdmi_warm_reboot_mode = next.display.hdmi_warm_reboot_mode;
+    let hdmi_reboot_notify = next.display.hdmi_reboot_notify;
     next.display = DisplayConfig {
         vnc: vnc != 0,
         vnc_port: port as u16,
@@ -699,6 +714,7 @@ pub fn set_display(vnc: u64, port: u64, password: &str, hdmi: u64) -> Result<(),
         hdmi_reset,
         hdmi_skip_phy_powerdown,
         hdmi_warm_reboot_mode,
+        hdmi_reboot_notify,
     };
     let text = serialize_config(&next)?;
     match crate::fs::replace_file(crate::fs::CONFIG_NAME, text.as_bytes()) {
@@ -1178,6 +1194,7 @@ fn default_config() -> Config {
             hdmi_reset: false,
             hdmi_skip_phy_powerdown: false,
             hdmi_warm_reboot_mode: 0,
+            hdmi_reboot_notify: true,
         },
         timeout_ms: 3_000,
         board_detect: crate::board_rev::DETECT_DEFAULT,
@@ -1476,6 +1493,15 @@ fn config_from_value(value: &Value) -> Result<Config, String> {
             ))
         }
     };
+    let hdmi_reboot_notify = match display.get("hdmi_reboot_notify").and_then(Value::as_u64) {
+        None | Some(1) => true,
+        Some(0) => false,
+        Some(_) => {
+            return Err(String::from(
+                "display.hdmi_reboot_notify: out of bounds (0..=1)",
+            ))
+        }
+    };
     let vnc_port = display
         .get("vnc_port")
         .and_then(Value::as_u64)
@@ -1614,6 +1640,7 @@ fn config_from_value(value: &Value) -> Result<Config, String> {
             hdmi_reset,
             hdmi_skip_phy_powerdown,
             hdmi_warm_reboot_mode,
+            hdmi_reboot_notify,
         },
         timeout_ms,
         board_detect,
@@ -1979,6 +2006,9 @@ fn display_fields(config: &Config) -> Vec<(String, Value)> {
             String::from("hdmi_warm_reboot_mode"),
             Value::Number(config.display.hdmi_warm_reboot_mode as u64),
         ));
+    }
+    if !config.display.hdmi_reboot_notify {
+        fields.push((String::from("hdmi_reboot_notify"), Value::Number(0)));
     }
     fields
 }

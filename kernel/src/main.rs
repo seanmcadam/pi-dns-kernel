@@ -244,9 +244,10 @@ pub extern "C" fn kernel_main(entry_el: u64) -> ! {
     #[cfg(feature = "board-pi4")]
     hdmi_hw::log_shutdown_record();
 
-    // Log HDMI warm reboot config (3 destinations: UART via announce, LOG.TXT + FAN via log::info)
+    // Log HDMI warm reboot config (3 destinations: UART, LOG.TXT, FAN ring)
     // announce: reaches UART immediately, synchronous write, cannot be dropped.
-    // log::info: queued to log task, reaches LOG.TXT and FAN ring.
+    // logger::post(1,1,..): queued to log task with persist flag, reaches LOG.TXT and FAN ring.
+    // Post bare text (no prefix, no newline); log-el0 adds timestamp/level prefix.
     // Drain loop below guarantees delivery before continuing, so lines cannot be lost.
     #[cfg(feature = "board-pi4")]
     {
@@ -260,12 +261,17 @@ pub extern "C" fn kernel_main(entry_el: u64) -> ! {
         use alloc::format;
         let mode_line = format!("hdmi warm_reboot_mode {} ({})", mode, mode_name);
         logger::announce(&mode_line);
-        log::info!("{}", mode_line);
+        logger::post(1, 1, mode_line.as_bytes());
+
+        let notify = config_manager::hdmi_reboot_notify();
+        let notify_line = format!("hdmi_reboot_notify {}", if notify { "on" } else { "off" });
+        logger::announce(&notify_line);
+        logger::post(1, 1, notify_line.as_bytes());
 
         if config_manager::hdmi_skip_phy_powerdown() {
-            let skip_line = "hdmi skip_phy_powerdown (cfg, maps to untouched when mode=0)";
+            let skip_line = "hdmi skip_phy_powerdown (mode=0 -> untouched)";
             logger::announce(skip_line);
-            log::info!("{}", skip_line);
+            logger::post(1, 1, skip_line.as_bytes());
         }
     }
 
