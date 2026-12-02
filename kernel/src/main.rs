@@ -31,6 +31,8 @@ mod fs;
 mod fw;
 mod gic;
 #[cfg(feature = "board-pi4")]
+mod hdmi_apply;
+#[cfg(feature = "board-pi4")]
 mod hdmi_hw;
 mod http;
 mod interrupts;

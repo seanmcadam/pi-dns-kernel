@@ -1503,6 +1503,12 @@ fn finish_deferred_warm(done: crate::hdmi_hw::WarmHpdDone) {
     if done.stable {
         log_native_hdmi();
     }
+    if done.stable && try_native_apply() {
+        switch_to_nc();
+        note_warm_final();
+        crate::hdmi_hw::announce_warm_debug();
+        return;
+    }
     let brought_up = if done.rebringup && done.stable {
         crate::hdmi_hw::program_warm_link()
     } else {
@@ -1549,6 +1555,12 @@ fn finish_deferred_warm(done: crate::hdmi_hw::WarmHpdDone) {
 fn finish_fw_reprobe(done: crate::hdmi_hw::WarmHpdDone) {
     if done.stable {
         log_native_hdmi();
+    }
+    if done.stable && try_native_apply() {
+        switch_to_nc();
+        note_warm_final();
+        crate::hdmi_hw::announce_warm_debug();
+        return;
     }
     let installed = if done.stable {
         let held = lock();
@@ -2053,6 +2065,147 @@ fn note_native_pair(
     plan_line.push(" hash=");
     plan_line.hex32(hash);
     crate::hdmi_hw::note_native(edid_line.text(), plan_line.text());
+}
+
+/// Key 2 only. Programs HDMI1 from the EDID and points the console at the
+/// reserved framebuffer. `false` leaves the existing warm path to run.
+fn try_native_apply() -> bool {
+    if crate::config_manager::hdmi_warm_native() != 2 {
+        return false;
+    }
+    let started = crate::timer::millis();
+    let mut live = false;
+    let (ok, step) = native_apply(&mut live);
+    log_native_apply(
+        ok,
+        step,
+        crate::timer::millis().saturating_sub(started),
+        live,
+    );
+    ok
+}
+
+fn native_apply(live: &mut bool) -> (bool, &'static str) {
+    use hdmi_native::hdmi_native_apply::{dlist_base, hvs_bus, map_bytes, pitch_bytes, FB_PHYS};
+    use hdmi_native::hdmi_native_plan::{plan, Input, Timing};
+
+    crate::boot::keepalive();
+    if !crate::hdmi_apply::region_ok() {
+        return (false, "fb");
+    }
+    let Some(display) = crate::hdmi_hw::native_hot_display() else {
+        return (false, "edid");
+    };
+    let Some(block0) = read_edid_block(display, 0) else {
+        return (false, "miss");
+    };
+    let mut bytes = [0u8; 256];
+    bytes[..128].copy_from_slice(&block0);
+    let mut len = 128usize;
+    if block0[126] != 0 {
+        crate::boot::keepalive();
+        if let Some(block1) = read_edid_block(display, 1) {
+            bytes[128..].copy_from_slice(&block1);
+            len = 256;
+        }
+    }
+    let report = edid::parse(&bytes[..len]);
+    let Some(timing) = report.timing else {
+        return (false, "edid");
+    };
+    let Some(pitch) = pitch_bytes(u32::from(timing.h_active)) else {
+        return (false, "fit");
+    };
+    let Some(mapped) = map_bytes(u32::from(timing.h_active), u32::from(timing.v_active)) else {
+        return (false, "fit");
+    };
+    let Some(bus) = hvs_bus(FB_PHYS) else {
+        return (false, "fb");
+    };
+    let hdmi = len == 256 && bytes[128] == 0x02;
+    let input = Input {
+        timing: Timing {
+            clock_khz: timing.pixel_clock_khz,
+            h_active: timing.h_active,
+            h_front: timing.h_front,
+            h_sync: timing.h_sync,
+            h_back: timing.h_back,
+            v_active: timing.v_active,
+            v_front: timing.v_front,
+            v_sync: timing.v_sync,
+            v_back: timing.v_back,
+            hsync_pos: timing.hsync_positive,
+            vsync_pos: timing.vsync_positive,
+            interlace: timing.interlace,
+        },
+        hdmi,
+        limited_range: !(timing.h_active == 640 && timing.v_active == 480),
+        fb_addr: bus,
+    };
+    let Some(mut planned) = plan(&input) else {
+        return (false, "plan");
+    };
+    let base = dlist_base(crate::hdmi_apply::probe_dlist());
+    if !planned.retarget_dlist(base) {
+        return (false, "dlist");
+    }
+    zero_frame(FB_PHYS, mapped);
+    let result = crate::hdmi_apply::program(&planned, hdmi);
+    *live = result.hdmi_live;
+    if !result.ok {
+        return (false, result.step);
+    }
+    let mode = Mode {
+        width: u32::from(timing.h_active),
+        height: u32::from(timing.v_active),
+        pitch,
+        pa: FB_PHYS,
+        bytes: mapped,
+        // The painter keeps red in the low byte. Swapping emits 0x00RRGGBB,
+        // which is XRGB8888 and the HVS ARGB order this plan programs.
+        bgr: true,
+    };
+    let held = lock();
+    let painted = held && finish(mode, 0);
+    if painted {
+        replay();
+        paint(b"Pi 4 boot\n");
+    }
+    unlock(held);
+    if !painted {
+        return (false, "fb");
+    }
+    (true, "done")
+}
+
+fn log_native_apply(ok: bool, step: &str, ms: u64, verify: bool) {
+    let mut apply_buf = [0u8; 80];
+    let n = hdmi_native::hdmi_native_apply::format_apply(&mut apply_buf, ok, step, ms);
+    let apply = core::str::from_utf8(&apply_buf[..n]).unwrap_or("hdmi native apply ok=0 step=log");
+    let mut verify_buf = [0u8; 80];
+    let verify_text = if verify {
+        let (sch, phy, pv, ds) = crate::hdmi_apply::sample();
+        let n = hdmi_native::hdmi_native_apply::format_verify(&mut verify_buf, sch, phy, pv, ds);
+        core::str::from_utf8(&verify_buf[..n]).unwrap_or("")
+    } else {
+        ""
+    };
+    crate::hdmi_hw::note_native_apply(apply, verify_text);
+}
+
+fn zero_frame(pa: u64, bytes: u64) {
+    let ptr = crate::addr::phys_to_virt(pa) as *mut u8;
+    let mut off = 0u64;
+    while off + 8 <= bytes {
+        unsafe {
+            (ptr.add(off as usize) as *mut u64).write_volatile(0);
+        }
+        off += 8;
+        if off & 0xffff == 0 {
+            crate::boot::keepalive();
+        }
+    }
+    civac(ptr, bytes as usize);
 }
 
 /// Block 0 of one display (`GET_EDID_BLOCK_DISPLAY`). Bytes are copied

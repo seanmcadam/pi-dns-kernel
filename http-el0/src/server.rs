@@ -1099,7 +1099,7 @@ fn handle_spin() -> HttpResponse {
 fn handle_debug() -> HttpResponse {
     // `kernel/src/debug_page.rs` `DEBUG_PAGE_CAP`. A shorter buffer drops
     // the cpu, heap, net, and cache lines after a warm reprobe.
-    let mut buf = [0u8; 4347];
+    let mut buf = [0u8; 4509];
     let n = sys(
         DEBUG_STATUS,
         buf.as_mut_ptr() as u64,

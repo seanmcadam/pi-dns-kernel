@@ -28,9 +28,11 @@ pub const PIXELVALVE: u8 = 4;
 /// `bcm2711_pv4_data.pixels_per_clock`.
 pub const PIXELS_PER_CLOCK: u16 = 2;
 
-/// `HVS_BOOTLOADER_DLIST_END` plus two `VC4_KERNEL_DWORDS` (11) filter
-/// kernels uploaded in `vc4_hvs_bind`. The capture's display list starts
-/// at word 72, not 54; that gap is not reproduced here.
+/// `HVS_BOOTLOADER_DLIST_END` (32) plus two `VC4_KERNEL_DWORDS` (11)
+/// filter kernels uploaded in `vc4_hvs_bind`. This is where a fresh
+/// drm_mm node lands. The capture's list at word 72 is a later node
+/// after an 18-word hole; [`crate::hdmi_native_apply::dlist_base`]
+/// keeps 54 unless the channel is already scanning a later slot.
 pub const DLIST_WORD_BASE: u16 = 32 + 11 + 11;
 
 const MAX: usize = 96;
@@ -185,6 +187,33 @@ impl Plan {
         } else {
             None
         }
+    }
+
+    /// Move the plane list off [`DLIST_WORD_BASE`]. The display-list word
+    /// offsets and the `SCALER_DISPLIST0` value both change. `false` when
+    /// the nine words would run past the HVS5 list SRAM.
+    pub fn retarget_dlist(&mut self, base: u16) -> bool {
+        let words = self.count(Dlist);
+        let end = u32::from(base).saturating_add(words as u32);
+        if words == 0 || end > crate::hdmi_native_apply::DLIST_WORDS || base < DLIST_WORD_BASE {
+            return false;
+        }
+        let old = DLIST_WORD_BASE;
+        let mut i = 0;
+        while i < self.len {
+            let write = &mut self.writes[i];
+            if write.block == Dlist {
+                let delta = write.offset.wrapping_sub(old);
+                write.offset = base.wrapping_add(delta);
+            } else if write.block == Hvs
+                && write.offset == displist(HVS_CHANNEL)
+                && write.op == Op::Write
+            {
+                write.value = u32::from(base);
+            }
+            i += 1;
+        }
+        true
     }
 }
 
