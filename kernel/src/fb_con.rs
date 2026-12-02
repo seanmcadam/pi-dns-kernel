@@ -1470,7 +1470,12 @@ pub fn finish_warm_hdmi() {
     } else {
         crate::config_manager::hdmi_warm_fw_reprobe()
     };
-    crate::hdmi_hw::arm_warm_hpd(cfg, fw, crate::config_manager::hdmi_hpd_wait_ms());
+    crate::hdmi_hw::arm_warm_hpd(
+        cfg,
+        fw,
+        crate::config_manager::hdmi_hpd_wait_ms(),
+        crate::config_manager::hdmi_warm_native() != 0,
+    );
 }
 
 /// One step of a deferred warm-handover HPD wait. Returns immediately
@@ -1494,6 +1499,9 @@ fn finish_deferred_warm(done: crate::hdmi_hw::WarmHpdDone) {
     if done.fw_mode != 0 {
         finish_fw_reprobe(done);
         return;
+    }
+    if done.stable {
+        log_native_hdmi();
     }
     let brought_up = if done.rebringup && done.stable {
         crate::hdmi_hw::program_warm_link()
@@ -1539,6 +1547,9 @@ fn finish_deferred_warm(done: crate::hdmi_hw::WarmHpdDone) {
 /// when hot-plug never stayed high. A failed allocate does not pulse the
 /// PHY: the size query below is the cold-boot read.
 fn finish_fw_reprobe(done: crate::hdmi_hw::WarmHpdDone) {
+    if done.stable {
+        log_native_hdmi();
+    }
     let installed = if done.stable {
         let held = lock();
         let ok = held && install_firmware_fb(done.fw_mode);
@@ -1903,6 +1914,145 @@ fn read_display_timing(display: u32) -> (u32, u32) {
         }
     }
     (code, khz)
+}
+
+/// One 128-byte EDID block (`GET_EDID_BLOCK_DISPLAY`, `0x00030023`).
+/// `None` when both mailbox aliases fail. The value buffer is block,
+/// display id, then 128 bytes, matching `vc4_fkms_get_edid_block`.
+fn read_edid_block(display: u32, block: u32) -> Option<[u8; 128]> {
+    for alias in [true, false] {
+        let mut msg = [0u32; 40];
+        msg[0] = 160;
+        msg[2] = TAG_GET_EDID_DISPLAY;
+        msg[3] = 136;
+        msg[5] = block;
+        msg[6] = display;
+        if !exchange(&mut msg, alias) || msg[1] != REQ_OK {
+            continue;
+        }
+        let mut out = [0u8; 128];
+        let mut i = 0;
+        while i < 32 {
+            let word = msg[7 + i];
+            out[i * 4] = word as u8;
+            out[i * 4 + 1] = (word >> 8) as u8;
+            out[i * 4 + 2] = (word >> 16) as u8;
+            out[i * 4 + 3] = (word >> 24) as u8;
+            i += 1;
+        }
+        return Some(out);
+    }
+    None
+}
+
+/// After stable hot-plug, when `display.hdmi_warm_native` is 1. Reads
+/// blocks 0 and 1, parses the preferred timing, and logs the unapplied
+/// HDMI1 plan. A bad checksum is logged and the descriptor is still used
+/// when it is sane. No register is written.
+fn log_native_hdmi() {
+    if crate::config_manager::hdmi_warm_native() == 0 {
+        return;
+    }
+    crate::boot::keepalive();
+    let Some(display) = crate::hdmi_hw::native_hot_display() else {
+        note_native_pair(false, "none", 0, 0, 0, 0, 0, 0);
+        return;
+    };
+    let Some(block0) = read_edid_block(display, 0) else {
+        note_native_pair(false, "miss", 0, 0, 0, 0, 0, 0);
+        return;
+    };
+    let mut bytes = [0u8; 256];
+    bytes[..128].copy_from_slice(&block0);
+    let mut len = 128usize;
+    if block0[126] != 0 {
+        crate::boot::keepalive();
+        if let Some(block1) = read_edid_block(display, 1) {
+            bytes[128..].copy_from_slice(&block1);
+            len = 256;
+        }
+    }
+    let report = edid::parse(&bytes[..len]);
+    let (width, height, hz, khz, writes, hash) = match report.timing {
+        Some(timing) => {
+            let hdmi = len == 256 && bytes[128] == 0x02;
+            let input = hdmi_native::hdmi_native_plan::Input {
+                timing: hdmi_native::hdmi_native_plan::Timing {
+                    clock_khz: timing.pixel_clock_khz,
+                    h_active: timing.h_active,
+                    h_front: timing.h_front,
+                    h_sync: timing.h_sync,
+                    h_back: timing.h_back,
+                    v_active: timing.v_active,
+                    v_front: timing.v_front,
+                    v_sync: timing.v_sync,
+                    v_back: timing.v_back,
+                    hsync_pos: timing.hsync_positive,
+                    vsync_pos: timing.vsync_positive,
+                    interlace: timing.interlace,
+                },
+                hdmi,
+                // VIC 1 (640x480) is full range. Other CEA modes are limited.
+                limited_range: !(timing.h_active == 640 && timing.v_active == 480),
+                // Stage 1 does not allocate a framebuffer.
+                fb_addr: 0,
+            };
+            let (writes, hash) = match hdmi_native::hdmi_native_plan::plan(&input) {
+                Some(plan) => (plan.len() as u32, plan.crc32()),
+                None => (0, 0),
+            };
+            (
+                timing.h_active,
+                timing.v_active,
+                timing.refresh_hz(),
+                timing.pixel_clock_khz,
+                writes,
+                hash,
+            )
+        }
+        None => (0, 0, 0, 0, 0, 0),
+    };
+    note_native_pair(
+        report.ok(),
+        report.csum_tag(),
+        width,
+        height,
+        hz,
+        khz,
+        writes,
+        hash,
+    );
+}
+
+fn note_native_pair(
+    ok: bool,
+    csum: &str,
+    width: u16,
+    height: u16,
+    hz: u32,
+    khz: u32,
+    writes: u32,
+    hash: u32,
+) {
+    let mut edid_line = Line::new();
+    edid_line.push("hdmi native edid ok=");
+    edid_line.push(if ok { "1" } else { "0" });
+    edid_line.push(" csum=");
+    edid_line.push(csum);
+    edid_line.push(" ");
+    edid_line.dec(u64::from(width));
+    edid_line.push("x");
+    edid_line.dec(u64::from(height));
+    edid_line.push("@");
+    edid_line.dec(u64::from(hz));
+    edid_line.push(" pclk=");
+    edid_line.dec(u64::from(khz));
+    let mut plan_line = Line::new();
+    plan_line.push("hdmi native plan n=");
+    plan_line.dec(u64::from(writes));
+    plan_line.push(" hash=");
+    plan_line.hex32(hash);
+    crate::hdmi_hw::note_native(edid_line.text(), plan_line.text());
 }
 
 /// Block 0 of one display (`GET_EDID_BLOCK_DISPLAY`). Bytes are copied

@@ -513,6 +513,14 @@ const DISPLAY_FIELDS: &[Field] = &[
         required: false,
         kind: FieldKind::U64 { min: 0, max: 2 },
     },
+    // 0 does nothing. 1 reads the EDID and logs a native modeset plan
+    // after stable hot-plug on a Pi 4 warm handover. The plan is not
+    // applied. The kernel omits the key when it writes 0.
+    Field {
+        name: "hdmi_warm_native",
+        required: false,
+        kind: FieldKind::U64 { min: 0, max: 1 },
+    },
 ];
 
 const BLOCK_FIELDS: &[Field] = &[
@@ -1917,5 +1925,29 @@ mod tests {
         assert!(zero_text.contains('\n'));
         assert!(zero_text.contains("\"hdmi_warm_fw_reprobe\": 0"));
         assert_eq!(parse(&zero_text).unwrap(), zero);
+    }
+
+    fn with_hdmi_warm_native(value: u64) -> String {
+        sample_config("").replace(
+            r#""hdmi":0}"#,
+            &format!(r#""hdmi":0,"hdmi_warm_native":{value}}}"#),
+        )
+    }
+
+    #[test]
+    fn hdmi_warm_native_is_optional_zero_or_one() {
+        check(&parse(&sample_config("")).unwrap(), main_fields()).unwrap();
+        for value in [0u64, 1] {
+            let doc = parse(&with_hdmi_warm_native(value)).unwrap();
+            check(&doc, main_fields()).unwrap();
+            let formatted = format_document(&doc).unwrap();
+            assert!(formatted.contains('\n'));
+            assert!(formatted.contains(&format!("\"hdmi_warm_native\": {value}")));
+        }
+        let err = check(&parse(&with_hdmi_warm_native(2)).unwrap(), main_fields()).unwrap_err();
+        assert!(err.text().contains("hdmi_warm_native"));
+        let bad = sample_config("").replace(r#""hdmi":0}"#, r#""hdmi":0,"hdmi_warm_native":"1"}"#);
+        let err = check(&parse(&bad).unwrap(), main_fields()).unwrap_err();
+        assert!(err.text().contains("hdmi_warm_native"));
     }
 }

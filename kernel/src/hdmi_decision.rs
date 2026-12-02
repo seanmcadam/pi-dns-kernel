@@ -148,6 +148,17 @@ pub fn warm_stop_after(path: WarmPath) -> u8 {
     }
 }
 
+/// Samples before the warm hot-plug wait stops. A native EDID read on the
+/// legacy path waits for the same three highs as re-bring-up. Key 0 keeps
+/// the one-sample legacy stop.
+pub fn warm_stop_samples(path: WarmPath, native: bool) -> u8 {
+    if native && matches!(path, WarmPath::Legacy) {
+        HPD_STABLE_SAMPLES
+    } else {
+        warm_stop_after(path)
+    }
+}
+
 /// Legacy pulses the PHY before the first sample. The other paths do not.
 pub fn warm_resets_phy(path: WarmPath) -> bool {
     matches!(path, WarmPath::Legacy)
@@ -799,6 +810,16 @@ mod handover_tests {
         assert_eq!(warm_stop_after(WarmPath::Legacy), 1);
         assert_eq!(warm_stop_after(WarmPath::Rebringup), HPD_STABLE_SAMPLES);
         assert_eq!(warm_stop_after(fw), HPD_STABLE_SAMPLES);
+        assert_eq!(warm_stop_samples(WarmPath::Legacy, false), 1);
+        assert_eq!(
+            warm_stop_samples(WarmPath::Legacy, true),
+            HPD_STABLE_SAMPLES
+        );
+        assert_eq!(
+            warm_stop_samples(WarmPath::Rebringup, true),
+            HPD_STABLE_SAMPLES
+        );
+        assert_eq!(warm_stop_samples(fw, false), HPD_STABLE_SAMPLES);
         assert!(warm_resets_phy(WarmPath::Legacy));
         assert!(!warm_resets_phy(WarmPath::Rebringup));
         assert!(!warm_resets_phy(fw));

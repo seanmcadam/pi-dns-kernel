@@ -76,6 +76,11 @@ pub struct DisplayConfig {
     /// handover when `hdmi_warm_rebringup` is 0. Pi 4 only. Omitted when
     /// the config is written at 0.
     pub hdmi_warm_fw_reprobe: u8,
+    /// `display.hdmi_warm_native`. 0 does nothing. 1 reads the EDID and
+    /// logs a native HDMI1 modeset plan after stable hot-plug on a warm
+    /// handover. The plan is not written to the hardware. Pi 4 only.
+    /// Omitted when the config is written at 0.
+    pub hdmi_warm_native: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -184,6 +189,7 @@ fn publish(config: &Config) {
         HDMI_WARM_REBRINGUP.store(config.display.hdmi_warm_rebringup, Ordering::Relaxed);
         HDMI_HPD_WAIT_MS.store(config.display.hdmi_hpd_wait_ms, Ordering::Relaxed);
         HDMI_WARM_FW_REPROBE.store(config.display.hdmi_warm_fw_reprobe, Ordering::Relaxed);
+        HDMI_WARM_NATIVE.store(config.display.hdmi_warm_native, Ordering::Relaxed);
     }
 }
 
@@ -378,6 +384,15 @@ static HDMI_WARM_FW_REPROBE: AtomicU8 = AtomicU8::new(0);
 #[cfg(feature = "board-pi4")]
 pub fn hdmi_warm_fw_reprobe() -> u8 {
     HDMI_WARM_FW_REPROBE.load(Ordering::Relaxed)
+}
+
+#[cfg(feature = "board-pi4")]
+static HDMI_WARM_NATIVE: AtomicU8 = AtomicU8::new(0);
+
+/// `display.hdmi_warm_native` from the loaded JSON. Missing means 0.
+#[cfg(feature = "board-pi4")]
+pub fn hdmi_warm_native() -> u8 {
+    HDMI_WARM_NATIVE.load(Ordering::Relaxed)
 }
 
 pub fn load_config() -> Config {
@@ -756,6 +771,7 @@ pub fn set_display(vnc: u64, port: u64, password: &str, hdmi: u64) -> Result<(),
     let hdmi_warm_rebringup = next.display.hdmi_warm_rebringup;
     let hdmi_hpd_wait_ms = next.display.hdmi_hpd_wait_ms;
     let hdmi_warm_fw_reprobe = next.display.hdmi_warm_fw_reprobe;
+    let hdmi_warm_native = next.display.hdmi_warm_native;
     next.display = DisplayConfig {
         vnc: vnc != 0,
         vnc_port: port as u16,
@@ -768,6 +784,7 @@ pub fn set_display(vnc: u64, port: u64, password: &str, hdmi: u64) -> Result<(),
         hdmi_warm_rebringup,
         hdmi_hpd_wait_ms,
         hdmi_warm_fw_reprobe,
+        hdmi_warm_native,
     };
     let text = serialize_config(&next)?;
     match crate::fs::replace_file(crate::fs::CONFIG_NAME, text.as_bytes()) {
@@ -1251,6 +1268,7 @@ fn default_config() -> Config {
             hdmi_warm_rebringup: false,
             hdmi_hpd_wait_ms: config::HDMI_HPD_WAIT_DEFAULT_MS,
             hdmi_warm_fw_reprobe: 0,
+            hdmi_warm_native: 0,
         },
         timeout_ms: 3_000,
         board_detect: crate::board_rev::DETECT_DEFAULT,
@@ -1581,6 +1599,15 @@ fn config_from_value(value: &Value) -> Result<Config, String> {
             ))
         }
     };
+    let hdmi_warm_native = match display.get("hdmi_warm_native").and_then(Value::as_u64) {
+        None | Some(0) => 0,
+        Some(1) => 1,
+        Some(_) => {
+            return Err(String::from(
+                "display.hdmi_warm_native: out of bounds (0..=1)",
+            ))
+        }
+    };
     let vnc_port = display
         .get("vnc_port")
         .and_then(Value::as_u64)
@@ -1723,6 +1750,7 @@ fn config_from_value(value: &Value) -> Result<Config, String> {
             hdmi_warm_rebringup,
             hdmi_hpd_wait_ms,
             hdmi_warm_fw_reprobe,
+            hdmi_warm_native,
         },
         timeout_ms,
         board_detect,
@@ -2107,6 +2135,12 @@ fn display_fields(config: &Config) -> Vec<(String, Value)> {
             Value::Number(u64::from(config.display.hdmi_warm_fw_reprobe)),
         ));
     }
+    if config.display.hdmi_warm_native != 0 {
+        fields.push((
+            String::from("hdmi_warm_native"),
+            Value::Number(u64::from(config.display.hdmi_warm_native)),
+        ));
+    }
     fields
 }
 
@@ -2290,5 +2324,37 @@ mod tests {
         );
         let err = config_from_text(&bad).unwrap_err();
         assert!(err.contains("hdmi_warm_fw_reprobe"));
+    }
+
+    #[test]
+    fn warm_native_defaults_to_zero_and_is_omitted() {
+        let config = default_config();
+        assert_eq!(config.display.hdmi_warm_native, 0);
+        let text = serialize_config(&config).unwrap();
+        assert!(!text.contains("hdmi_warm_native"));
+        assert!(text.contains('\n'));
+        let parsed = config_from_text(&text).unwrap();
+        assert_eq!(parsed.display.hdmi_warm_native, 0);
+
+        let zero = text.replace("\"hdmi\": 0", "\"hdmi\": 0,\n    \"hdmi_warm_native\": 0");
+        let loaded = config_from_text(&zero).unwrap();
+        assert_eq!(loaded.display.hdmi_warm_native, 0);
+        assert!(!serialize_config(&loaded)
+            .unwrap()
+            .contains("hdmi_warm_native"));
+
+        let one = text.replace("\"hdmi\": 0", "\"hdmi\": 0,\n    \"hdmi_warm_native\": 1");
+        let loaded = config_from_text(&one).unwrap();
+        assert_eq!(loaded.display.hdmi_warm_native, 1);
+        let written = serialize_config(&loaded).unwrap();
+        assert!(written.contains('\n'));
+        assert!(written.contains("\"hdmi_warm_native\": 1"));
+
+        let err = config_from_text(
+            &text.replace("\"hdmi\": 0", "\"hdmi\": 0,\n    \"hdmi_warm_native\": 2"),
+        )
+        .unwrap_err();
+        assert!(err.contains("hdmi_warm_native"));
+        assert!(err.contains("0..=1"));
     }
 }
