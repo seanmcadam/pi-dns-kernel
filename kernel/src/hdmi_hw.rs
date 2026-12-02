@@ -43,8 +43,14 @@ mod hdmi_decision;
 #[path = "hdmi_phy.rs"]
 mod hdmi_phy;
 use hdmi_decision::{
-    decide_boot_action, hpd_on_sample, hpd_sample_due, warm_handover, BootDecision, HandoverRegs,
-    HpdTrack, HPD_COLD_POLL_MS, HPD_COLD_WAIT_MS, HPD_STABLE_SAMPLES,
+    decide_boot_action, displays_to_power, fw_mode_of, hpd_on_sample, hpd_sample_due, warm_after,
+    warm_handover, warm_path, warm_resets_phy, warm_stop_after, BootDecision, HandoverRegs,
+    HpdTrack, WarmAfter, WarmPath, FW_POWER_SETTLE_MS, HPD_COLD_POLL_MS, HPD_COLD_WAIT_MS,
+    REPROBE_LINES,
+};
+
+pub use hdmi_decision::{
+    fb_size_from_phys, release_buffer, FbSize, ReprobeView, FW_HDMI0, FW_HDMI1,
 };
 
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
@@ -647,8 +653,9 @@ fn begin_warm_reset(decision: BootDecision, pwr0: u32, pwr1: u32) -> WarmRebootS
 }
 
 /// First poll of a deferred legacy handover. Resets a stuck PHY, then the
-/// caller waits for `HDMI_HOTPLUG` without the 500 ms cap.
-fn begin_deferred_legacy() -> bool {
+/// caller waits for `HDMI_HOTPLUG` without the 500 ms cap. Also the
+/// fallback when a firmware re-probe never sees stable hot-plug.
+pub fn begin_deferred_legacy() -> bool {
     let pwr0 = read(LOW.phy0 + PHY_POWER);
     let pwr1 = read(LOW.phy1 + PHY_POWER);
     let decision = decide_boot_action(pwr0, pwr1);
@@ -752,7 +759,7 @@ fn log_post_recover_regs() {
 const RM0: u64 = 0xFEF0_0F80;
 const RM1: u64 = 0xFEF0_5F80;
 
-const DBG_SLOTS: usize = 7;
+const DBG_SLOTS: usize = 7 + REPROBE_LINES;
 const DBG_W: usize = 80;
 
 struct Dbg {
@@ -1043,9 +1050,13 @@ const ST_IDLE: u8 = 0;
 const ST_PREP: u8 = 1;
 const ST_WAIT: u8 = 2;
 const ST_DONE: u8 = 3;
+/// Mode 2 has sent display-power off and on. The allocate waits out
+/// [`FW_POWER_SETTLE_MS`] across main-loop polls.
+const ST_GAP: u8 = 4;
 
 static WARM_PHASE: AtomicU8 = AtomicU8::new(ST_IDLE);
 static WARM_REBRING: AtomicBool = AtomicBool::new(false);
+static WARM_FW: AtomicU8 = AtomicU8::new(0);
 static WARM_BUDGET: AtomicU64 = AtomicU64::new(0);
 static WARM_START: AtomicU64 = AtomicU64::new(0);
 static WARM_LAST: AtomicU64 = AtomicU64::new(0);
@@ -1055,6 +1066,23 @@ static WARM_ROSE: AtomicBool = AtomicBool::new(false);
 static LEGACY_RESET: AtomicBool = AtomicBool::new(false);
 static LEGACY_P0: AtomicBool = AtomicBool::new(false);
 static LEGACY_P1: AtomicBool = AtomicBool::new(false);
+static GAP_AT: AtomicU64 = AtomicU64::new(0);
+
+/// `SET_DISPLAY_POWER` response codes from a mode-2 cycle. `n` is 0 when
+/// that cycle did not run.
+struct FwPower {
+    n: u8,
+    id: [u32; 2],
+    off: [u32; 2],
+    on: [u32; 2],
+}
+
+static FW_POWER: spin::Mutex<FwPower> = spin::Mutex::new(FwPower {
+    n: 0,
+    id: [0; 2],
+    off: [0; 2],
+    on: [0; 2],
+});
 
 /// Result of the deferred warm-handover HPD poll.
 pub struct WarmHpdDone {
@@ -1063,13 +1091,36 @@ pub struct WarmHpdDone {
     pub timed_out: bool,
     /// The legacy path already pulsed the PHY. The 500 ms cold wait did not run.
     pub legacy_reset: bool,
+    /// 1 or 2 when this completion is the firmware re-probe. 0 otherwise.
+    pub fw_mode: u8,
 }
 
-/// Arm the post-network HPD poll. Re-bring-up samples immediately.
-/// Legacy resets the stuck PHY on the first poll, then samples, so the
-/// budget is not spent before hot-plug can be read.
-pub fn arm_warm_hpd(rebringup: bool, budget_ms: u64) {
-    WARM_REBRING.store(rebringup, Ordering::Relaxed);
+/// Display-power response codes captured before the mode-2 settle wait.
+pub struct FwPowerNote {
+    pub n: u8,
+    pub id: [u32; 2],
+    pub off: [u32; 2],
+    pub on: [u32; 2],
+}
+
+pub fn fw_power_note() -> FwPowerNote {
+    let guard = FW_POWER.lock();
+    FwPowerNote {
+        n: guard.n,
+        id: guard.id,
+        off: guard.off,
+        on: guard.on,
+    }
+}
+
+/// Arm the post-network HPD poll. Re-bring-up and a firmware re-probe
+/// sample immediately and leave the PHY alone. Legacy resets the stuck
+/// PHY on the first poll, then samples, so the budget is not spent
+/// before hot-plug can be read. `fw_mode` is ignored when `rebringup` is set.
+pub fn arm_warm_hpd(rebringup: bool, fw_mode: u8, budget_ms: u64) {
+    let path = warm_path(rebringup, fw_mode);
+    WARM_REBRING.store(matches!(path, WarmPath::Rebringup), Ordering::Relaxed);
+    WARM_FW.store(fw_mode_of(path), Ordering::Relaxed);
     WARM_BUDGET.store(budget_ms, Ordering::Relaxed);
     WARM_START.store(0, Ordering::Relaxed);
     WARM_LAST.store(0, Ordering::Relaxed);
@@ -1079,20 +1130,39 @@ pub fn arm_warm_hpd(rebringup: bool, budget_ms: u64) {
     LEGACY_RESET.store(false, Ordering::Relaxed);
     LEGACY_P0.store(false, Ordering::Relaxed);
     LEGACY_P1.store(false, Ordering::Relaxed);
-    let phase = if rebringup { ST_WAIT } else { ST_PREP };
+    GAP_AT.store(0, Ordering::Relaxed);
+    *FW_POWER.lock() = FwPower {
+        n: 0,
+        id: [0; 2],
+        off: [0; 2],
+        on: [0; 2],
+    };
+    let phase = if warm_resets_phy(path) {
+        ST_PREP
+    } else {
+        ST_WAIT
+    };
     WARM_PHASE.store(phase, Ordering::Relaxed);
 }
 
 /// True while the main loop should keep polling hot-plug.
 pub fn warm_hpd_armed() -> bool {
-    matches!(WARM_PHASE.load(Ordering::Relaxed), ST_PREP | ST_WAIT)
+    matches!(
+        WARM_PHASE.load(Ordering::Relaxed),
+        ST_PREP | ST_WAIT | ST_GAP
+    )
 }
 
 /// One step of the warm-handover HPD wait. `None` means keep polling.
-/// The first legacy call resets the PHY, then both paths sample
-/// `HDMI_HOTPLUG` at most once per 100 ms.
+/// The first legacy call resets the PHY, then samples `HDMI_HOTPLUG` at
+/// most once per 100 ms. A firmware re-probe does not reset the PHY.
+/// Mode 2, once hot-plug is stable, turns display power off and on and
+/// then waits [`FW_POWER_SETTLE_MS`] before the caller allocates.
 pub fn poll_warm_hpd(now_ms: u64) -> Option<WarmHpdDone> {
     let phase = WARM_PHASE.load(Ordering::Relaxed);
+    if phase == ST_GAP {
+        return finish_power_gap(now_ms);
+    }
     if phase == ST_PREP {
         let did = begin_deferred_legacy();
         LEGACY_RESET.store(did, Ordering::Relaxed);
@@ -1125,7 +1195,8 @@ pub fn poll_warm_hpd(now_ms: u64) -> Option<WarmHpdDone> {
     track.consecutive = WARM_CONSEC.load(Ordering::Relaxed);
     track.rose = WARM_ROSE.load(Ordering::Relaxed);
     let rebringup = WARM_REBRING.load(Ordering::Relaxed);
-    let stop_after = if rebringup { HPD_STABLE_SAMPLES } else { 1 };
+    let path = warm_path(rebringup, WARM_FW.load(Ordering::Relaxed));
+    let stop_after = warm_stop_after(path);
     let (track, view) = hpd_on_sample(
         track,
         connected,
@@ -1139,13 +1210,94 @@ pub fn poll_warm_hpd(now_ms: u64) -> Option<WarmHpdDone> {
     if !view.stop {
         return None;
     }
+    let mode = fw_mode_of(path);
+    match warm_after(path, view.stable) {
+        WarmAfter::Firmware { power_cycle: true } => {
+            cycle_display_power();
+            // Settle starts when both power tags have returned, not when
+            // the hot-plug sample was taken.
+            GAP_AT.store(crate::timer::millis(), Ordering::Relaxed);
+            WARM_PHASE.store(ST_GAP, Ordering::Relaxed);
+            None
+        }
+        WarmAfter::Firmware { power_cycle: false } | WarmAfter::LegacyFallback => {
+            WARM_PHASE.store(ST_DONE, Ordering::Relaxed);
+            Some(WarmHpdDone {
+                rebringup: false,
+                stable: view.stable,
+                timed_out: view.timed_out,
+                legacy_reset: false,
+                fw_mode: mode,
+            })
+        }
+        WarmAfter::Legacy | WarmAfter::Rebringup => {
+            WARM_PHASE.store(ST_DONE, Ordering::Relaxed);
+            Some(WarmHpdDone {
+                rebringup,
+                stable: view.stable,
+                timed_out: view.timed_out,
+                legacy_reset: LEGACY_RESET.load(Ordering::Relaxed),
+                fw_mode: 0,
+            })
+        }
+    }
+}
+
+fn finish_power_gap(now_ms: u64) -> Option<WarmHpdDone> {
+    if now_ms.saturating_sub(GAP_AT.load(Ordering::Relaxed)) < FW_POWER_SETTLE_MS {
+        return None;
+    }
     WARM_PHASE.store(ST_DONE, Ordering::Relaxed);
     Some(WarmHpdDone {
-        rebringup,
-        stable: view.stable,
-        timed_out: view.timed_out,
-        legacy_reset: LEGACY_RESET.load(Ordering::Relaxed),
+        rebringup: false,
+        stable: true,
+        timed_out: false,
+        legacy_reset: false,
+        fw_mode: WARM_FW.load(Ordering::Relaxed),
     })
+}
+
+/// `RPI_FIRMWARE_SET_DISPLAY_POWER` for each hot HDMI port. The PHY is
+/// not written. Response codes are kept for `/debug`.
+fn cycle_display_power() {
+    let hot0 = port_connected_low_or_hi(LOW.hdmi0 + HOTPLUG, HI.hdmi0 + HOTPLUG);
+    let hot1 = port_connected_low_or_hi(LOW.hdmi1 + HOTPLUG, HI.hdmi1 + HOTPLUG);
+    let targets = displays_to_power(hot0, hot1);
+    let mut note = FwPower {
+        n: targets.count,
+        id: [0; 2],
+        off: [0; 2],
+        on: [0; 2],
+    };
+    let mut i = 0;
+    while i < targets.count as usize && i < 2 {
+        let id = targets.ids[i];
+        touch_live();
+        note.id[i] = id;
+        note.off[i] = crate::fb_con::set_display_power(id, 0);
+        touch_live();
+        note.on[i] = crate::fb_con::set_display_power(id, 1);
+        i += 1;
+    }
+    *FW_POWER.lock() = note;
+}
+
+/// Copy `view` into the re-probe `/debug` slots. Each line is already
+/// at most 80 bytes. Slots past the written lines are cleared.
+pub fn note_reprobe(view: &ReprobeView) {
+    let mut lines = [[0u8; DBG_W]; REPROBE_LINES];
+    let lens = hdmi_decision::format_reprobe(view, &mut lines);
+    let mut i = 0;
+    while i < REPROBE_LINES {
+        let mut line = DbgLine::new();
+        if lens[i] != 0 {
+            if let Ok(text) = core::str::from_utf8(&lines[i][..lens[i]]) {
+                line.push(text);
+            }
+        }
+        set_dbg(7 + i, &line);
+        i += 1;
+    }
 }
 
 fn touch_live() {
@@ -1156,9 +1308,8 @@ fn touch_live() {
 /// Firmware DispmanX ids. `vc4_get_display_type` in
 /// `drivers/gpu/drm/vc4/vc4_firmware_kms.c` maps 0 to MAIN_LCD, 1 to
 /// AUX_LCD, 2 to HDMI0, and 7 to HDMI1. `vc4_crtc_mode_valid` uses the
-/// same 2 and 7.
-const FW_DISPLAY_HDMI0: u32 = 2;
-const FW_DISPLAY_HDMI1: u32 = 7;
+/// same 2 and 7. The values live in `hdmi_decision` so the power-cycle
+/// choice and this timing query cannot drift.
 
 /// Firmware display timing is in kHz (`vc4_firmware_kms.c`
 /// `vc4_fkms_get_fw_mode`, tag `RPI_FIRMWARE_GET_DISPLAY_TIMING`).
@@ -1167,7 +1318,7 @@ const FW_DISPLAY_HDMI1: u32 = 7;
 /// non-zero display. A port with no timing uses that shared rate.
 fn pixel_rates() -> PixelRates {
     let mut port = [0u64; 2];
-    let ids = [FW_DISPLAY_HDMI0, FW_DISPLAY_HDMI1];
+    let ids = [FW_HDMI0, FW_HDMI1];
     let mut i = 0;
     while i < 2 {
         if let Some(timing) = crate::fb_con::display_timing(ids[i]) {

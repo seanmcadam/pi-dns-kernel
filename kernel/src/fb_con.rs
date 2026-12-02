@@ -101,7 +101,19 @@ const TAG_SET_CLOCK_RATE: u32 = 0x0003_8002;
 /// `RPI_FIRMWARE_GET_CLOCK_MEASURED`.
 const TAG_GET_CLOCK_MEASURED: u32 = 0x0003_0047;
 /// `RPI_FIRMWARE_GET_DISPLAY_TIMING`. Value is Linux `struct set_timings`.
+/// `include/soc/bcm2835/raspberrypi-firmware.h` (`rpi-6.12.y`). The mailbox
+/// property wiki does not list this tag.
 const TAG_GET_TIMING: u32 = 0x0004_0017;
+/// Wiki "Get EDID block" (`0x00030020`). Request is the block number.
+/// Response is the block number, a status word, then 128 bytes. Status 0
+/// means that block was read.
+const TAG_GET_EDID: u32 = 0x0003_0020;
+/// `RPI_FIRMWARE_SET_DISPLAY_POWER` (`0x00048019`) in
+/// `include/soc/bcm2835/raspberrypi-firmware.h`. `vc4_fkms_display_power`
+/// (`drivers/gpu/drm/vc4/vc4_firmware_kms.c`) sends an 8-byte value:
+/// display id, then 1 for on and 0 for off. The mailbox property wiki
+/// does not list this tag.
+const TAG_SET_DISPLAY_POWER: u32 = 0x0004_8019;
 /// Clock IDs: 9 is PIXEL, 13 is HSM (register clock), 14 is PIXEL_BVB.
 /// Linux rpi-6.6.y arch/arm/boot/dts/broadcom/bcm2711-rpi.dtsi line 55:
 /// hdmi0: clocks = <&firmware_clocks 13>, <&firmware_clocks 14>, ...
@@ -1450,7 +1462,12 @@ pub fn finish_warm_hdmi() {
         crate::hdmi_hw::note_rebring(false, cfg);
         crate::hdmi_hw::note_steps(5, 5, 5, 5, 0);
     }
-    crate::hdmi_hw::arm_warm_hpd(cfg, crate::config_manager::hdmi_hpd_wait_ms());
+    let fw = if cfg {
+        0
+    } else {
+        crate::config_manager::hdmi_warm_fw_reprobe()
+    };
+    crate::hdmi_hw::arm_warm_hpd(cfg, fw, crate::config_manager::hdmi_hpd_wait_ms());
 }
 
 /// One step of a deferred warm-handover HPD wait. Returns immediately
@@ -1471,6 +1488,10 @@ pub fn poll_warm_hdmi() {
 fn finish_deferred_warm(done: crate::hdmi_hw::WarmHpdDone) {
     crate::boot::keepalive();
     crate::act::note_progress(crate::timer::millis());
+    if done.fw_mode != 0 {
+        finish_fw_reprobe(done);
+        return;
+    }
     let brought_up = if done.rebringup && done.stable {
         crate::hdmi_hw::program_warm_link()
     } else {
@@ -1509,6 +1530,131 @@ fn finish_deferred_warm(done: crate::hdmi_hw::WarmHpdDone) {
     }
     note_warm_final();
     crate::hdmi_hw::announce_warm_debug();
+}
+
+/// Firmware re-probe after stable hot-plug, or the 0.2.24 legacy path
+/// when hot-plug never stayed high. A failed allocate does not pulse the
+/// PHY: the size query below is the cold-boot read.
+fn finish_fw_reprobe(done: crate::hdmi_hw::WarmHpdDone) {
+    let installed = if done.stable {
+        let held = lock();
+        let ok = held && install_firmware_fb(done.fw_mode);
+        if ok {
+            replay();
+            paint(b"Pi 4 boot\n");
+        }
+        unlock(held);
+        ok
+    } else {
+        crate::hdmi_hw::note_reprobe(&crate::hdmi_hw::ReprobeView::skipped(done.fw_mode));
+        false
+    };
+    if installed {
+        switch_to_nc();
+        note_warm_final();
+        crate::hdmi_hw::announce_warm_debug();
+        return;
+    }
+    let warm_attempted = if done.stable {
+        false
+    } else {
+        let did = crate::hdmi_hw::begin_deferred_legacy();
+        if did {
+            crate::hdmi_hw::complete_deferred_legacy(done.timed_out);
+        }
+        did
+    };
+    let held = lock();
+    let ok = held && {
+        if warm_attempted {
+            record_regs(false);
+        }
+        finish_bring_up(warm_attempted)
+    };
+    if ok {
+        replay();
+        paint(b"Pi 4 boot\n");
+    }
+    unlock(held);
+    if ok {
+        switch_to_nc();
+    }
+    note_warm_final();
+    crate::hdmi_hw::announce_warm_debug();
+}
+
+/// Mode 1 mailbox sequence. Mode 2 has already power-cycled and waited.
+/// The allocate batch is [`allocate`], the same one a cold boot uses when
+/// a published size cannot be kept. Size comes from
+/// `GET_PHYSICAL_WIDTH_HEIGHT` when that reply is in range, otherwise
+/// the console fallback and then the last-resort size.
+fn install_firmware_fb(mode: u8) -> bool {
+    crate::boot::keepalive();
+    crate::act::note_progress(crate::timer::millis());
+    let (edid_rc, edid, edid_len) = read_edid_block0();
+    crate::boot::keepalive();
+    let (tim0, khz0) = read_display_timing(crate::hdmi_hw::FW_HDMI0);
+    crate::boot::keepalive();
+    let (tim1, khz1) = read_display_timing(crate::hdmi_hw::FW_HDMI1);
+    crate::boot::keepalive();
+    let (size_rc, size_w, size_h) = read_phys_size();
+    let size_ok = size_rc == REQ_OK;
+    let rel_rc = if crate::hdmi_hw::release_buffer(size_ok, size_w, size_h) {
+        crate::boot::keepalive();
+        Some(release_code())
+    } else {
+        None
+    };
+    crate::boot::keepalive();
+    let (fb_rc, mode_fb) = match crate::hdmi_hw::fb_size_from_phys(size_ok, size_w, size_h) {
+        crate::hdmi_hw::FbSize::Reported { width, height } => alloc_attempt(width, height),
+        crate::hdmi_hw::FbSize::Default => {
+            let (code, got) = alloc_attempt(
+                display_console::HDMI_FALLBACK_W,
+                display_console::HDMI_FALLBACK_H,
+            );
+            if got.is_some() {
+                (code, got)
+            } else {
+                crate::boot::keepalive();
+                alloc_attempt(display_console::HDMI_LAST_W, display_console::HDMI_LAST_H)
+            }
+        }
+    };
+    let power = crate::hdmi_hw::fw_power_note();
+    let mut view = crate::hdmi_hw::ReprobeView::skipped(mode);
+    view.run = true;
+    view.pwr_n = power.n;
+    view.pwr_id = power.id;
+    view.pwr_off = power.off;
+    view.pwr_on = power.on;
+    view.edid_rc = Some(edid_rc);
+    view.edid = edid;
+    view.edid_len = edid_len;
+    view.tim_rc = [Some(tim0), Some(tim1)];
+    view.tim_khz = [khz0, khz1];
+    view.size_rc = Some(size_rc);
+    view.size_w = size_w;
+    view.size_h = size_h;
+    view.rel_rc = rel_rc;
+    view.fb_rc = Some(fb_rc);
+    if let Some(ref got) = mode_fb {
+        view.fb_w = got.width;
+        view.fb_h = got.height;
+        view.pitch = got.pitch;
+        view.addr = got.pa as u32;
+    }
+    crate::hdmi_hw::note_reprobe(&view);
+    match mode_fb {
+        Some(got) => finish(got, 0),
+        None => false,
+    }
+}
+
+fn alloc_attempt(width: u32, height: u32) -> (u32, Option<Mode>) {
+    let got = allocate(width, height);
+    let code = unsafe { (*addr_of!(PROBE)).step_code };
+    (code, got)
 }
 
 fn note_warm_final() {
@@ -1683,6 +1829,104 @@ pub fn msg_blank(state: u32) -> [u32; 7] {
 /// Build RELEASE message for shutdown.
 pub fn msg_release() -> [u32; 6] {
     release_msg()
+}
+
+/// `SET_DISPLAY_POWER`. Returns the mailbox response code. 0 is a timeout.
+pub fn set_display_power(display: u32, on: u32) -> u32 {
+    let mut msg = [0u32; 8];
+    msg[0] = 32;
+    msg[2] = TAG_SET_DISPLAY_POWER;
+    msg[3] = 8;
+    msg[5] = display;
+    msg[6] = if on == 0 { 0 } else { 1 };
+    let (_ok, code, _value) = mbox_tag(&msg);
+    code
+}
+
+/// `(response code, width, height)`. Code 0 means neither alias answered.
+fn read_phys_size() -> (u32, u32, u32) {
+    let mut code = 0u32;
+    let mut width = 0u32;
+    let mut height = 0u32;
+    for alias in [true, false] {
+        let mut msg = [0u32; 8];
+        msg[0] = 32;
+        msg[2] = TAG_GET_PHYS;
+        msg[3] = 8;
+        if !exchange(&mut msg, alias) {
+            continue;
+        }
+        code = msg[1];
+        width = msg[5];
+        height = msg[6];
+        if code == REQ_OK {
+            break;
+        }
+    }
+    (code, width, height)
+}
+
+/// `(response code, clock kHz)`. Clock stays 0 when the tag fails.
+fn read_display_timing(display: u32) -> (u32, u32) {
+    let mut code = 0u32;
+    let mut khz = 0u32;
+    for alias in [true, false] {
+        let mut msg = [0u32; 15];
+        msg[0] = 60;
+        msg[2] = TAG_GET_TIMING;
+        msg[3] = 36;
+        msg[5] = display;
+        if !exchange(&mut msg, alias) {
+            continue;
+        }
+        code = msg[1];
+        if code == REQ_OK {
+            khz = msg[6];
+            break;
+        }
+    }
+    (code, khz)
+}
+
+/// Block 0 of `GET_EDID_BLOCK`. Bytes are copied only when the mailbox
+/// code is success and the status word is 0.
+fn read_edid_block0() -> (u32, [u8; 8], u8) {
+    let mut code = 0u32;
+    let mut bytes = [0u8; 8];
+    let mut n = 0u8;
+    for alias in [true, false] {
+        let mut msg = [0u32; 40];
+        msg[0] = 160;
+        msg[2] = TAG_GET_EDID;
+        msg[3] = 136;
+        msg[5] = 0;
+        if !exchange(&mut msg, alias) {
+            continue;
+        }
+        code = msg[1];
+        if code == REQ_OK && msg[6] == 0 {
+            let mut i = 0;
+            while i < 2 {
+                let word = msg[7 + i];
+                bytes[i * 4] = word as u8;
+                bytes[i * 4 + 1] = (word >> 8) as u8;
+                bytes[i * 4 + 2] = (word >> 16) as u8;
+                bytes[i * 4 + 3] = (word >> 24) as u8;
+                i += 1;
+            }
+            n = 8;
+            break;
+        }
+        if code == REQ_OK {
+            break;
+        }
+    }
+    (code, bytes, n)
+}
+
+fn release_code() -> u32 {
+    let (_ok, code, _value) = run_tag(&release_msg());
+    code
 }
 
 fn shut_step(start: u64, budget: u64, template: &[u32]) -> (bool, u32, u32) {

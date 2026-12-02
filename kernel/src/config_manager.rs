@@ -70,6 +70,12 @@ pub struct DisplayConfig {
     /// [`config::HDMI_HPD_WAIT_MIN_MS`]..=[`config::HDMI_HPD_WAIT_MAX_MS`].
     /// The default is omitted when the config is written.
     pub hdmi_hpd_wait_ms: u64,
+    /// `display.hdmi_warm_fw_reprobe`. 0 keeps the 0.2.24 warm path.
+    /// 1 asks the firmware to allocate a framebuffer after hot-plug is
+    /// stable. 2 power-cycles the display first. Applies only on a warm
+    /// handover when `hdmi_warm_rebringup` is 0. Pi 4 only. Omitted when
+    /// the config is written at 0.
+    pub hdmi_warm_fw_reprobe: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -177,6 +183,7 @@ fn publish(config: &Config) {
         HDMI_REBOOT_NOTIFY.store(config.display.hdmi_reboot_notify, Ordering::Relaxed);
         HDMI_WARM_REBRINGUP.store(config.display.hdmi_warm_rebringup, Ordering::Relaxed);
         HDMI_HPD_WAIT_MS.store(config.display.hdmi_hpd_wait_ms, Ordering::Relaxed);
+        HDMI_WARM_FW_REPROBE.store(config.display.hdmi_warm_fw_reprobe, Ordering::Relaxed);
     }
 }
 
@@ -362,6 +369,15 @@ static HDMI_HPD_WAIT_MS: AtomicU64 = AtomicU64::new(config::HDMI_HPD_WAIT_DEFAUL
 #[cfg(feature = "board-pi4")]
 pub fn hdmi_hpd_wait_ms() -> u64 {
     HDMI_HPD_WAIT_MS.load(Ordering::Relaxed)
+}
+
+#[cfg(feature = "board-pi4")]
+static HDMI_WARM_FW_REPROBE: AtomicU8 = AtomicU8::new(0);
+
+/// `display.hdmi_warm_fw_reprobe` from the loaded JSON. Missing means 0.
+#[cfg(feature = "board-pi4")]
+pub fn hdmi_warm_fw_reprobe() -> u8 {
+    HDMI_WARM_FW_REPROBE.load(Ordering::Relaxed)
 }
 
 pub fn load_config() -> Config {
@@ -739,6 +755,7 @@ pub fn set_display(vnc: u64, port: u64, password: &str, hdmi: u64) -> Result<(),
     let hdmi_reboot_notify = next.display.hdmi_reboot_notify;
     let hdmi_warm_rebringup = next.display.hdmi_warm_rebringup;
     let hdmi_hpd_wait_ms = next.display.hdmi_hpd_wait_ms;
+    let hdmi_warm_fw_reprobe = next.display.hdmi_warm_fw_reprobe;
     next.display = DisplayConfig {
         vnc: vnc != 0,
         vnc_port: port as u16,
@@ -750,6 +767,7 @@ pub fn set_display(vnc: u64, port: u64, password: &str, hdmi: u64) -> Result<(),
         hdmi_reboot_notify,
         hdmi_warm_rebringup,
         hdmi_hpd_wait_ms,
+        hdmi_warm_fw_reprobe,
     };
     let text = serialize_config(&next)?;
     match crate::fs::replace_file(crate::fs::CONFIG_NAME, text.as_bytes()) {
@@ -1232,6 +1250,7 @@ fn default_config() -> Config {
             hdmi_reboot_notify: true,
             hdmi_warm_rebringup: false,
             hdmi_hpd_wait_ms: config::HDMI_HPD_WAIT_DEFAULT_MS,
+            hdmi_warm_fw_reprobe: 0,
         },
         timeout_ms: 3_000,
         board_detect: crate::board_rev::DETECT_DEFAULT,
@@ -1552,6 +1571,16 @@ fn config_from_value(value: &Value) -> Result<Config, String> {
         None => config::HDMI_HPD_WAIT_DEFAULT_MS,
         Some(ms) => config::clamp_hdmi_hpd_wait_ms(ms),
     };
+    let hdmi_warm_fw_reprobe = match display.get("hdmi_warm_fw_reprobe").and_then(Value::as_u64) {
+        None | Some(0) => 0,
+        Some(1) => 1,
+        Some(2) => 2,
+        Some(_) => {
+            return Err(String::from(
+                "display.hdmi_warm_fw_reprobe: out of bounds (0..=2)",
+            ))
+        }
+    };
     let vnc_port = display
         .get("vnc_port")
         .and_then(Value::as_u64)
@@ -1693,6 +1722,7 @@ fn config_from_value(value: &Value) -> Result<Config, String> {
             hdmi_reboot_notify,
             hdmi_warm_rebringup,
             hdmi_hpd_wait_ms,
+            hdmi_warm_fw_reprobe,
         },
         timeout_ms,
         board_detect,
@@ -2071,6 +2101,12 @@ fn display_fields(config: &Config) -> Vec<(String, Value)> {
             Value::Number(config.display.hdmi_hpd_wait_ms),
         ));
     }
+    if config.display.hdmi_warm_fw_reprobe != 0 {
+        fields.push((
+            String::from("hdmi_warm_fw_reprobe"),
+            Value::Number(u64::from(config.display.hdmi_warm_fw_reprobe)),
+        ));
+    }
     fields
 }
 
@@ -2205,5 +2241,54 @@ mod tests {
         );
         let err = config_from_text(&bad).unwrap_err();
         assert!(err.contains("hdmi_hpd_wait_ms"));
+    }
+
+    fn with_fw_reprobe(text: &str, mode: u64) -> String {
+        text.replace(
+            "\"hdmi\": 0",
+            &alloc::format!("\"hdmi\": 0,\n    \"hdmi_warm_fw_reprobe\": {mode}"),
+        )
+    }
+
+    #[test]
+    fn fw_reprobe_defaults_rejects_omits_and_round_trips() {
+        let config = default_config();
+        assert_eq!(config.display.hdmi_warm_fw_reprobe, 0);
+        let text = serialize_config(&config).unwrap();
+        assert!(!text.contains("hdmi_warm_fw_reprobe"));
+        assert!(text.contains('\n'));
+        let parsed = config_from_text(&text).unwrap();
+        assert_eq!(parsed.display.hdmi_warm_fw_reprobe, 0);
+
+        let zero = config_from_text(&with_fw_reprobe(&text, 0)).unwrap();
+        assert_eq!(zero.display.hdmi_warm_fw_reprobe, 0);
+        assert!(!serialize_config(&zero)
+            .unwrap()
+            .contains("hdmi_warm_fw_reprobe"));
+
+        for mode in [1u8, 2] {
+            let loaded = config_from_text(&with_fw_reprobe(&text, u64::from(mode))).unwrap();
+            assert_eq!(loaded.display.hdmi_warm_fw_reprobe, mode);
+            let written = serialize_config(&loaded).unwrap();
+            assert!(written.contains('\n'));
+            assert!(written.contains(&alloc::format!("\"hdmi_warm_fw_reprobe\": {mode}")));
+            assert_eq!(
+                config_from_text(&written)
+                    .unwrap()
+                    .display
+                    .hdmi_warm_fw_reprobe,
+                mode
+            );
+        }
+
+        let err = config_from_text(&with_fw_reprobe(&text, 3)).unwrap_err();
+        assert!(err.contains("hdmi_warm_fw_reprobe"));
+        assert!(err.contains("0..=2"));
+        let bad = text.replace(
+            "\"hdmi\": 0",
+            "\"hdmi\": 0,\n    \"hdmi_warm_fw_reprobe\": \"1\"",
+        );
+        let err = config_from_text(&bad).unwrap_err();
+        assert!(err.contains("hdmi_warm_fw_reprobe"));
     }
 }

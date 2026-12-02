@@ -505,6 +505,14 @@ const DISPLAY_FIELDS: &[Field] = &[
             max: u64::MAX,
         },
     },
+    // 0 keeps the 0.2.24 warm path. 1 asks the firmware to allocate a
+    // framebuffer after hot-plug is stable. 2 power-cycles the display
+    // first. The kernel omits the key when it writes 0.
+    Field {
+        name: "hdmi_warm_fw_reprobe",
+        required: false,
+        kind: FieldKind::U64 { min: 0, max: 2 },
+    },
 ];
 
 const BLOCK_FIELDS: &[Field] = &[
@@ -1850,5 +1858,64 @@ mod tests {
         assert!(formatted.starts_with("{\n"));
         assert!(formatted.contains("\"hdmi_hpd_wait_ms\": 500"));
         assert_eq!(parse(&formatted).unwrap(), present);
+    }
+
+    fn with_hdmi_warm_fw_reprobe(value: u64) -> String {
+        let base = sample_config("");
+        base.replace(
+            r#""display":{"vnc":0,"vnc_port":5900,"vnc_password":"","hdmi":0}"#,
+            &alloc::format!(
+                r#""display":{{"vnc":0,"vnc_port":5900,"vnc_password":"","hdmi":0,"hdmi_warm_fw_reprobe":{value}}}"#
+            ),
+        )
+    }
+
+    #[test]
+    fn hdmi_warm_fw_reprobe_is_optional_zero_one_or_two() {
+        let missing = parse(&sample_config("")).unwrap();
+        check(&missing, main_fields()).unwrap();
+        assert!(missing
+            .get("display")
+            .unwrap()
+            .get("hdmi_warm_fw_reprobe")
+            .is_none());
+        check(
+            &parse(&with_hdmi_warm_fw_reprobe(0)).unwrap(),
+            main_fields(),
+        )
+        .unwrap();
+        check(
+            &parse(&with_hdmi_warm_fw_reprobe(1)).unwrap(),
+            main_fields(),
+        )
+        .unwrap();
+        check(
+            &parse(&with_hdmi_warm_fw_reprobe(2)).unwrap(),
+            main_fields(),
+        )
+        .unwrap();
+        let err = check(
+            &parse(&with_hdmi_warm_fw_reprobe(3)).unwrap(),
+            main_fields(),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("out of bounds"));
+        assert!(err.text().contains("hdmi_warm_fw_reprobe"));
+        let bad =
+            sample_config("").replace(r#""hdmi":0}"#, r#""hdmi":0,"hdmi_warm_fw_reprobe":"1"}"#);
+        let err = check(&parse(&bad).unwrap(), main_fields()).unwrap_err();
+        assert!(err.text().contains("hdmi_warm_fw_reprobe"));
+        assert!(err.text().contains("expected integer"));
+
+        let present = parse(&with_hdmi_warm_fw_reprobe(2)).unwrap();
+        let formatted = format_document(&present).unwrap();
+        assert!(formatted.starts_with("{\n"));
+        assert!(formatted.contains("\"hdmi_warm_fw_reprobe\": 2"));
+        assert_eq!(parse(&formatted).unwrap(), present);
+        let zero = parse(&with_hdmi_warm_fw_reprobe(0)).unwrap();
+        let zero_text = format_document(&zero).unwrap();
+        assert!(zero_text.contains('\n'));
+        assert!(zero_text.contains("\"hdmi_warm_fw_reprobe\": 0"));
+        assert_eq!(parse(&zero_text).unwrap(), zero);
     }
 }
