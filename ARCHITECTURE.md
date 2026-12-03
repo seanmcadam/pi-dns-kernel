@@ -296,4 +296,6 @@ Host tests are `RUSTFLAGS="-D warnings" cargo test --lib`. That does not compile
 
 `scripts/test-integration.sh` builds the virt image, boots QEMU virt (`-M virt,gic-version=2 -cpu cortex-a72 -smp 4`), and checks DNS, HTTP, DHCP, FAT, telnet, VNC, firmware staging, faults, SMP, and load. It then builds the Pi 4 and Pi 5 images, checks the link addresses, and runs the raspi4b smoke test when that machine exists. The first QEMU boot is capped at 240 seconds. Do not edit the script while a run is in progress.
 
+With no arguments this is the full suite, in the same order, which is what CI runs. Arguments select tests by number (`57`, `12 13`, `12-14`, `64,67`) or by group (`block`, `firmware`, `hdmi`). `./scripts/test-integration.sh --list` prints the numbers, the groups, and the guests that are shared. The first QEMU guest is still booted when any test that shares it is selected. A later test that boots its own guest does so only when that test is selected.
+
 `scripts/run-qemu.sh` is the interactive virt boot. `scripts/fetch-pi4-boot.sh` stages the pinned firmware next to `config.txt`. `scripts/install-qemu-10.sh` installs the QEMU used by the raspi4b stage.
