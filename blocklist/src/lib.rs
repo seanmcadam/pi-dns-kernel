@@ -8,7 +8,18 @@
 
 #![cfg_attr(not(test), no_std)]
 
+extern crate alloc;
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
 pub const URL_MAX: usize = 8;
+/// Lists named in `BLOCK.JSN`. Status rows stay at [`URL_MAX`].
+/// The same number as `config::BLOCK_LIST_MAX`: a few dozen subscriptions.
+pub const LIST_CAP: usize = 64;
+/// Bytes of the blocker's config handoff. One syscall buffer is 2 KiB.
+/// A full list set is larger than that, so the read is offset and length.
+pub const HANDOFF_MAX: usize = 24 * 1024;
 pub const URL_LEN_MAX: usize = 160;
 /// One downloaded list. Larger bodies are refused and the old file is kept.
 pub const LIST_MAX_BYTES: usize = 4 * 1024 * 1024;
@@ -777,6 +788,113 @@ pub fn cert_name(cert: &[u8], subject: bool) -> Option<&[u8]> {
     Some(&rest[..rest.len() - next.len()])
 }
 
+/// One list in the text the kernel hands to `block-el0`.
+pub struct HandoffList {
+    pub url: String,
+    pub enabled: bool,
+}
+
+/// Line protocol for syscall `block` op 5. Not the JSON file.
+pub struct Handoff {
+    pub enabled: bool,
+    pub epoch: u64,
+    pub refresh: i64,
+    pub lists: Vec<HandoffList>,
+    pub allow: Vec<String>,
+}
+
+/// `enabled`, `epoch`, `refresh`, then `url <0|1> <url>` and `allow <name>`.
+/// URLs cannot contain spaces. Disabled lists are included so the blocker
+/// can skip them.
+pub fn encode_handoff(
+    enabled: bool,
+    epoch: u64,
+    refresh: u64,
+    lists: &[(&str, bool)],
+    allow: &[&str],
+) -> String {
+    let mut out = String::new();
+    out.push_str(if enabled {
+        "enabled 1\n"
+    } else {
+        "enabled 0\n"
+    });
+    out.push_str("epoch ");
+    push_u64(&mut out, epoch);
+    out.push('\n');
+    out.push_str("refresh ");
+    push_u64(&mut out, refresh);
+    out.push('\n');
+    for (url, on) in lists {
+        out.push_str(if *on { "url 1 " } else { "url 0 " });
+        out.push_str(url);
+        out.push('\n');
+    }
+    for name in allow {
+        out.push_str("allow ");
+        out.push_str(name);
+        out.push('\n');
+    }
+    out
+}
+
+/// Parse [`encode_handoff`]. A short buffer that ends mid-line drops that
+/// line. Callers that pass an offset reassemble the whole text first.
+pub fn decode_handoff(text: &str) -> Handoff {
+    let mut out = Handoff {
+        enabled: false,
+        epoch: 0,
+        refresh: 86_400,
+        lists: Vec::new(),
+        allow: Vec::new(),
+    };
+    for line in text.split('\n') {
+        if let Some(rest) = line.strip_prefix("enabled ") {
+            out.enabled = rest.trim() == "1";
+        } else if let Some(rest) = line.strip_prefix("epoch ") {
+            out.epoch = rest.trim().parse().unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("refresh ") {
+            out.refresh = rest.trim().parse().unwrap_or(86_400);
+        } else if let Some(rest) = line.strip_prefix("url ") {
+            let Some((flag, url)) = rest.trim().split_once(' ') else {
+                continue;
+            };
+            if url.is_empty() {
+                continue;
+            }
+            let enabled = match flag {
+                "1" => true,
+                "0" => false,
+                _ => continue,
+            };
+            out.lists.push(HandoffList {
+                url: String::from(url),
+                enabled,
+            });
+        } else if let Some(rest) = line.strip_prefix("allow ") {
+            let name = rest.trim();
+            if !name.is_empty() {
+                out.allow.push(String::from(name));
+            }
+        }
+    }
+    out
+}
+
+fn push_u64(out: &mut String, mut value: u64) {
+    let mut buf = [0u8; 20];
+    let mut index = 20;
+    loop {
+        index -= 1;
+        buf[index] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    out.push_str(core::str::from_utf8(&buf[index..]).unwrap_or("0"));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1145,5 +1263,59 @@ not a domain line
             assert_eq!(subject, issuer);
             assert!(subject.len() > 8);
         }
+    }
+
+    /// The old handoff copied into a 2048-byte buffer and stopped. A list
+    /// past that point never reached the blocker.
+    #[test]
+    fn handoff_past_two_kib_survives_a_chunked_read() {
+        let mut urls = std::vec::Vec::new();
+        let mut i = 0;
+        while i < 48 {
+            let mut url = format!("https://cdn.example/lists/{i:02}/");
+            while url.len() < 120 {
+                url.push('x');
+            }
+            urls.push(url);
+            i += 1;
+        }
+        let mut lists = std::vec::Vec::new();
+        for (index, url) in urls.iter().enumerate() {
+            lists.push((url.as_str(), index != 7));
+        }
+        let text = encode_handoff(true, 4, 86_400, &lists, &["plain.example", "ok.example"]);
+        assert!(text.len() > 2048, "len {}", text.len());
+        let last = urls.last().unwrap();
+        assert!(text.rfind(last.as_str()).unwrap() >= 2048);
+        let cut = decode_handoff(std::str::from_utf8(&text.as_bytes()[..2048]).unwrap());
+        assert!(cut.lists.len() < lists.len());
+        assert!(cut.lists.iter().all(|list| list.url != *last));
+        let mut joined = String::new();
+        let bytes = text.as_bytes();
+        let mut off = 0;
+        while off < bytes.len() {
+            let end = (off + 1024).min(bytes.len());
+            joined.push_str(std::str::from_utf8(&bytes[off..end]).unwrap());
+            off = end;
+        }
+        assert_eq!(joined, text);
+        let full = decode_handoff(&joined);
+        assert!(full.enabled);
+        assert_eq!(full.epoch, 4);
+        assert_eq!(full.refresh, 86_400);
+        assert_eq!(full.lists.len(), 48);
+        assert_eq!(full.lists.last().unwrap().url, *last);
+        assert!(full.lists.last().unwrap().enabled);
+        assert!(!full.lists[7].enabled);
+        assert_eq!(full.lists[7].url, urls[7]);
+        let active: std::vec::Vec<&str> = full
+            .lists
+            .iter()
+            .filter(|list| list.enabled)
+            .map(|list| list.url.as_str())
+            .collect();
+        assert_eq!(active.len(), 47);
+        assert!(!active.contains(&urls[7].as_str()));
+        assert_eq!(full.allow, ["plain.example", "ok.example"]);
     }
 }

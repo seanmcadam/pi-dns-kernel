@@ -2,9 +2,10 @@
 //!
 //! The board supplies the block device: virtio-blk on QEMU virt, EMMC on
 //! the Pi 4 image. `CONFIG.JSN` is the main config. A leftover `CONFIG.TXT`
-//! is migrated once. `LOG.JSN` is the log service config. `LOG.TXT` is the
-//! active log; when it reaches the configured size it is renamed to
-//! `LOG1.TXT`, and older archives shift up to `LOG16.TXT`.
+//! is migrated once. `BLOCK.JSN` is the block-list config. `LOG.JSN` is the
+//! log service config. `LOG.TXT` is the active log; when it reaches the
+//! configured size it is renamed to `LOG1.TXT`, and older archives shift
+//! up to `LOG16.TXT`.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -15,6 +16,7 @@ use crate::board::DiskDev;
 
 pub const CONFIG_NAME: &str = "CONFIG.JSN";
 pub const LEGACY_CONFIG: &str = "CONFIG.TXT";
+pub const BLOCK_CONFIG_NAME: &str = "BLOCK.JSN";
 pub const LOG_CONFIG_NAME: &str = "LOG.JSN";
 pub const LOG_NAME: &str = "LOG.TXT";
 
@@ -171,8 +173,11 @@ pub fn replace_file(name: &str, data: &[u8]) -> Result<(), FsError> {
         detail: String::from("unsupported name"),
     })?;
     write_file(tmp, data)?;
-    let _ = delete_file(old);
+    // Drop the spare name only when the live file is about to take it.
+    // If `BLOCK.JSN` is missing, `BLK.OLD` is the recoverable copy and
+    // must survive a save that has not installed the new file yet.
     if file_exists(name)? {
+        let _ = delete_file(old);
         rename_file(name, old)?;
     }
     match rename_file(tmp, name) {
@@ -564,6 +569,7 @@ fn scratch(name: &str) -> Option<(&'static str, &'static str)> {
     match name {
         CONFIG_NAME => Some(("CFG.TMP", "CFG.OLD")),
         LOG_CONFIG_NAME => Some(("LOGC.TMP", "LOGC.OLD")),
+        BLOCK_CONFIG_NAME => Some(("BLK.TMP", "BLK.OLD")),
         _ => None,
     }
 }
@@ -572,14 +578,26 @@ fn read_file(name: &str) -> Result<Vec<u8>, FsError> {
     with_file(name, Mode::ReadOnly, |mgr, file| {
         let mut out = Vec::new();
         let mut buf = [0u8; 512];
+        // Other text files stay at 16 KiB. `BLOCK.JSN` and the spare copy
+        // left by a replace are pretty-printed and can hold dozens of lists.
+        let cap = if name == BLOCK_CONFIG_NAME || name == "BLK.OLD" || name == "BLK.TMP" {
+            config::BLOCK_DOC_MAX
+        } else {
+            16384
+        };
         loop {
             let n = mgr
                 .read(file, &mut buf)
                 .map_err(|err| fs_err("read", err))?;
-            if n == 0 || out.len() >= 16384 {
+            if n == 0 || out.len() >= cap {
                 break;
             }
-            out.extend_from_slice(&buf[..n]);
+            let room = cap - out.len();
+            let take = n.min(room);
+            out.extend_from_slice(&buf[..take]);
+            if take < n {
+                break;
+            }
         }
         Ok(out)
     })

@@ -176,7 +176,7 @@ pub fn call(op: u64, args: [u64; 5]) -> i64 {
         2 => commit(),
         3 => lookup_user(args[0], args[1]),
         4 => write_stats(args[0], args[1]),
-        5 => write_config(args[0], args[1]),
+        5 => write_config(args[0], args[1], args[2]),
         6 => note_url(args[0], args[1]),
         7 => read_file(args[0], args[1], args[2], args[3], args[4]),
         8 => write_file(args[0], args[1], args[2], args[3], args[4]),
@@ -372,12 +372,19 @@ fn fill_stats(out: &mut [u8]) -> usize {
     n
 }
 
-fn write_config(ptr: u64, cap: u64) -> i64 {
+/// `offset` is how far into the handoff the caller already has. A 2 KiB
+/// buffer is not the whole document: the caller loops until a short read.
+fn write_config(ptr: u64, cap: u64, offset: u64) -> i64 {
     let text = match crate::config_manager::block_text() {
         Ok(text) => text,
         Err(_) => return -5,
     };
-    copy_out(ptr, cap, text.as_bytes())
+    let bytes = text.as_bytes();
+    let start = offset as usize;
+    if start >= bytes.len() {
+        return 0;
+    }
+    copy_out(ptr, cap, &bytes[start..])
 }
 
 fn note_url(ptr: u64, len: u64) -> i64 {

@@ -53,7 +53,7 @@ if grep -q "DNS Server ready" qemu/boot-output.txt && \
    grep -q "MMU and caches enabled" qemu/boot-output.txt && \
    grep -q "Entered at EL1" qemu/boot-output.txt && \
    grep -q "Running at EL1" qemu/boot-output.txt && \
-   grep -q "version 0.2.30" qemu/boot-output.txt && \
+   grep -q "version 0.3.31" qemu/boot-output.txt && \
    grep -q "boot unknown" qemu/boot-output.txt; then
     echo "✓ Kernel booted successfully"
     TESTS_PASSED=$((TESTS_PASSED + 1))
@@ -155,7 +155,7 @@ echo "Test 5: HTTP GET /status"
 if command -v curl &> /dev/null; then
     if timeout 5 curl -s -u admin:admin http://127.0.0.1:${HTTP_HOST_PORT}/status > qemu/http-status.txt 2>&1; then
         RESULT=$(cat qemu/http-status.txt)
-        if echo "$RESULT" | grep -q '"status":"running"' && echo "$RESULT" | grep -q '"version":"0.2.30"'; then
+        if echo "$RESULT" | grep -q '"status":"running"' && echo "$RESULT" | grep -q '"version":"0.3.31"'; then
             echo "✓ HTTP request successful, server is running"
             TESTS_PASSED=$((TESTS_PASSED + 1))
         else
@@ -328,7 +328,7 @@ if html.lstrip().startswith("{"):
 if forced.get("status") != "running" or plain.get("status") != "running":
     print("json", forced.get("status"), plain.get("status"))
     sys.exit(1)
-if forced.get("version") != plain.get("version") or "0.2.30" not in html:
+if forced.get("version") != plain.get("version") or "0.3.31" not in html:
     print("version", forced.get("version"), plain.get("version"))
     sys.exit(1)
 if "<pre>" not in dns_page or "&quot;upstreams&quot;: [" not in dns_page:
@@ -2709,12 +2709,12 @@ def uptime():
     return json.loads(page)
 
 status, home, _ = req("GET", "/")
-if status != 200 or b'href="/firmware"' not in home or b"0.2.30" not in home:
+if status != 200 or b'href="/firmware"' not in home or b"0.3.31" not in home:
     fail("home missing firmware link %s" % home[:300])
 status, page, _ = req("GET", "/firmware")
 if status != 200 or b"Firmware update" not in page or b"FWTEST.BIN" not in page:
     fail("firmware page %s %s" % (status, page[:300]))
-if b"tryboot flag: no" not in page or b"confirm('Reboot this machine?')" not in page or b"0.2.30" not in page or b"Promote" not in page or b"Rollback" not in page:
+if b"tryboot flag: no" not in page or b"confirm('Reboot this machine?')" not in page or b"0.3.31" not in page or b"Promote" not in page or b"Rollback" not in page:
     fail("firmware page flags %s" % page[:400])
 status, _, _ = req("GET", "/firmware", auth=False)
 if status != 401:
@@ -2730,7 +2730,7 @@ doc = uptime()
 for key in ("version", "fw_staged", "fw_bytes", "fw_backup", "fw_tryboot", "fw_tryboot_hw", "fw_tryboot_file", "fw_temp", "fw_sha256", "fw_result", "fw_phase", "fw_progress", "fw_total", "fw_booted", "fw_boot_sha256", "fw_bak"):
     if key not in doc:
         fail("status missing %s" % key)
-if doc["fw_backup"] != 1 or doc["fw_tryboot_hw"] != 0 or doc["fw_tryboot"] != 0 or doc["fw_tryboot_file"] != 0 or doc["fw_staged"] != 0 or doc["version"] != "0.2.30" or doc["fw_booted"] != "unknown":
+if doc["fw_backup"] != 1 or doc["fw_tryboot_hw"] != 0 or doc["fw_tryboot"] != 0 or doc["fw_tryboot_file"] != 0 or doc["fw_staged"] != 0 or doc["version"] != "0.3.31" or doc["fw_booted"] != "unknown":
     fail("initial firmware status %s" % doc)
 if doc.get("fs_mounted") != 1 or doc.get("sd_state") != "virtio" or doc.get("sd_blocks", 0) < 1 or doc.get("sd_error") != "" or doc.get("sd_mode") != "none" or doc.get("sd_clock_hz") != 0:
     fail("sd status %s" % {k: doc.get(k) for k in ("sd_state", "sd_error", "sd_blocks", "fs_mounted", "sd_mode", "sd_clock_hz")})
@@ -2977,12 +2977,12 @@ while time.time() < deadline:
         serial = open(serial_path, "rb").read()
         if b"power: reboot" not in serial or b"power: psci reset" not in serial:
             fail("firmware reboot did not log the reset")
-        if doc.get("fw_booted") != "unknown" or doc.get("fw_result") == "reboot requested" or doc.get("version") != "0.2.30":
+        if doc.get("fw_booted") != "unknown" or doc.get("fw_result") == "reboot requested" or doc.get("version") != "0.3.31":
             fail("boot report %s" % {k: doc.get(k) for k in ("fw_booted", "fw_result", "version")})
         if doc.get("fw_result") != "normal boot":
             fail("stale reboot result %s" % doc.get("fw_result"))
         serial_now = open(serial_path, "rb").read()
-        if b"version 0.2.30" not in serial_now or b"boot unknown" not in serial_now:
+        if b"version 0.3.31" not in serial_now or b"boot unknown" not in serial_now:
             fail("boot log missing version")
         print("reboot", before, doc["uptime"], "banners", old_n, new_n)
         break
@@ -4674,30 +4674,6 @@ raw = subprocess.check_output(
     stderr=subprocess.DEVNULL,
 )
 original = json.loads(raw)
-stored = json.loads(raw)
-stored.pop("block", None)
-subprocess.check_output(
-    ["curl", "-sf", "-u", "admin:admin", "--max-time", "5",
-     "-H", "Content-Type: application/json",
-     "--data-binary", json.dumps(stored),
-     "http://127.0.0.1:%s/config/file/config" % http],
-    stderr=subprocess.DEVNULL,
-)
-cleared = None
-ads = ""
-for _ in range(20):
-    cleared = status()
-    ads = dig("ads.example")
-    urls = (cleared or {}).get("block_urls") or []
-    if cleared and urls == [] and cleared.get("block_domains") == 0 and ads != "0.0.0.0":
-        break
-    time.sleep(0.5)
-else:
-    print("cleared", None if cleared is None else cleared.get("block_urls"), ads)
-    sys.exit(1)
-if dig("test.local") != "192.168.1.100":
-    print("local after clear", dig("test.local"))
-    sys.exit(1)
 
 def post_config(doc):
     subprocess.check_output(
@@ -4723,6 +4699,8 @@ def wait_lists(present):
 # A new URL each cycle forces a new download. Parked sockets are reused,
 # so the heap after the later cycles stays with the first one.
 base_url = original["block"]["urls"][0]
+blank = json.loads(json.dumps(original))
+blank["block"]["urls"] = []
 used = []
 for cycle in range(3):
     again = json.loads(json.dumps(original))
@@ -4731,7 +4709,7 @@ for cycle in range(3):
     if wait_lists(True) is None:
         print("reload", cycle)
         sys.exit(1)
-    post_config(stored)
+    post_config(blank)
     snap = wait_lists(False)
     if snap is None:
         print("reclear", cycle)
@@ -4742,6 +4720,28 @@ for cycle in range(3):
         sys.exit(1)
 if used[-1] > used[0] + 20480:
     print("heap grew", used)
+    sys.exit(1)
+post_config(original)
+if wait_lists(True) is None:
+    print("restore before unrelated save")
+    sys.exit(1)
+unrelated = json.loads(json.dumps(original))
+unrelated.pop("block", None)
+post_config(unrelated)
+held_block = None
+ads = ""
+for _ in range(8):
+    held_block = status()
+    ads = dig("ads.example")
+    urls = (held_block or {}).get("block_urls") or []
+    if held_block and held_block.get("block_domains", 0) >= 2 and urls and ads == "0.0.0.0":
+        break
+    time.sleep(0.05)
+else:
+    print("unrelated save cleared lists", None if held_block is None else held_block.get("block_domains"), ads)
+    sys.exit(1)
+if dig("test.local") != "192.168.1.100":
+    print("local after unrelated save", dig("test.local"))
     sys.exit(1)
 print("blocked", doc.get("block_domains"), "mtime", listed[0].get("mtime"), "allow", plain, "crash", listed_crash.decode().strip(), "heap", used)
 sys.exit(0)
@@ -5045,6 +5045,390 @@ if [ "$AFTER_SAFE" = "0" ]; then
     TESTS_PASSED=$((TESTS_PASSED + 1))
 else
     echo "✗ Safe mode not cleared: was $INITIAL_SAFE, now $AFTER_SAFE"
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
+
+echo ""
+echo "Test 69: BLOCK.JSN migrates once and then wins"
+rm -f qemu/blockcfg-disk.img qemu/blockcfg-a.txt qemu/blockcfg-b.txt
+dd if=/dev/zero of=qemu/blockcfg-disk.img bs=1M count=64 status=none
+sfdisk --quiet qemu/blockcfg-disk.img <<'EOF'
+label: dos
+start=2048, type=c
+EOF
+mkfs.vfat -F 32 -n PI4DNS --offset 2048 qemu/blockcfg-disk.img >/dev/null
+BLOCKCFG_OFF=$((2048 * 512))
+cat > /tmp/blockcfg-config.json <<'EOF'
+{"version":1,"network":{"mode":"dhcp","ip":"10.0.2.15","netmask":"255.255.255.0","gateway":"10.0.2.2","timeout_ms":3000},"dns":{"cache_size":1024,"cache_reap_interval_secs":5,"upstreams":["8.8.8.8"],"blocklist":[],"records":[]},"http":{"port":80,"username":"admin","password":"admin"},"display":{"vnc":0,"vnc_port":5900,"vnc_password":"","hdmi":0},"block":{"enabled":1,"refresh_secs":86400,"urls":["https://example.com/hosts.txt","https://example.com/b.txt"],"allow":["ads.example"]}}
+EOF
+mcopy -i qemu/blockcfg-disk.img@@${BLOCKCFG_OFF} /tmp/blockcfg-config.json ::CONFIG.JSN
+timeout 40 qemu-system-aarch64 \
+    -M virt,gic-version=2 -cpu cortex-a72 -smp 4 -m 512M \
+    -kernel boot/kernel8.img \
+    -serial file:qemu/blockcfg-a.txt \
+    -display none -monitor none -nographic \
+    -netdev user,id=net0 \
+    -device virtio-net-device,netdev=net0 \
+    -drive file=qemu/blockcfg-disk.img,if=none,format=raw,id=hd0,cache=writethrough \
+    -device virtio-blk-device,drive=hd0 \
+    >/tmp/qemu-blockcfg-a.txt 2>&1 &
+BLOCKCFG_PID=$!
+saw=0
+for _ in $(seq 1 20); do
+    if grep -q "Migrated CONFIG.JSN block to BLOCK.JSN" qemu/blockcfg-a.txt 2>/dev/null; then
+        saw=1
+        break
+    fi
+    sleep 1
+done
+sleep 1
+kill $BLOCKCFG_PID 2>/dev/null || true
+wait $BLOCKCFG_PID 2>/dev/null || true
+BLOCKCFG_OK=1
+if [ "$saw" -ne 1 ]; then
+    echo "✗ BLOCK.JSN migration was not logged"
+    BLOCKCFG_OK=0
+fi
+rm -f /tmp/blockcfg-config-out.json /tmp/blockcfg-block.json
+if ! mcopy -i qemu/blockcfg-disk.img@@${BLOCKCFG_OFF} ::CONFIG.JSN /tmp/blockcfg-config-out.json; then
+    echo "✗ CONFIG.JSN missing after migration"
+    BLOCKCFG_OK=0
+fi
+if ! mcopy -i qemu/blockcfg-disk.img@@${BLOCKCFG_OFF} ::BLOCK.JSN /tmp/blockcfg-block.json; then
+    echo "✗ BLOCK.JSN was not created"
+    BLOCKCFG_OK=0
+fi
+if [ "$BLOCKCFG_OK" -eq 1 ] && ! python3 - <<'PY'
+import json, pathlib, sys
+orig = pathlib.Path("/tmp/blockcfg-config.json").read_bytes()
+got = pathlib.Path("/tmp/blockcfg-config-out.json").read_bytes()
+if got != orig:
+    print("CONFIG.JSN changed", got[:180])
+    sys.exit(1)
+text = pathlib.Path("/tmp/blockcfg-block.json").read_text()
+if not text.startswith("{\n") or "\n" not in text[2:]:
+    print("not pretty", text[:120])
+    sys.exit(1)
+doc = json.loads(text)
+if doc.get("version") != 2 or doc.get("enabled") != 1 or doc.get("refresh_secs") != 86400:
+    print("header", doc)
+    sys.exit(1)
+lists = doc.get("lists") or []
+if len(lists) != 2:
+    print("lists", lists)
+    sys.exit(1)
+if lists[0].get("url") != "https://example.com/hosts.txt" or lists[0].get("note") != "" or lists[0].get("enabled") != 1:
+    print("list0", lists[0])
+    sys.exit(1)
+if lists[1].get("url") != "https://example.com/b.txt" or lists[1].get("note") != "" or lists[1].get("enabled") != 1:
+    print("list1", lists[1])
+    sys.exit(1)
+if doc.get("allow") != ["ads.example"]:
+    print("allow", doc.get("allow"))
+    sys.exit(1)
+if '"urls"' in text:
+    print("v2 file still has urls")
+    sys.exit(1)
+PY
+then
+    echo "✗ migrated BLOCK.JSN did not match the old block section"
+    BLOCKCFG_OK=0
+fi
+if [ "$BLOCKCFG_OK" -eq 1 ]; then
+    python3 - <<'PY'
+import json, pathlib
+doc = json.loads(pathlib.Path("/tmp/blockcfg-block.json").read_text())
+doc["lists"][0]["note"] = 'kept "quote" \\ path'
+doc["lists"][1]["enabled"] = 0
+doc["lists"][1]["note"] = 'off "list"'
+for i in range(8):
+    doc["lists"].append({
+        "url": "https://example.com/extra%d.txt" % i,
+        "note": "n%d" % i,
+        "enabled": 1,
+    })
+doc["enabled"] = 1
+doc["refresh_secs"] = 7200
+doc["allow"] = ["ads.example"]
+pathlib.Path("/tmp/blockcfg-block-edit.json").write_text(json.dumps(doc, indent=2) + "\n")
+cfg = json.loads(pathlib.Path("/tmp/blockcfg-config.json").read_text())
+cfg["block"]["enabled"] = 0
+cfg["block"]["refresh_secs"] = 3600
+cfg["block"]["allow"] = ["stale.example"]
+cfg["block"]["urls"] = [
+    "https://example.com/hosts.txt",
+    "https://example.com/extra0.txt",
+    "https://example.com/extra1.txt",
+    "https://example.com/extra2.txt",
+    "https://example.com/extra3.txt",
+    "https://example.com/extra4.txt",
+    "https://example.com/extra5.txt",
+    "https://example.com/extra6.txt",
+]
+pathlib.Path("/tmp/blockcfg-config-edit.json").write_text(json.dumps(cfg) + "\n")
+PY
+    mcopy -o -i qemu/blockcfg-disk.img@@${BLOCKCFG_OFF} /tmp/blockcfg-block-edit.json ::BLOCK.JSN
+    mcopy -o -i qemu/blockcfg-disk.img@@${BLOCKCFG_OFF} /tmp/blockcfg-config-edit.json ::CONFIG.JSN
+    timeout 40 qemu-system-aarch64 \
+        -M virt,gic-version=2 -cpu cortex-a72 -smp 4 -m 512M \
+        -kernel boot/kernel8.img \
+        -serial file:qemu/blockcfg-b.txt \
+        -display none -monitor none -nographic \
+        -netdev user,id=net0,hostfwd=tcp::18091-:80 \
+        -device virtio-net-device,netdev=net0 \
+        -drive file=qemu/blockcfg-disk.img,if=none,format=raw,id=hd0,cache=writethrough \
+        -device virtio-blk-device,drive=hd0 \
+        >/tmp/qemu-blockcfg-b.txt 2>&1 &
+    BLOCKCFG_PID=$!
+    ready=0
+    for _ in $(seq 1 20); do
+        if grep -q "Loaded BLOCK.JSN" qemu/blockcfg-b.txt 2>/dev/null; then
+            ready=1
+            break
+        fi
+        sleep 1
+    done
+    sleep 1
+    if [ "$ready" -ne 1 ]; then
+        echo "✗ second boot did not load BLOCK.JSN"
+        BLOCKCFG_OK=0
+    fi
+    if grep -q "Migrated CONFIG.JSN block to BLOCK.JSN" qemu/blockcfg-b.txt 2>/dev/null; then
+        echo "✗ BLOCK.JSN was migrated again"
+        BLOCKCFG_OK=0
+    fi
+    rm -f /tmp/blockcfg-config-b.json /tmp/blockcfg-block-b.json
+    mcopy -i qemu/blockcfg-disk.img@@${BLOCKCFG_OFF} ::CONFIG.JSN /tmp/blockcfg-config-b.json
+    mcopy -i qemu/blockcfg-disk.img@@${BLOCKCFG_OFF} ::BLOCK.JSN /tmp/blockcfg-block-b.json
+    http_ready=0
+    for _ in $(seq 1 20); do
+        if grep -q "HTTP server listening on port 80" qemu/blockcfg-b.txt 2>/dev/null; then
+            http_ready=1
+            break
+        fi
+        sleep 1
+    done
+    if [ "$http_ready" -ne 1 ]; then
+        echo "✗ block config guest HTTP did not listen"
+        BLOCKCFG_OK=0
+    fi
+    if [ "$BLOCKCFG_OK" -eq 1 ] && ! python3 - <<'PY'
+import json, pathlib, sys, urllib.request
+base = "http://127.0.0.1:18091"
+edited = pathlib.Path("/tmp/blockcfg-config-edit.json").read_bytes()
+got = pathlib.Path("/tmp/blockcfg-config-b.json").read_bytes()
+if got != edited:
+    print("CONFIG.JSN rewritten on boot", got[:180])
+    sys.exit(1)
+before = json.loads(pathlib.Path("/tmp/blockcfg-block-b.json").read_text())
+if before["lists"][0]["note"] != 'kept "quote" \\ path' or before["lists"][0]["enabled"] != 1:
+    print("boot note", before["lists"][0])
+    sys.exit(1)
+if before["lists"][1]["enabled"] != 0 or before["lists"][1]["note"] != 'off "list"':
+    print("boot disabled", before["lists"][1])
+    sys.exit(1)
+if before["refresh_secs"] != 7200 or before["allow"] != ["ads.example"] or before["enabled"] != 1:
+    print("boot header followed CONFIG.JSN", before["refresh_secs"], before["allow"], before["enabled"])
+    sys.exit(1)
+if len([item for item in before["lists"] if item["enabled"] == 1]) != 9:
+    print("boot enabled count", before["lists"])
+    sys.exit(1)
+auth = urllib.request.HTTPBasicAuthHandler()
+auth.add_password(realm="DNS Server", uri=base, user="admin", passwd="admin")
+opener = urllib.request.build_opener(auth)
+
+def post(doc):
+    body = json.dumps(doc).encode()
+    req = urllib.request.Request(base + "/config/file/config", data=body, method="POST")
+    req.add_header("Content-Type", "application/json")
+    try:
+        resp = opener.open(req, timeout=10)
+        raw = resp.read()
+    except Exception as err:
+        print("post", err)
+        sys.exit(1)
+    if b"applied" not in raw:
+        print("post body", raw[:180])
+        sys.exit(1)
+
+cfg = json.loads(edited)
+post_urls = [
+    "https://example.com/hosts.txt",
+    "https://example.com/extra0.txt",
+    "https://example.com/extra1.txt",
+    "https://example.com/extra2.txt",
+    "https://example.com/extra3.txt",
+    "https://example.com/extra4.txt",
+    "https://example.com/extra5.txt",
+    "https://example.com/new.txt",
+]
+changed = json.loads(edited)
+changed["block"]["enabled"] = 0
+changed["block"]["refresh_secs"] = 3600
+changed["block"]["allow"] = ["nope.example"]
+changed["block"]["urls"] = post_urls
+post(changed)
+unrelated = json.loads(edited)
+unrelated.pop("block", None)
+post(unrelated)
+PY
+    then
+        echo "✗ BLOCK.JSN save did not preserve lists the form cannot show"
+        BLOCKCFG_OK=0
+    fi
+    rm -f /tmp/blockcfg-block-merged.json
+    mcopy -i qemu/blockcfg-disk.img@@${BLOCKCFG_OFF} ::BLOCK.JSN /tmp/blockcfg-block-merged.json
+    if [ "$BLOCKCFG_OK" -eq 1 ] && ! python3 - <<'PY'
+import json, pathlib, sys
+doc = json.loads(pathlib.Path("/tmp/blockcfg-block-merged.json").read_text())
+by_url = {item["url"]: item for item in doc["lists"]}
+if doc["enabled"] != 1 or doc["refresh_secs"] != 7200 or doc["allow"] != ["ads.example"]:
+    print("header changed", doc["enabled"], doc["refresh_secs"], doc["allow"])
+    sys.exit(1)
+kept = by_url.get("https://example.com/hosts.txt")
+if not kept or kept["note"] != 'kept "quote" \\ path' or kept["enabled"] != 1:
+    print("note lost", kept)
+    sys.exit(1)
+off = by_url.get("https://example.com/b.txt")
+if not off or off["enabled"] != 0 or off["note"] != 'off "list"':
+    print("disabled lost", off)
+    sys.exit(1)
+if "https://example.com/extra6.txt" in by_url:
+    print("shown url was not removed")
+    sys.exit(1)
+ninth = by_url.get("https://example.com/extra7.txt")
+if not ninth or ninth["note"] != "n7" or ninth["enabled"] != 1:
+    print("ninth lost", ninth)
+    sys.exit(1)
+added = by_url.get("https://example.com/new.txt")
+if not added or added["enabled"] != 1 or added["note"] != "":
+    print("new url", added)
+    sys.exit(1)
+PY
+    then
+        echo "✗ BLOCK.JSN merge dropped a list the form cannot show"
+        BLOCKCFG_OK=0
+    fi
+    if [ "$BLOCKCFG_OK" -eq 1 ] && ! python3 - <<'PY'
+import json, pathlib, sys, urllib.error, urllib.request
+base = "http://127.0.0.1:18091"
+lists = []
+for i in range(64):
+    lists.append({
+        "url": "https://example.com/cap%d.txt" % i,
+        "note": "",
+        "enabled": 1,
+    })
+block = {
+    "version": 2,
+    "enabled": 1,
+    "refresh_secs": 86400,
+    "lists": lists,
+    "allow": ["ads.example"],
+}
+pathlib.Path("/tmp/blockcfg-cap.json").write_text(json.dumps(block, indent=2) + "\n")
+cfg = json.loads(pathlib.Path("/tmp/blockcfg-config-edit.json").read_text())
+shown = ["https://example.com/cap%d.txt" % i for i in range(7)]
+cfg["block"] = {
+    "enabled": 1,
+    "refresh_secs": 86400,
+    "urls": shown,
+    "allow": ["ads.example"],
+}
+pathlib.Path("/tmp/blockcfg-cap-config.json").write_text(json.dumps(cfg, indent=2) + "\n")
+PY
+    then
+        echo "✗ could not build a 64-list BLOCK.JSN"
+        BLOCKCFG_OK=0
+    fi
+    if [ "$BLOCKCFG_OK" -eq 1 ]; then
+        mcopy -o -i qemu/blockcfg-disk.img@@${BLOCKCFG_OFF} /tmp/blockcfg-cap.json ::BLOCK.JSN
+        mcopy -o -i qemu/blockcfg-disk.img@@${BLOCKCFG_OFF} /tmp/blockcfg-cap-config.json ::CONFIG.JSN
+    fi
+    if [ "$BLOCKCFG_OK" -eq 1 ] && ! python3 - <<'PY'
+import json, pathlib, sys, urllib.error, urllib.request
+base = "http://127.0.0.1:18091"
+cfg = json.loads(pathlib.Path("/tmp/blockcfg-cap-config.json").read_text())
+cfg["block"]["urls"] = ["https://example.com/cap%d.txt" % i for i in range(7)]
+cfg["block"]["urls"].append("https://example.com/one-more.txt")
+auth = urllib.request.HTTPBasicAuthHandler()
+auth.add_password(realm="DNS Server", uri=base, user="admin", passwd="admin")
+opener = urllib.request.build_opener(auth)
+body = json.dumps(cfg).encode()
+req = urllib.request.Request(base + "/config/file/config", data=body, method="POST")
+req.add_header("Content-Type", "application/json")
+try:
+    resp = opener.open(req, timeout=10)
+    print("cap post accepted", resp.status, resp.read()[:120])
+    sys.exit(1)
+except urllib.error.HTTPError as err:
+    raw = err.read()
+    if err.code != 400 or b"out of bounds" not in raw:
+        print("cap post", err.code, raw[:180])
+        sys.exit(1)
+except Exception as err:
+    print("cap post", err)
+    sys.exit(1)
+PY
+    then
+        echo "✗ a 65th block list was accepted"
+        BLOCKCFG_OK=0
+    fi
+    if [ "$BLOCKCFG_OK" -eq 1 ]; then
+        rm -f /tmp/blockcfg-cap-out.json /tmp/blockcfg-cap-config-out.json
+        mcopy -i qemu/blockcfg-disk.img@@${BLOCKCFG_OFF} ::BLOCK.JSN /tmp/blockcfg-cap-out.json
+        mcopy -i qemu/blockcfg-disk.img@@${BLOCKCFG_OFF} ::CONFIG.JSN /tmp/blockcfg-cap-config-out.json
+        if ! cmp -s /tmp/blockcfg-cap.json /tmp/blockcfg-cap-out.json; then
+            echo "✗ BLOCK.JSN changed when the list cap was hit"
+            BLOCKCFG_OK=0
+        fi
+        if ! cmp -s /tmp/blockcfg-cap-config.json /tmp/blockcfg-cap-config-out.json; then
+            echo "✗ CONFIG.JSN changed when the list cap was hit"
+            BLOCKCFG_OK=0
+        fi
+    fi
+    printf 'not json\n' > /tmp/blockcfg-garbage.json
+    mcopy -o -i qemu/blockcfg-disk.img@@${BLOCKCFG_OFF} /tmp/blockcfg-garbage.json ::BLOCK.JSN
+    if [ "$BLOCKCFG_OK" -eq 1 ]; then
+        python3 - <<'PY'
+import json, pathlib, urllib.request
+base = "http://127.0.0.1:18091"
+cfg = json.loads(pathlib.Path("/tmp/blockcfg-config-edit.json").read_text())
+cfg["block"]["urls"] = ["https://example.com/hosts.txt"]
+auth = urllib.request.HTTPBasicAuthHandler()
+auth.add_password(realm="DNS Server", uri=base, user="admin", passwd="admin")
+opener = urllib.request.build_opener(auth)
+body = json.dumps(cfg).encode()
+req = urllib.request.Request(base + "/config/file/config", data=body, method="POST")
+req.add_header("Content-Type", "application/json")
+opener.open(req, timeout=10).read()
+PY
+    fi
+    kill $BLOCKCFG_PID 2>/dev/null || true
+    wait $BLOCKCFG_PID 2>/dev/null || true
+    rm -f /tmp/blockcfg-block-after.json /tmp/blockcfg-garbage-out.json
+    mcopy -i qemu/blockcfg-disk.img@@${BLOCKCFG_OFF} ::BLOCK.JSN /tmp/blockcfg-garbage-out.json
+    if [ "$BLOCKCFG_OK" -eq 1 ] && ! python3 - <<'PY'
+import json, pathlib, sys
+garbage = pathlib.Path("/tmp/blockcfg-garbage-out.json").read_bytes()
+if garbage != b"not json\n":
+    print("corrupt BLOCK.JSN was replaced", garbage[:80])
+    sys.exit(1)
+PY
+    then
+        echo "✗ unreadable BLOCK.JSN was overwritten"
+        BLOCKCFG_OK=0
+    fi
+    if [ "$BLOCKCFG_OK" -eq 1 ] && ! grep -q "BLOCK.JSN unreadable, left in place" qemu/blockcfg-b.txt; then
+        echo "✗ unreadable BLOCK.JSN was not logged"
+        BLOCKCFG_OK=0
+    fi
+fi
+if [ "$BLOCKCFG_OK" -eq 1 ]; then
+    echo "✓ BLOCK.JSN migrated once from CONFIG.JSN and then won"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    echo "✗ BLOCK.JSN migration failed"
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
 
