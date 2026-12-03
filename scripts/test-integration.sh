@@ -3951,6 +3951,20 @@ if status != 401:
 status, body = req("POST", "/debug/crash", "kind=abort", {"Content-Type": "application/x-www-form-urlencoded"})
 if status != 400 or b"confirm=crash" not in body:
     fail("crash confirm %s %s" % (status, body[:160]))
+def heap_val(page, key):
+    marker = b"\n" + key + b" "
+    at = page.find(marker)
+    if at < 0:
+        fail("missing %s %s" % (key, page[-240:]))
+    rest = page[at + len(marker):]
+    end = rest.find(b"\n")
+    if end < 0:
+        fail("open %s" % key)
+    try:
+        return int(rest[:end])
+    except ValueError:
+        fail("bad %s %s" % (key, rest[:end]))
+
 for kind, needle in (("abort", b"kind data abort"), ("panic", b"kind panic"), ("hang", b"kind hang")):
     before = open(serial_path, "rb").read().count(b"crash recovered")
     status, body = form(kind)
@@ -3972,6 +3986,14 @@ for kind, needle in (("abort", b"kind data abort"), ("panic", b"kind panic"), ("
     status, page = req("GET", "/crash/last")
     if status != 200 or needle not in page:
         fail("last %s %s %s" % (kind, status, page[:240]))
+    used = heap_val(page, b"heap_used")
+    peak = heap_val(page, b"heap_peak")
+    if used > peak or peak <= 0:
+        fail("heap water %s %s" % (used, peak))
+    summary_at = page.rfind(b"\nsummary ")
+    heap_at = page.rfind(b"\nheap_used ")
+    if summary_at < 0 or heap_at < summary_at:
+        fail("heap lines before summary")
     status, listing = req("GET", "/crash/list")
     if status != 200 or b"CRASH" not in listing:
         fail("list %s %s" % (status, listing[:200]))
