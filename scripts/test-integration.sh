@@ -1,5 +1,317 @@
 #!/bin/bash
 set -e
+# --- selector ---
+# With no arguments every numbered test runs, in order, and the pass/fail
+# counts are the full suite. CI calls the script that way.
+#
+# A developer can pass test numbers, ranges, or group names:
+#   ./scripts/test-integration.sh 57
+#   ./scripts/test-integration.sh 12 13 16
+#   ./scripts/test-integration.sh 64,67
+#   ./scripts/test-integration.sh 12-14
+#   ./scripts/test-integration.sh block
+#   ./scripts/test-integration.sh firmware hdmi
+#   ./scripts/test-integration.sh --list
+#
+# Selected tests still run in suite order. The virt image is always built.
+# A range cannot cross the gap: the numbers are 1-31 and 52-70.
+#
+# Three guests are shared. The guest is booted when any of its tests is
+# selected, and a test that was not selected does not count.
+#   first QEMU (no disk, log qemu/boot-output.txt):
+#     1 2 3 4 5 6 7 8 15 17 18 19 22 23 24 25 52 55 56 58 59 62 65
+#     Test 19 reads that boot log after the guest stops.
+#     Tests 24 and 25 are one check and run together.
+#     Test 18 reads the log line left by test 2.
+#   JSON disk guest: 30 53 54
+#     Test 30's second boot runs only when test 30 itself is selected.
+#   EL0 guest: 16 21
+#     Test 21 reads the serial log from test 16's guest.
+#
+# Every other numbered test boots its own QEMU, or only builds, and is
+# skipped entirely when it is not selected. The `if want` / `if need`
+# lines below are how that skip works. With no arguments they are all
+# entered, so the suite order and the pass/fail counts stay the same.
+
+ALL_TESTS="1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70"
+# The order the bodies below already run in. A selector keeps this order.
+SUITE_ORDER="1 2 18 3 4 5 55 62 56 6 7 8 15 17 22 23 24 25 52 58 59 65 66 29 9 10 30 53 54 57 12 13 16 14 11 19 21 20 26 27 28 31 60 61 63 64 67 68 69 70"
+TEST_GROUPS="boot dns http telnet sched dhcp fat config hdmi upstream firmware fault pi4 pi5 smp vnc display crash watchdog ntp block load"
+FIRST_GUEST="1 2 3 4 5 6 7 8 15 17 18 19 22 23 24 25 52 55 56 58 59 62 65"
+FIRST_NET="2 3 4 5 6 7 8 15 17 18 22 23 24 25 55 56 58 59 62 65"
+JSON_GUEST="30 53 54"
+EL0_GUEST="16 21"
+SEL_ALL=1
+SEL_IDS=""
+
+known_test() {
+    case " $ALL_TESTS " in
+        *" $1 "*) return 0 ;;
+    esac
+    return 1
+}
+
+want() {
+    if [ "$SEL_ALL" -eq 1 ]; then
+        return 0
+    fi
+    case " $SEL_IDS " in
+        *" $1 "*) return 0 ;;
+    esac
+    return 1
+}
+
+need() {
+    if [ "$SEL_ALL" -eq 1 ]; then
+        return 0
+    fi
+    local n
+    for n in "$@"; do
+        if want "$n"; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+add_id() {
+    case " $SEL_IDS " in
+        *" $1 "*) return 0 ;;
+    esac
+    if [ -z "$SEL_IDS" ]; then
+        SEL_IDS="$1"
+    else
+        SEL_IDS="$SEL_IDS $1"
+    fi
+}
+
+group_tests() {
+    case "$1" in
+        boot) echo "1 14 19" ;;
+        dns) echo "2 3 4 8 18 52 58 59" ;;
+        http) echo "5 6 7 55 56 62 65 66" ;;
+        telnet) echo "22 23 24 25" ;;
+        sched) echo "15 17 29" ;;
+        dhcp) echo "9" ;;
+        fat) echo "10" ;;
+        config) echo "30" ;;
+        hdmi) echo "30 27" ;;
+        upstream) echo "53 54" ;;
+        firmware) echo "57" ;;
+        fault) echo "12 13 16 21" ;;
+        pi4) echo "11 27" ;;
+        pi5) echo "28" ;;
+        smp) echo "19 20 26" ;;
+        vnc) echo "31" ;;
+        display) echo "30 31" ;;
+        crash) echo "60 68" ;;
+        watchdog) echo "61" ;;
+        ntp) echo "63" ;;
+        block) echo "64 67 69 70" ;;
+        load) echo "20 58 59 65" ;;
+        *) return 1 ;;
+    esac
+}
+
+group_note() {
+    case "$1" in
+        boot) echo "boot messages, EL2 entry, and the four-core line" ;;
+        hdmi) echo "display.hdmi_* checks live in test 30; test 27 checks the Pi 4 HDMI console line" ;;
+        config) echo "JSON files and pretty-printing; the HDMI fields are part of this test" ;;
+        display) echo "test 30's display config, plus the VNC button in test 31" ;;
+        upstream) echo "dead upstream and blackhole, on test 30's JSON guest" ;;
+        fault) echo "guard and text faults, plus the EL0 guest that test 21 reads" ;;
+        sched) echo "virtual timer, preemption, and the user-task supervisor" ;;
+        smp) echo "four cores, the futex counter, and NIC and block IRQs" ;;
+        load) echo "concurrent DNS and HTTP, plus the DNS and connect storms" ;;
+        *) echo "" ;;
+    esac
+}
+
+test_title() {
+    case "$1" in
+        1) echo "Boot messages" ;;
+        2) echo "DNS query for test.local" ;;
+        3) echo "DNS query for pi4.local" ;;
+        4) echo "DNS CNAME query for www.local" ;;
+        5) echo "HTTP GET /status" ;;
+        6) echo "HTTP GET / (HTML dashboard)" ;;
+        7) echo "HTTP authentication check" ;;
+        8) echo "Upstream forward and cache for example.com" ;;
+        9) echo "DHCP client and static fallback" ;;
+        10) echo "FAT32 record persistence across reboot" ;;
+        11) echo "Pi 4 image (compile and SD card files only)" ;;
+        12) echo "Data abort on the stack guard page" ;;
+        13) echo "Write to kernel text is a permission fault" ;;
+        14) echo "Boot from EL2 (QEMU virtualization=on)" ;;
+        15) echo "Virtual timer tick rate" ;;
+        16) echo "EL0 round trip, IRQ, and fault isolation" ;;
+        17) echo "Preemption while an EL0 task spins" ;;
+        18) echo "DNS query reaches the log task" ;;
+        19) echo "Four cores online" ;;
+        20) echo "Concurrent DNS and HTTP" ;;
+        21) echo "Futex-protected counter" ;;
+        22) echo "Telnet client sees a DNS query log line" ;;
+        23) echo "Stalled telnet client does not block the others" ;;
+        24) echo "Sixteen telnet clients, the seventeenth is refused" ;;
+        25) echo "Disconnecting a telnet client frees its slot" ;;
+        26) echo "NIC and block IRQs, idle network core" ;;
+        27) echo "QEMU raspi4b smoke (needs QEMU 9.0 or newer)" ;;
+        28) echo "Pi 5 image build, and shared code on cortex-a76" ;;
+        29) echo "User-task supervisor" ;;
+        30) echo "JSON config files" ;;
+        31) echo "VNC Start/Stop button, guest reboot, and guest shutdown" ;;
+        52) echo "Probes wait until an address is configured" ;;
+        53) echo "Dead upstream drops out and queries keep resolving" ;;
+        54) echo "Local records stay fast while an upstream is a blackhole" ;;
+        55) echo "/status publishes NIC counters" ;;
+        56) echo "Idle owner sleeps, and gateway ARP stays bounded" ;;
+        57) echo "Firmware upload, readback, validation, and reboot" ;;
+        58) echo "DNS load keeps local names" ;;
+        59) echo "Sustained DNS load keeps the NIC IRQ and the owner" ;;
+        60) echo "Crash record survives a virt reset" ;;
+        61) echo "Watchdog hold and backup fallback" ;;
+        62) echo "/status HTML for browsers, JSON for scripts" ;;
+        63) echo "SNTP syncs from a stub and answers one LAN query" ;;
+        64) echo "HTTPS block list, local records win, DNS fails open" ;;
+        65) echo "HTTP connect storm still serves /json/status" ;;
+        66) echo "Stalled closes do not exhaust HTTP descriptors" ;;
+        67) echo "DNS Blocking status and config page" ;;
+        68) echo "Crash-clear leaves safe mode" ;;
+        69) echo "BLOCK.JSN migrates once and then wins" ;;
+        70) echo "Missing BLOCK.JSN is visible, and the first list creates it" ;;
+        *) echo "" ; return 1 ;;
+    esac
+}
+
+print_list() {
+    echo "Integration tests. No arguments runs every test, in the order this"
+    echo "script already uses. That is the run CI uses. A selector runs the"
+    echo "named tests in that same order. The list below is for lookup."
+    echo ""
+    echo "  ./scripts/test-integration.sh"
+    echo "  ./scripts/test-integration.sh 57"
+    echo "  ./scripts/test-integration.sh 12 13 16"
+    echo "  ./scripts/test-integration.sh 64,67"
+    echo "  ./scripts/test-integration.sh 12-14"
+    echo "  ./scripts/test-integration.sh block"
+    echo "  ./scripts/test-integration.sh firmware hdmi"
+    echo ""
+    echo "Ranges stay inside 1-31 or 52-70. There is no test 32 through 51."
+    echo "The virt image is built either way."
+    echo ""
+    echo "Shared guests. That boot is kept if any of its tests is selected."
+    echo "  first  ${FIRST_GUEST}"
+    echo "         Test 19 reads this boot log after the guest stops."
+    echo "         Tests 24 and 25 are one check and run together."
+    echo "         Test 18 reads the log line left by test 2."
+    echo "  json   ${JSON_GUEST}"
+    echo "         Test 30's second boot runs only when test 30 is selected."
+    echo "  el0    ${EL0_GUEST}"
+    echo "         Test 21 reads the serial log from test 16's guest."
+    echo ""
+    echo "Groups:"
+    local g ids note
+    for g in $TEST_GROUPS; do
+        ids=$(group_tests "$g")
+        note=$(group_note "$g")
+        printf "  %-10s %s\n" "$g" "$ids"
+        if [ -n "$note" ]; then
+            printf "             %s\n" "$note"
+        fi
+    done
+    echo ""
+    echo "Tests:"
+    local n title
+    for n in $ALL_TESTS; do
+        title=$(test_title "$n")
+        printf "  %-4s %s\n" "$n" "$title"
+    done
+}
+
+parse_token() {
+    local tok="$1"
+    tok="${tok#"${tok%%[![:space:]]*}"}"
+    tok="${tok%"${tok##*[![:space:]]}"}"
+    if [ -z "$tok" ]; then
+        return 0
+    fi
+    if [[ "$tok" =~ ^[0-9]+$ ]]; then
+        if known_test "$tok"; then
+            add_id "$tok"
+            return 0
+        fi
+        echo "no integration test ${tok}" >&2
+        echo "Try ./scripts/test-integration.sh --list" >&2
+        exit 2
+    fi
+    if [[ "$tok" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+        local lo hi n
+        lo="${BASH_REMATCH[1]}"
+        hi="${BASH_REMATCH[2]}"
+        if [ "$lo" -gt "$hi" ] || [ "$lo" -lt 1 ] || [ "$hi" -gt 70 ]; then
+            echo "bad range ${tok} (tests are 1-31 and 52-70)" >&2
+            exit 2
+        fi
+        n="$lo"
+        while [ "$n" -le "$hi" ]; do
+            if known_test "$n"; then
+                add_id "$n"
+            else
+                echo "no integration test ${n} (ranges cannot cross 32-51)" >&2
+                exit 2
+            fi
+            n=$((n + 1))
+        done
+        return 0
+    fi
+    local ids id
+    if ids=$(group_tests "$tok"); then
+        for id in $ids; do
+            add_id "$id"
+        done
+        return 0
+    fi
+    echo "unknown test or group: ${tok}" >&2
+    echo "Try ./scripts/test-integration.sh --list" >&2
+    exit 2
+}
+
+if [ "$#" -eq 1 ]; then
+    case "$1" in
+        -h|--help|help|-l|--list|list)
+            print_list
+            exit 0
+            ;;
+    esac
+fi
+
+if [ "$#" -gt 0 ]; then
+    SEL_ALL=0
+    arg=""
+    part=""
+    for arg in "$@"; do
+        IFS=',' read -ra parts <<< "$arg"
+        for part in "${parts[@]}"; do
+            parse_token "$part"
+        done
+    done
+    if [ -z "$SEL_IDS" ]; then
+        echo "no integration tests selected" >&2
+        echo "Try ./scripts/test-integration.sh --list" >&2
+        exit 2
+    fi
+    ordered=""
+    n=""
+    for n in $SUITE_ORDER; do
+        case " $SEL_IDS " in
+            *" $n "*) ordered="${ordered:+$ordered }$n" ;;
+        esac
+    done
+    SEL_IDS="$ordered"
+    echo "Selected tests: ${SEL_IDS}"
+fi
+# --- end selector ---
 
 echo "=== Running Integration Tests ==="
 
@@ -14,6 +326,7 @@ echo "Using host ports DNS ${DNS_HOST_PORT}, HTTP ${HTTP_HOST_PORT}, telnet ${TE
 # Build kernel first
 ./scripts/build.sh
 
+if need $FIRST_GUEST; then # selector
 # Start QEMU in background
 echo "Starting QEMU..."
 rm -f qemu/boot-output.txt
@@ -41,9 +354,11 @@ sleep 5
 
 echo "Checking boot output..."
 
+fi # selector
 TESTS_PASSED=0
 TESTS_FAILED=0
 
+if want 1; then # selector
 # Test 1: Check boot messages
 echo ""
 echo "Test 1: Boot messages"
@@ -53,7 +368,7 @@ if grep -q "DNS Server ready" qemu/boot-output.txt && \
    grep -q "MMU and caches enabled" qemu/boot-output.txt && \
    grep -q "Entered at EL1" qemu/boot-output.txt && \
    grep -q "Running at EL1" qemu/boot-output.txt && \
-   grep -q "version 0.3.34" qemu/boot-output.txt && \
+   grep -q "version 0.3.35" qemu/boot-output.txt && \
    grep -q "boot unknown" qemu/boot-output.txt; then
     echo "✓ Kernel booted successfully"
     TESTS_PASSED=$((TESTS_PASSED + 1))
@@ -63,10 +378,14 @@ else
     cat qemu/boot-output.txt
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
+fi # selector
 
+if need $FIRST_NET; then # selector
 # Give network more time to initialize
 sleep 3
+fi # selector
 
+if want 2; then # selector
 # Test 2: DNS query for test.local
 echo ""
 echo "Test 2: DNS query for test.local"
@@ -88,7 +407,9 @@ if command -v dig &> /dev/null; then
 else
     echo "⚠ dig not available, skipping DNS test"
 fi
+fi # selector
 
+if want 18; then # selector
 # Test 18: the DNS task posts a query line and the log task publishes it.
 echo ""
 echo "Test 18: DNS query reaches the log task"
@@ -110,7 +431,9 @@ else
     echo "$LOG_TEXT"
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
+fi # selector
 
+if want 3; then # selector
 # Test 3: DNS query for pi4.local
 echo ""
 echo "Test 3: DNS query for pi4.local"
@@ -129,7 +452,9 @@ if command -v dig &> /dev/null; then
         TESTS_FAILED=$((TESTS_FAILED + 1))
     fi
 fi
+fi # selector
 
+if want 4; then # selector
 # Test 4: DNS CNAME query
 echo ""
 echo "Test 4: DNS CNAME query for www.local"
@@ -148,14 +473,16 @@ if command -v dig &> /dev/null; then
         TESTS_FAILED=$((TESTS_FAILED + 1))
     fi
 fi
+fi # selector
 
+if want 5; then # selector
 # Test 5: HTTP status endpoint
 echo ""
 echo "Test 5: HTTP GET /status"
 if command -v curl &> /dev/null; then
     if timeout 5 curl -s -u admin:admin http://127.0.0.1:${HTTP_HOST_PORT}/status > qemu/http-status.txt 2>&1; then
         RESULT=$(cat qemu/http-status.txt)
-        if echo "$RESULT" | grep -q '"status":"running"' && echo "$RESULT" | grep -q '"version":"0.3.34"'; then
+        if echo "$RESULT" | grep -q '"status":"running"' && echo "$RESULT" | grep -q '"version":"0.3.35"'; then
             echo "✓ HTTP request successful, server is running"
             TESTS_PASSED=$((TESTS_PASSED + 1))
         else
@@ -170,7 +497,9 @@ if command -v curl &> /dev/null; then
 else
     echo "⚠ curl not available, skipping HTTP test"
 fi
+fi # selector
 
+if want 55; then # selector
 echo ""
 echo "Test 55: /status publishes NIC counters"
 if timeout 5 curl -s -u admin:admin "http://127.0.0.1:${HTTP_HOST_PORT}/status" > qemu/status-nic-a.txt \
@@ -297,7 +626,9 @@ else
     echo "--- second ---"; cat qemu/status-nic-b.txt 2>/dev/null || true
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
+fi # selector
 
+if want 62; then # selector
 echo ""
 echo "Test 62: /status HTML for browsers, JSON for scripts"
 if timeout 5 curl -s -u admin:admin -H 'Accept: text/html' "http://127.0.0.1:${HTTP_HOST_PORT}/status" > qemu/status-html.txt \
@@ -328,7 +659,7 @@ if html.lstrip().startswith("{"):
 if forced.get("status") != "running" or plain.get("status") != "running":
     print("json", forced.get("status"), plain.get("status"))
     sys.exit(1)
-if forced.get("version") != plain.get("version") or "0.3.34" not in html:
+if forced.get("version") != plain.get("version") or "0.3.35" not in html:
     print("version", forced.get("version"), plain.get("version"))
     sys.exit(1)
 if "<pre>" not in dns_page or "&quot;upstreams&quot;: [" not in dns_page:
@@ -344,7 +675,9 @@ else
     echo "✗ /status HTML or /json/status failed"
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
+fi # selector
 
+if want 56; then # selector
 echo ""
 echo "Test 56: idle owner sleeps, and gateway ARP stays bounded"
 if timeout 5 curl -s -u admin:admin "http://127.0.0.1:${HTTP_HOST_PORT}/status" > qemu/status-idle-a.txt \
@@ -386,7 +719,9 @@ else
     echo "--- idle c ---"; cat qemu/status-idle-c.txt 2>/dev/null || true
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
+fi # selector
 
+if want 6; then # selector
 # Test 6: HTTP root endpoint
 echo ""
 echo "Test 6: HTTP GET / (HTML dashboard)"
@@ -404,7 +739,9 @@ if command -v curl &> /dev/null; then
         TESTS_FAILED=$((TESTS_FAILED + 1))
     fi
 fi
+fi # selector
 
+if want 7; then # selector
 # Test 7: HTTP without authentication
 echo ""
 echo "Test 7: HTTP authentication check"
@@ -418,7 +755,9 @@ if command -v curl &> /dev/null; then
         TESTS_FAILED=$((TESTS_FAILED + 1))
     fi
 fi
+fi # selector
 
+if want 8; then # selector
 # Test 8: forward a real external name and serve the second query from cache
 echo ""
 echo "Test 8: Upstream forward and cache for example.com"
@@ -447,7 +786,9 @@ if command -v dig &> /dev/null; then
         TESTS_FAILED=$((TESTS_FAILED + 1))
     fi
 fi
+fi # selector
 
+if want 15; then # selector
 # Test 15: the virtual timer must advance while this QEMU is still up.
 echo ""
 echo "Test 15: Virtual timer tick rate"
@@ -481,7 +822,9 @@ else
     echo "✗ Could not read /status for the timer test"
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
+fi # selector
 
+if want 17; then # selector
 # Test 17: a task that never yields must not starve DNS or HTTP.
 echo ""
 echo "Test 17: Preemption while an EL0 task spins"
@@ -507,7 +850,9 @@ else
     echo "status=$SPIN_STATUS"
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
+fi # selector
 
+if want 22; then # selector
 # Test 22: a telnet client sees a live DNS log line.
 echo ""
 echo "Test 22: Telnet client sees a DNS query log line"
@@ -557,7 +902,9 @@ else
     echo "✗ Telnet client did not see the DNS query log line"
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
+fi # selector
 
+if want 23; then # selector
 # Test 25: a client that never reads must not stop another client or the console.
 echo ""
 echo "Test 23: Stalled telnet client does not block the others"
@@ -621,7 +968,9 @@ else
     echo "✗ Stalled telnet client blocked another client"
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
+fi # selector
 
+if need 24 25; then # selector
 # Tests 23 and 24: 16 clients, the 17th is refused, and a disconnect frees a slot.
 echo ""
 echo "Test 24: Sixteen telnet clients, the seventeenth is refused"
@@ -693,7 +1042,9 @@ else
     echo "✗ Telnet connection limit or slot reuse failed"
     TESTS_FAILED=$((TESTS_FAILED + 2))
 fi
+fi # selector
 
+if want 52; then # selector
 # The first guest has no disk, so this only checks the boot log. The
 # dead-upstream load runs later, on the JSON guest that can store config.
 echo ""
@@ -724,7 +1075,9 @@ else
     echo "✗ A probe ran before the address was configured"
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
+fi # selector
 
+if want 58; then # selector
 echo ""
 echo "Test 58: DNS load keeps local names"
 if python3 scripts/dns_stress.py \
@@ -745,7 +1098,9 @@ else
     echo "✗ DNS load lost local names or /status counters were missing"
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
+fi # selector
 
+if want 59; then # selector
 echo ""
 echo "Test 59: Sustained DNS load keeps the NIC IRQ and the owner"
 if python3 scripts/dns_stress.py \
@@ -768,7 +1123,9 @@ else
     echo "✗ Sustained load lost names, pinned the network core, or the NIC IRQ stalled"
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
+fi # selector
 
+if want 65; then # selector
 echo ""
 echo "Test 65: HTTP connect storm still serves /json/status"
 if python3 - "$HTTP_HOST_PORT" "$DNS_HOST_PORT" <<'PY'
@@ -854,13 +1211,17 @@ else
     echo "✗ HTTP listener did not survive the connect storm"
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
+fi # selector
 
+if need $FIRST_GUEST; then # selector
 # Cleanup
 echo ""
 echo "Stopping QEMU..."
 kill $QEMU_PID 2>/dev/null || true
 wait $QEMU_PID 2>/dev/null || true
+fi # selector
 
+if want 66; then # selector
 # A peer that never ACKs the FIN used to pin Kind::Closing until the
 # descriptor table was full. The hold hook keeps finished closes for the
 # same idle budget, so this guest can fill the table and then must recover
@@ -978,7 +1339,9 @@ else
 fi
 kill "$CLOSE_PID" 2>/dev/null || true
 wait "$CLOSE_PID" 2>/dev/null || true
+fi # selector
 
+if want 29; then # selector
 # Supervisor checks use their own guest so a crash loop cannot eat the
 # first QEMU's 120s budget or the 26 tests above.
 echo ""
@@ -1305,7 +1668,9 @@ kill $SUP_NC 2>/dev/null || true
 kill $SUP_PID 2>/dev/null || true
 wait $SUP_NC 2>/dev/null || true
 wait $SUP_PID 2>/dev/null || true
+fi # selector
 
+if want 9; then # selector
 # Test 9: DHCP on user-net, then static fallback with no server
 echo ""
 echo "Test 9: DHCP client and static fallback"
@@ -1395,7 +1760,9 @@ else
     cat qemu/dhcp-serial.txt
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
+fi # selector
 
+if want 10; then # selector
 # Test 10: records added in the web UI survive a reboot
 echo ""
 echo "Test 10: FAT32 record persistence across reboot"
@@ -1484,10 +1851,14 @@ else
     kill $PERSIST_PID 2>/dev/null || true
     wait $PERSIST_PID 2>/dev/null || true
 fi
+fi # selector
 
+if need $JSON_GUEST; then # selector
+if want 30; then # selector
 # JSON config: defaults, validation, rotation, and a log-task restart.
 echo ""
 echo "Test 30: JSON config files"
+fi # selector
 DISK_OFF=$((2048 * 512))
 rm -f qemu/json-disk.img qemu/json-a.txt qemu/json-b.txt
 dd if=/dev/zero of=qemu/json-disk.img bs=1M count=64 status=none
@@ -1511,6 +1882,8 @@ timeout 180 qemu-system-aarch64 \
     >/tmp/qemu-json-a.txt 2>&1 &
 JSON_PID=$!
 sleep 6
+fi # selector
+if want 30; then # selector
 if python3 - "$HTTP_HOST_PORT" "$DNS_HOST_PORT" <<'PY'
 import json, sys, urllib.error, urllib.request
 http, dns = sys.argv[1], sys.argv[2]
@@ -2309,7 +2682,9 @@ curl -s -u admin:admin --max-time 25 -X POST \
     -H "Content-Type: application/x-www-form-urlencoded" \
     --data "vnc=0&vnc_port=5900&vnc_password=&hdmi=0" \
     "http://127.0.0.1:${HTTP_HOST_PORT}/display" >/dev/null || true
+fi # selector
 
+if want 53; then # selector
 echo ""
 echo "Test 53: Dead upstream drops out and queries keep resolving"
 if python3 - "$HTTP_HOST_PORT" "$DNS_HOST_PORT" <<'PY'
@@ -2400,7 +2775,9 @@ else
     echo "✗ Dead-upstream load test failed"
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
+fi # selector
 
+if want 54; then # selector
 echo ""
 echo "Test 54: Local records stay fast while an upstream is a blackhole"
 if python3 - "$HTTP_HOST_PORT" "$DNS_HOST_PORT" <<'PY'
@@ -2496,10 +2873,14 @@ else
     echo "✗ Local records stalled behind a dead upstream"
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
+fi # selector
 
+if need $JSON_GUEST; then # selector
 kill $JSON_PID 2>/dev/null || true
 wait $JSON_PID 2>/dev/null || true
 sync
+fi # selector
+if want 30; then # selector
 JSON_OK=1
 if ! grep -q "Migrated CONFIG.TXT to CONFIG.JSN" qemu/json-a.txt; then
     echo "✗ legacy CONFIG.TXT was not migrated"
@@ -2638,7 +3019,9 @@ else
 fi
 kill $JSON_PID 2>/dev/null || true
 wait $JSON_PID 2>/dev/null || true
+fi # selector
 
+if want 57; then # selector
 echo ""
 echo "Test 57: Firmware upload, readback, validation, and reboot"
 DISK_OFF=$((2048 * 512))
@@ -2709,12 +3092,12 @@ def uptime():
     return json.loads(page)
 
 status, home, _ = req("GET", "/")
-if status != 200 or b'href="/firmware"' not in home or b"0.3.34" not in home:
+if status != 200 or b'href="/firmware"' not in home or b"0.3.35" not in home:
     fail("home missing firmware link %s" % home[:300])
 status, page, _ = req("GET", "/firmware")
 if status != 200 or b"Firmware update" not in page or b"FWTEST.BIN" not in page:
     fail("firmware page %s %s" % (status, page[:300]))
-if b"tryboot flag: no" not in page or b"confirm('Reboot this machine?')" not in page or b"0.3.34" not in page or b"Promote" not in page or b"Rollback" not in page:
+if b"tryboot flag: no" not in page or b"confirm('Reboot this machine?')" not in page or b"0.3.35" not in page or b"Promote" not in page or b"Rollback" not in page:
     fail("firmware page flags %s" % page[:400])
 status, _, _ = req("GET", "/firmware", auth=False)
 if status != 401:
@@ -2730,7 +3113,7 @@ doc = uptime()
 for key in ("version", "fw_staged", "fw_bytes", "fw_backup", "fw_tryboot", "fw_tryboot_hw", "fw_tryboot_file", "fw_temp", "fw_sha256", "fw_result", "fw_phase", "fw_progress", "fw_total", "fw_booted", "fw_boot_sha256", "fw_bak"):
     if key not in doc:
         fail("status missing %s" % key)
-if doc["fw_backup"] != 1 or doc["fw_tryboot_hw"] != 0 or doc["fw_tryboot"] != 0 or doc["fw_tryboot_file"] != 0 or doc["fw_staged"] != 0 or doc["version"] != "0.3.34" or doc["fw_booted"] != "unknown":
+if doc["fw_backup"] != 1 or doc["fw_tryboot_hw"] != 0 or doc["fw_tryboot"] != 0 or doc["fw_tryboot_file"] != 0 or doc["fw_staged"] != 0 or doc["version"] != "0.3.35" or doc["fw_booted"] != "unknown":
     fail("initial firmware status %s" % doc)
 if doc.get("fs_mounted") != 1 or doc.get("sd_state") != "virtio" or doc.get("sd_blocks", 0) < 1 or doc.get("sd_error") != "" or doc.get("sd_mode") != "none" or doc.get("sd_clock_hz") != 0:
     fail("sd status %s" % {k: doc.get(k) for k in ("sd_state", "sd_error", "sd_blocks", "fs_mounted", "sd_mode", "sd_clock_hz")})
@@ -2977,12 +3360,12 @@ while time.time() < deadline:
         serial = open(serial_path, "rb").read()
         if b"power: reboot" not in serial or b"power: psci reset" not in serial:
             fail("firmware reboot did not log the reset")
-        if doc.get("fw_booted") != "unknown" or doc.get("fw_result") == "reboot requested" or doc.get("version") != "0.3.34":
+        if doc.get("fw_booted") != "unknown" or doc.get("fw_result") == "reboot requested" or doc.get("version") != "0.3.35":
             fail("boot report %s" % {k: doc.get(k) for k in ("fw_booted", "fw_result", "version")})
         if doc.get("fw_result") != "normal boot":
             fail("stale reboot result %s" % doc.get("fw_result"))
         serial_now = open(serial_path, "rb").read()
-        if b"version 0.3.34" not in serial_now or b"boot unknown" not in serial_now:
+        if b"version 0.3.35" not in serial_now or b"boot unknown" not in serial_now:
             fail("boot log missing version")
         print("reboot", before, doc["uptime"], "banners", old_n, new_n)
         break
@@ -3102,6 +3485,7 @@ else
     echo "✗ Firmware upload, readback, validation, or reboot failed"
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
+fi # selector
 
 # Test 12 and 13: exception report, and a write to .text must fault.
 fault_case() {
@@ -3161,16 +3545,23 @@ fault_case() {
     fi
 }
 
+if want 12; then # selector
 echo ""
 echo "Test 12: Data abort on the stack guard page"
 fault_case guard /debug/fault/guard "debug fault: read stack guard" "Translation fault" "STACK OVERFLOW kern"
+fi # selector
 
+if want 13; then # selector
 echo ""
 echo "Test 13: Write to kernel text is a permission fault"
 fault_case text /debug/fault/text "debug fault: write kernel text" "Permission fault" "kfault v="
+fi # selector
 
+if need $EL0_GUEST; then # selector
+if want 16; then # selector
 echo ""
 echo "Test 16: EL0 round trip, IRQ, and fault isolation"
+fi # selector
 rm -f qemu/el0-serial.txt
 timeout 30 qemu-system-aarch64 \
     -M virt,gic-version=2 \
@@ -3183,9 +3574,12 @@ timeout 30 qemu-system-aarch64 \
     >/tmp/qemu-el0.txt 2>&1 &
 EL0_PID=$!
 sleep 8
+if want 16; then # selector
 EL0_DNS=$(timeout 5 dig @127.0.0.1 -p ${DNS_HOST_PORT} test.local +short +time=3 +tries=1 || true)
+fi # selector
 kill $EL0_PID 2>/dev/null || true
 wait $EL0_PID 2>/dev/null || true
+if want 16; then # selector
 EL0_LINE=$(grep "EL0 test:" qemu/el0-serial.txt | tail -1 || true)
 echo "$EL0_LINE"
 if echo "$EL0_LINE" | grep -q "log ok, yield ok, irq ok, exit 0, bad-syscall -1, bad-pointer rejected, kernel-read killed, priv killed, exec-data killed, stack-overflow killed" \
@@ -3208,7 +3602,10 @@ else
     cat qemu/el0-serial.txt
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
+fi # selector
+fi # selector
 
+if want 14; then # selector
 echo ""
 echo "Test 14: Boot from EL2 (QEMU virtualization=on)"
 rm -f qemu/el2-serial.txt
@@ -3238,7 +3635,9 @@ else
     cat qemu/el2-serial.txt
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
+fi # selector
 
+if want 11; then # selector
 echo ""
 echo "Test 11: Pi 4 image (compile and SD card files only)"
 ./scripts/build-pi4.sh >/tmp/build-pi4.txt
@@ -3257,7 +3656,9 @@ else
 fi
 # Leave the QEMU image in boot/ for the virt machine.
 ./scripts/build.sh >/tmp/build-qemu-final.txt
+fi # selector
 
+if want 19; then # selector
 echo ""
 echo "Test 19: Four cores online"
 if grep -q "cores online 4" qemu/boot-output.txt; then
@@ -3268,7 +3669,9 @@ else
     grep "cores online" qemu/boot-output.txt || true
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
+fi # selector
 
+if want 21; then # selector
 echo ""
 echo "Test 21: Futex-protected counter"
 if grep -q "user: futex counter 4000" qemu/el0-serial.txt; then
@@ -3279,7 +3682,9 @@ else
     grep "futex" qemu/el0-serial.txt || true
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
+fi # selector
 
+if want 20; then # selector
 echo ""
 echo "Test 20: Concurrent DNS and HTTP"
 rm -f qemu/load-serial.txt
@@ -3315,7 +3720,9 @@ else
     cat /tmp/load-dig-*.txt /tmp/load-http-*.txt || true
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
+fi # selector
 
+if want 26; then # selector
 echo ""
 echo "Test 26: NIC and block IRQs, idle network core"
 rm -f qemu/irq-serial.txt
@@ -3408,7 +3815,9 @@ else
     grep -F "DHCP offer" qemu/irq-serial.txt || true
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
+fi # selector
 
+if want 27; then # selector
 # raspi4b is optional. QEMU 8.2 has no such machine. A skip is not a failure
 # and does not change the 26 virt results. QEMU 9.0 or newer is required
 # to actually run it. The machine has no GENET, so DNS, HTTP, and telnet
@@ -3481,7 +3890,9 @@ EOF
         TESTS_FAILED=$((TESTS_FAILED + 1))
     fi
 fi
+fi # selector
 
+if want 28; then # selector
 # Pi 5 has no QEMU machine. This stage builds the image and checks the
 # link address, then boots the virt image on cortex-a76. That second step
 # runs the shared kernel on the Pi 5 CPU. It does not execute the Pi 5
@@ -3545,7 +3956,9 @@ fi
 if [ "$PI5_OK" -ne 1 ]; then
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
+fi # selector
 
+if want 31; then # selector
 # VNC button, reboot, and shutdown use their own guests and their own host
 # ports. They never signal a QEMU this script did not start.
 echo ""
@@ -3877,7 +4290,9 @@ if [ -n "$LEFT" ]; then
     echo "✗ Unrelated QEMU exited:$LEFT"
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
+fi # selector
 
+if want 60; then # selector
 echo ""
 echo "Test 60: crash record survives a virt reset"
 DISK_OFF=$((2048 * 512))
@@ -4066,7 +4481,9 @@ else
 fi
 kill "$CRASH_PID" 2>/dev/null || true
 wait "$CRASH_PID" 2>/dev/null || true
+fi # selector
 
+if want 61; then # selector
 echo ""
 echo "Test 61: watchdog hold and backup fallback"
 rm -f qemu/boot-disk.img qemu/boot-serial.txt
@@ -4185,7 +4602,9 @@ else
 fi
 kill "$BOOT_PID" 2>/dev/null || true
 wait "$BOOT_PID" 2>/dev/null || true
+fi # selector
 
+if want 63; then # selector
 echo ""
 echo "Test 63: SNTP syncs from a stub and answers one LAN query"
 NTP_STUB_PORT=18123
@@ -4334,7 +4753,9 @@ fi
 kill "$NTP_PID" "$NTP_STUB_PID" 2>/dev/null || true
 wait "$NTP_PID" 2>/dev/null || true
 wait "$NTP_STUB_PID" 2>/dev/null || true
+fi # selector
 
+if want 64; then # selector
 echo ""
 echo "Test 64: HTTPS block list, local records win, DNS fails open"
 BLOCK_TLS_PORT=18443
@@ -4757,7 +5178,9 @@ wait "$BLOCK_PID" 2>/dev/null || true
 wait "$BLOCK_TLS_PID" 2>/dev/null || true
 wait "$BLOCK_NTP_PID" 2>/dev/null || true
 fi
+fi # selector
 
+if want 67; then # selector
 echo ""
 echo "Test 67: DNS Blocking status and config page"
 rm -f qemu/block-ui-serial.txt qemu/block-ui-disk.img
@@ -5113,7 +5536,9 @@ fi
 
 kill $BLOCK_UI_PID 2>/dev/null || true
 wait $BLOCK_UI_PID 2>/dev/null || true
+fi # selector
 
+if want 68; then # selector
 echo ""
 echo "Test 68: Crash-clear leaves safe mode"
 # This test verifies that clearing crashes also clears the safe mode flag,
@@ -5193,7 +5618,9 @@ else
     echo "✗ Safe mode not cleared: was $INITIAL_SAFE, now $AFTER_SAFE"
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
+fi # selector
 
+if want 69; then # selector
 echo ""
 echo "Test 69: BLOCK.JSN migrates once and then wins"
 rm -f qemu/blockcfg-disk.img qemu/blockcfg-a.txt qemu/blockcfg-b.txt
@@ -5577,7 +6004,9 @@ else
     echo "✗ BLOCK.JSN migration failed"
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
+fi # selector
 
+if want 70; then # selector
 echo ""
 echo "Test 70: missing BLOCK.JSN is visible, and the first list creates it"
 rm -f qemu/blockmiss-disk.img qemu/blockmiss.txt
@@ -5666,6 +6095,7 @@ else
     echo "✗ creating the first list did not leave CONFIG.JSN and BLK.OLD"
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
+fi # selector
 
 # Summary
 echo ""

@@ -229,7 +229,8 @@ cd pi4-dns-server
 dig @127.0.0.1 -p 15353 test.local
 curl -u admin:admin http://127.0.0.1:8080/status
 
-# Or run full integration tests
+# Full integration suite. A number or a group runs a subset, for example
+# ./scripts/test-integration.sh block
 ./scripts/test-integration.sh
 ```
 
@@ -244,7 +245,7 @@ curl -u admin:admin http://127.0.0.1:8080/status
 # Run in QEMU (raspi3b model for testing)
 ./scripts/run-qemu.sh
 
-# Run integration tests
+# Run integration tests. Pass numbers or a group to run a subset.
 ./scripts/test-integration.sh
 
 # Run unit tests
@@ -283,6 +284,30 @@ All tests run with `std` feature for host-side validation.
 - the Pi 4 image links at `0xFFFF000000080000` and `boot/pi4/config.txt` names `kernel8.img`
 - when `qemu-system-aarch64 -machine help` lists `raspi4b` (QEMU 9.0 or newer), the Pi 4 image boots on that machine: UART, upper-half MMU, four cores, FAT `CONFIG.TXT`, and the EL0 log task. The stage skips with a message on an older QEMU. raspi4b does not emulate GENET, so DNS, HTTP, and telnet are not part of that stage
 - the Pi 5 image links at `0xFFFF000000200000` and `boot/pi5/config.txt` names `kernel_2712.img`. QEMU has no Pi 5 machine, so that image is not booted. The same stage boots the virt image with `-cpu cortex-a76` to run the shared code on the Pi 5 CPU. A pass of that stage does not change the 26 virt results
+
+### Running a subset
+
+With no arguments, `./scripts/test-integration.sh` runs every numbered test in the order the script already uses. The `test-integration` CI job calls it that way, and the pass/fail counts are the full suite.
+
+Pass test numbers or a group name to run the tests that cover a change. The chosen tests still run in that same order. The virt image is built either way.
+
+```bash
+./scripts/test-integration.sh 57
+./scripts/test-integration.sh 12 13 16
+./scripts/test-integration.sh 64,67
+./scripts/test-integration.sh 12-14
+./scripts/test-integration.sh block
+./scripts/test-integration.sh firmware hdmi
+./scripts/test-integration.sh --list
+```
+
+`--list` prints every number, the group names, and which tests share a guest. The numbers are 1–31 and 52–70. A range stays inside one of those spans.
+
+The early tests share the first QEMU guest (no disk, serial log `qemu/boot-output.txt`): 1, 2, 3, 4, 5, 6, 7, 8, 15, 17, 18, 19, 22, 23, 24, 25, 52, 55, 56, 58, 59, 62, and 65. Selecting any of them still boots that guest. The tests on it that were not named are skipped. Test 19 reads the boot log after the guest stops. Tests 24 and 25 are one check and run together. Test 18 reads the log line left by test 2, so select 2 as well. The `dns` group includes both.
+
+Tests 30, 53, and 54 share the JSON-disk guest. Test 30's second boot, which checks that log settings survived a reboot, runs only when test 30 itself is selected. Tests 16 and 21 share the EL0 guest. Test 21 reads that guest's serial log. Every other numbered test boots its own QEMU, or only builds, and that QEMU stays down when the test is not selected.
+
+`block` is tests 64, 67, 69, and 70. `firmware` is test 57. `hdmi` is tests 30 and 27: the `display.hdmi_skip_phy_powerdown` and `hdmi_warm_reboot_mode` checks live inside test 30, and test 27 checks the Pi 4 HDMI console line.
 
 ## Boards
 

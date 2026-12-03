@@ -68,6 +68,8 @@ The integration test script verifies basic boot functionality:
 ./scripts/test-integration.sh
 ```
 
+Pass test numbers or a group name to run a subset (`./scripts/test-integration.sh 57`, `./scripts/test-integration.sh block`). `./scripts/test-integration.sh --list` prints the numbers and groups. With no arguments the script runs the full suite, which is what CI runs.
+
 **What it checks**:
 - Kernel loads in QEMU raspi3b model
 - Serial output is produced
