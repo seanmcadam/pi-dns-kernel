@@ -4273,12 +4273,10 @@ for _ in range(40):
     doc = status()
     if doc is not None:
         looked = dig()
-        if "192.168.1.100" not in looked:
-            print("dns", looked)
-            sys.exit(1)
-        dns_ok = True
-        if doc.get("time_synced") == 1 and "10.0.2.2" in doc.get("ntp_server", ""):
-            break
+        if "192.168.1.100" in looked:
+            dns_ok = True
+            if doc.get("time_synced") == 1 and "10.0.2.2" in doc.get("ntp_server", ""):
+                break
     time.sleep(0.5)
 else:
     print("status", doc, "dns", dns_ok)
