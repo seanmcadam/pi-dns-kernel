@@ -1481,6 +1481,10 @@ pub fn finish_warm_hdmi() {
 /// When the late scan sample is due. 0 means none is waiting.
 static SCAN_AT: AtomicU64 = AtomicU64::new(0);
 static SCAN_LIVE: AtomicBool = AtomicBool::new(false);
+/// Key 2's apply returned ok. The late `b` sample may then own
+/// `HDMI_STATE`. A failed apply leaves this clear so the firmware probe
+/// stays the authority.
+static NATIVE_OK: AtomicBool = AtomicBool::new(false);
 
 struct ScanEarly {
     line: [[u8; 80]; 3],
@@ -2212,6 +2216,7 @@ fn log_native_apply(ok: bool, step: &str, ms: u64, verify: bool, hvs_started: bo
         ""
     };
     crate::hdmi_hw::note_native_apply(apply, verify_text);
+    NATIVE_OK.store(ok, Ordering::Release);
     if hvs_started {
         arm_native_scan(verify);
     } else {
@@ -2277,6 +2282,7 @@ fn poll_native_scan() {
         (guard.line, guard.len)
     };
     let late = crate::hdmi_apply::sample_scan(live);
+    publish_native_status(&late);
     let mut regs_b = [0u8; 80];
     let mut link_b = [0u8; 80];
     let n_regs_b = hdmi_native::hdmi_native_apply::format_scan_regs(&mut regs_b, true, &late);
@@ -2292,6 +2298,35 @@ fn poll_native_scan() {
 
 fn bytes_line(buf: &[u8], n: usize) -> &str {
     core::str::from_utf8(&buf[..n]).unwrap_or("")
+}
+
+/// After a successful key-2 apply, the late `b` sample decides `hdmi_state`.
+///
+/// Both `SCALER_DISPSTAT0` reads must be RUN and the line counter must
+/// have moved. The width and height are the mode [`finish`] stored from
+/// the EDID the apply measured. A sample that is not RUN, or an apply
+/// that failed, leaves the firmware probe's word alone.
+fn publish_native_status(late: &hdmi_native::hdmi_native_apply::ScanSnap) {
+    if !NATIVE_OK.load(Ordering::Acquire) {
+        return;
+    }
+    let width = MODE_W.load(Ordering::Relaxed);
+    let height = MODE_H.load(Ordering::Relaxed);
+    let Some(status) = hdmi_native::hdmi_native_apply::native_status(
+        true,
+        late.stat_a,
+        late.stat_b,
+        width,
+        height,
+    ) else {
+        return;
+    };
+    if status.state != HDMI_UP || HDMI_STATE.load(Ordering::Relaxed) != HDMI_NONE {
+        return;
+    }
+    HDMI_STATE.store(HDMI_UP, Ordering::Relaxed);
+    MODE_W.store(status.width, Ordering::Relaxed);
+    MODE_H.store(status.height, Ordering::Relaxed);
 }
 
 fn zero_frame(pa: u64, bytes: u64) {
