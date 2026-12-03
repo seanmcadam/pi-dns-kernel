@@ -166,7 +166,11 @@ There is no HDMI, PHY, DVP, blank, release, or power-domain step on that path. T
 
 Syscall 69 and `GET /status` publish:
 
-- `hdmi_state`: `none`, `up`, `fallback`, or `released`
+- `hdmi_state`: `none`, `up`, `fallback`, or `released`. On Pi 4, key 2
+  publishes `up` only after the apply finished and the late scaler sample
+  is RUN with a moving line counter. The mode beside it is the size that
+  apply measured. A failed apply, or a sample that is not RUN, stays with
+  the firmware probe.
 - `hdmi_mode`: `WxH` or `0x0`
 - `hdmi_recoveries`
 - `hdmi_diag`, `hdmi_port`

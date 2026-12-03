@@ -47,6 +47,11 @@ const LINE: usize = 80;
 pub const DISPSTAT_MODE_SHIFT: u32 = 30;
 pub const DISPSTAT_MODE_INIT: u32 = 1;
 pub const DISPSTAT_MODE_RUN: u32 = 2;
+/// Low 12 bits of `SCALER_DISPSTAT0`. That field is the line counter.
+pub const DISPSTAT_LINE_MASK: u32 = 0xfff;
+/// Console word `/status` prints as `up`. Same value as the kernel's
+/// active-output state. Nothing else in this crate invents a mode.
+pub const HDMI_STATE_UP: u32 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DlistProbe {
@@ -383,6 +388,58 @@ pub fn format_scan_dlist(out: &mut [u8], snap: &ScanSnap) -> usize {
     n = push_hex8(out, n, snap.ctl0);
     n = push_str(out, n, " end=");
     push_hex8(out, n, snap.end_marker)
+}
+
+/// Mode field of one `SCALER_DISPSTAT0` word. 2 is RUN.
+pub fn dispstat_mode(stat: u32) -> u32 {
+    (stat >> DISPSTAT_MODE_SHIFT) & 3
+}
+
+/// Line counter of one `SCALER_DISPSTAT0` word.
+pub fn dispstat_line(stat: u32) -> u32 {
+    stat & DISPSTAT_LINE_MASK
+}
+
+/// Both reads are RUN and the line counter moved between them.
+pub fn scaler_running(stat_a: u32, stat_b: u32) -> bool {
+    dispstat_mode(stat_a) == DISPSTAT_MODE_RUN
+        && dispstat_mode(stat_b) == DISPSTAT_MODE_RUN
+        && dispstat_line(stat_a) != dispstat_line(stat_b)
+}
+
+/// Measured console status after a key-2 apply.
+///
+/// `width` and `height` are the timing the apply already measured.
+/// This does not substitute a mode of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeStatus {
+    /// [`HDMI_STATE_UP`] when the late sample shows a running scaler.
+    pub state: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Status the native path may publish from the late `b` sample.
+///
+/// `Some` only when the apply finished, both `SCALER_DISPSTAT0` reads
+/// are RUN, the line counter changed, and the apply measured a non-zero
+/// mode. `None` leaves the firmware probe's `hdmi_state` in place: the
+/// apply failed, the scaler is not RUN, or there is no measured mode.
+pub fn native_status(
+    apply_ok: bool,
+    stat_a: u32,
+    stat_b: u32,
+    width: u32,
+    height: u32,
+) -> Option<NativeStatus> {
+    if !apply_ok || width == 0 || height == 0 || !scaler_running(stat_a, stat_b) {
+        return None;
+    }
+    Some(NativeStatus {
+        state: HDMI_STATE_UP,
+        width,
+        height,
+    })
 }
 
 /// Scheduler, PHY reset, pixel-valve control, and HVS `DISPSTAT0`.
@@ -756,6 +813,87 @@ mod tests {
         assert_eq!(SCAN_AGAIN_MS, 500);
         assert_eq!(SCAN_PENDING, "hdmi sc b pending");
         assert!(SCAN_PENDING.len() <= 80);
+    }
+
+    /// Hardware `b` sample: both words are RUN and the line counter moved.
+    const LATE_A: u32 = 0xa00f_8070;
+    const LATE_B: u32 = 0xa00f_8098;
+
+    #[test]
+    fn native_status_uses_the_late_run_sample() {
+        assert_eq!(dispstat_mode(LATE_A), DISPSTAT_MODE_RUN);
+        assert_eq!(dispstat_mode(LATE_B), DISPSTAT_MODE_RUN);
+        assert_ne!(dispstat_line(LATE_A), dispstat_line(LATE_B));
+        assert_eq!(dispstat_line(LATE_A), 0x070);
+        assert_eq!(dispstat_line(LATE_B), 0x098);
+        assert!(scaler_running(LATE_A, LATE_B));
+        assert_eq!(
+            native_status(true, LATE_A, LATE_B, 1920, 1080),
+            Some(NativeStatus {
+                state: HDMI_STATE_UP,
+                width: 1920,
+                height: 1080,
+            })
+        );
+        // The size is the one the apply measured. A different mode is
+        // not rewritten, and a missing axis is not filled in.
+        assert_eq!(
+            native_status(true, LATE_A, LATE_B, 1280, 720),
+            Some(NativeStatus {
+                state: HDMI_STATE_UP,
+                width: 1280,
+                height: 720,
+            })
+        );
+        assert_eq!(native_status(true, LATE_A, LATE_B, 0, 1080), None);
+        assert_eq!(native_status(true, LATE_A, LATE_B, 1920, 0), None);
+        // A failed apply keeps the firmware probe, even when the scaler runs.
+        assert_eq!(native_status(false, LATE_A, LATE_B, 1920, 1080), None);
+    }
+
+    #[test]
+    fn native_status_requires_run_and_a_moving_line() {
+        // Same RUN word twice: the line counter did not advance.
+        assert!(!scaler_running(LATE_A, LATE_A));
+        assert_eq!(native_status(true, LATE_A, LATE_A, 1920, 1080), None);
+        // Frame-count bit only (bit 12). The line field is unchanged.
+        assert_eq!(
+            native_status(true, LATE_A, LATE_A + 0x1000, 1920, 1080),
+            None
+        );
+        // INIT, disabled, and EOF are not RUN, even when the low bits move.
+        assert_eq!(
+            native_status(true, 0x400f_8070, 0x400f_8098, 1920, 1080),
+            None
+        );
+        assert_eq!(
+            native_status(true, 0x000f_8070, 0x000f_8098, 1920, 1080),
+            None
+        );
+        assert_eq!(
+            native_status(true, 0xc00f_8070, 0xc00f_8098, 1920, 1080),
+            None
+        );
+        // One RUN read is not a running channel.
+        assert_eq!(native_status(true, LATE_A, 0xc00f_8098, 1920, 1080), None);
+        // A faulting load is `0xffffffff` (mode 3), not RUN.
+        assert_eq!(native_status(true, 0xffff_ffff, LATE_B, 1920, 1080), None);
+        // The line counter may wrap. Different low 12 bits still count.
+        assert_eq!(
+            native_status(true, 0xa00f_8fff, 0xa00f_8000, 640, 480),
+            Some(NativeStatus {
+                state: HDMI_STATE_UP,
+                width: 640,
+                height: 480,
+            })
+        );
+        // The single verify word from the same boot is RUN, but one
+        // sample has no second line to compare.
+        assert_eq!(dispstat_mode(0x800d_8425), DISPSTAT_MODE_RUN);
+        assert_eq!(
+            native_status(true, 0x800d_8425, 0x800d_8425, 1920, 1080),
+            None
+        );
     }
 
     #[test]

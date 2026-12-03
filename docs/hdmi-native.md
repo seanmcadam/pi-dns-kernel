@@ -9,7 +9,14 @@ when it is 0. Values outside 0..=2 are rejected.
   pixel valve, or the HVS, and it does not allocate a framebuffer.
 - 2 does the same log, then applies the plan so HDMI1 scans our
   framebuffer. A failure logs the step and leaves the 0.2.25 path to
-  run. Cold boot, Pi 5, and virt are unchanged.
+  run. Cold boot, Pi 5, and virt are unchanged. When the apply returns
+  ok and the late `b` sample shows channel 0 in RUN (both
+  `SCALER_DISPSTAT0` reads have bits 31:30 equal to 2, and the line
+  counter differs), that sample is the authority for `/status`:
+  `hdmi_state` is `up` and `hdmi_mode` is the width and height the
+  apply measured. A failed apply, or a `b` sample that is not RUN,
+  leaves the firmware probe in charge. The refresh is not a status
+  field.
 
 The legacy warm path normally stops on the first high. With the key set
 to 1 or 2 it waits for the same three highs as the re-bring-up and
