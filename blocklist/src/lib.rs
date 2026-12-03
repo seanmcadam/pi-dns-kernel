@@ -14,6 +14,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 pub mod compact;
+pub mod http;
 
 pub const URL_MAX: usize = 8;
 /// Lists named in `BLOCK.JSN`. Status rows stay at [`URL_MAX`].
@@ -1255,15 +1256,47 @@ not a domain line
 
     #[test]
     fn root_subject_matches_its_issuer() {
-        for der in [
-            include_bytes!("../../block-el0/roots/isrgx1.der").as_slice(),
-            include_bytes!("../../block-el0/roots/isrgx2.der").as_slice(),
-            include_bytes!("../../block-el0/roots/digicertg2.der").as_slice(),
+        for (der, mark) in [
+            (
+                include_bytes!("../../block-el0/roots/isrgx1.der").as_slice(),
+                &b"ISRG Root X1"[..],
+            ),
+            (
+                include_bytes!("../../block-el0/roots/isrgx2.der").as_slice(),
+                &b"ISRG Root X2"[..],
+            ),
+            (
+                include_bytes!("../../block-el0/roots/isrgyr.der").as_slice(),
+                &b"Root YR"[..],
+            ),
+            (
+                include_bytes!("../../block-el0/roots/digicertg2.der").as_slice(),
+                &b"DigiCert Global Root G2"[..],
+            ),
+            (
+                include_bytes!("../../block-el0/roots/globalsign.der").as_slice(),
+                &b"GlobalSign Root CA"[..],
+            ),
+            (
+                include_bytes!("../../block-el0/roots/starfieldg2.der").as_slice(),
+                &b"Starfield Services Root Certificate Authority - G2"[..],
+            ),
+            (
+                include_bytes!("../../block-el0/roots/usertrustrsa.der").as_slice(),
+                &b"USERTrust RSA Certification Authority"[..],
+            ),
+            (
+                include_bytes!("../../block-el0/roots/usertrustecc.der").as_slice(),
+                &b"USERTrust ECC Certification Authority"[..],
+            ),
         ] {
             let subject = cert_name(der, true).unwrap();
             let issuer = cert_name(der, false).unwrap();
             assert_eq!(subject, issuer);
-            assert!(subject.len() > 8);
+            assert!(
+                subject.windows(mark.len()).any(|window| window == mark),
+                "missing {mark:?}"
+            );
         }
     }
 

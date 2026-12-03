@@ -539,7 +539,12 @@ fn build_block(out_dir: &Path, manifest_dir: &Path) {
         "Cargo.toml",
         "roots/isrgx1.der",
         "roots/isrgx2.der",
+        "roots/isrgyr.der",
         "roots/digicertg2.der",
+        "roots/globalsign.der",
+        "roots/starfieldg2.der",
+        "roots/usertrustrsa.der",
+        "roots/usertrustecc.der",
     ] {
         println!("cargo:rerun-if-changed={}", dir.join(rel).display());
     }
