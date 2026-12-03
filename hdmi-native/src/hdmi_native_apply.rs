@@ -31,6 +31,8 @@ pub const RECENTER_WAIT_MS: u64 = 20;
 /// physical `0x0400_0000` for 32 MiB and ends at this address. Both sit
 /// below the GPU split, which the firmware takes from the top of RAM.
 /// The scanout is the next reserved object, not a hole inside either one.
+/// The sorted-hash table starts at the first byte after this scanout
+/// (`0x0680_0000`) and is not part of the framebuffer.
 pub const FB_PHYS: u64 = 0x0600_0000;
 /// Four 2 MiB blocks. `mmu::map_framebuffer` retargets whole 2 MiB blocks
 /// to non-cacheable, and one 1920x1080 XRGB frame is 8,294,400 bytes.

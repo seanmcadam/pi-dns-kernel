@@ -1,10 +1,11 @@
-//! Domain table in the dedicated block region, plus the blocker's syscalls.
+//! Domain table in the hash region, plus the blocker's syscalls.
 //!
-//! A lookup reads the published half and does not take the rebuild lock.
+//! A lookup reads the published sorted half and does not take the rebuild
+//! lock. The other half can be filled and sealed without changing answers.
 //! If the blocker is not running, or that half is unpublished, the answer
 //! is "not blocked" and DNS keeps going.
 
-use core::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 use blocklist::{self, URL_MAX};
 use spin::Mutex;
@@ -16,20 +17,13 @@ const URL_KEEP: usize = 160;
 const ERR_KEEP: usize = 48;
 
 static LOCK: Mutex<()> = Mutex::new(());
-/// Slots already zeroed in the inactive half. Zero means the next `begin`
-/// opens that half. Cleared when the half is fully zero. The active half
-/// is not touched, so a lookup does not take this lock.
-static SCRUB_AT: AtomicUsize = AtomicUsize::new(0);
-/// Which half `begin` opened. Inserts and `commit` keep using it after
-/// `SCRUB_AT` returns to zero.
+/// Which half `begin` opened. Inserts and `commit` keep using it. The
+/// active half is not touched, so a lookup does not take this lock.
 static SCRUB_HALF: AtomicU64 = AtomicU64::new(0);
 /// Bumped when a config apply drops the published lists. A scrub that
 /// started before the bump must not commit those names back.
 static DROP_TICK: AtomicU64 = AtomicU64::new(0);
 static SCRUB_TICK: AtomicU64 = AtomicU64::new(0);
-/// 256 KiB per syscall. The owner polls DNS between chunks, and the chunk
-/// itself stays short enough that a query is not stuck behind it.
-const SCRUB_CHUNK: usize = 32 * 1024;
 static BLOCKED: AtomicU64 = AtomicU64::new(0);
 static STATE: AtomicU8 = AtomicU8::new(0);
 static ALLOW_N: AtomicU8 = AtomicU8::new(0);
@@ -74,7 +68,7 @@ pub fn unload() {
         let _guard = LOCK.lock();
         DROP_TICK.fetch_add(1, Ordering::AcqRel);
         if let Some(mem) = region() {
-            blocklist::unpublish_active(mem);
+            blocklist::compact::live_unpublish(mem);
         }
     }
     let _ = clear_rows(0);
@@ -102,8 +96,8 @@ pub fn set_allow(names: &[alloc::string::String]) {
 }
 
 fn region() -> Option<&'static mut [u8]> {
-    let start = block_mem::start();
-    let size = block_mem::size();
+    let start = block_mem::hash_start();
+    let size = block_mem::hash_size();
     if start.is_null() || size < 64 || (start as usize) % 8 != 0 {
         return None;
     }
@@ -129,7 +123,7 @@ pub fn lookup(name: &str) -> u8 {
     let Some(mem) = region() else {
         return 0;
     };
-    if blocklist::pair_lookup(mem, name) {
+    if blocklist::compact::live_contains(mem, blocklist::name_hash(name)) {
         BLOCKED.fetch_add(1, Ordering::Relaxed);
         1
     } else {
@@ -148,23 +142,10 @@ fn allowed(name: &str) -> bool {
     let mut i = 0;
     while i < n {
         let len = lens[i] as usize;
-        if len > 0 && suffix(bytes, &store[i][..len]) {
+        if len > 0 && blocklist::compact::allow_covers(bytes, &store[i][..len]) {
             return true;
         }
         i += 1;
-    }
-    false
-}
-
-fn suffix(name: &[u8], allow: &[u8]) -> bool {
-    if name.len() == allow.len() {
-        return name.eq_ignore_ascii_case(allow);
-    }
-    if name.len() > allow.len() + 1
-        && name[name.len() - allow.len() - 1] == b'.'
-        && name[name.len() - allow.len()..].eq_ignore_ascii_case(allow)
-    {
-        return true;
     }
     false
 }
@@ -218,35 +199,16 @@ fn begin() -> i64 {
     let Some(mem) = region() else {
         return -5;
     };
-    let mut at = SCRUB_AT.load(Ordering::Relaxed);
-    let idx = if at == 0 {
-        let idx = blocklist::pair_inactive(mem);
-        SCRUB_HALF.store(idx, Ordering::Relaxed);
-        SCRUB_TICK.store(DROP_TICK.load(Ordering::Acquire), Ordering::Relaxed);
-        idx
-    } else {
-        SCRUB_HALF.load(Ordering::Relaxed)
-    };
-    let Some(half) = blocklist::pair_half_mut(mem, idx) else {
+    let idx = blocklist::compact::live_inactive(mem);
+    SCRUB_HALF.store(idx, Ordering::Relaxed);
+    SCRUB_TICK.store(DROP_TICK.load(Ordering::Acquire), Ordering::Relaxed);
+    let Some(half) = blocklist::compact::live_half_mut(mem, idx) else {
         return -5;
     };
-    let len = half.len().saturating_sub(32) / 8;
-    if at > len {
-        at = 0;
-    }
-    if at == 0 && !blocklist::open_rebuild(half) {
-        return -5;
-    }
-    let Some((end, slots)) = blocklist::scrub(half, at, SCRUB_CHUNK) else {
-        SCRUB_AT.store(0, Ordering::Relaxed);
-        return -5;
-    };
-    if end >= slots {
-        SCRUB_AT.store(0, Ordering::Relaxed);
+    if blocklist::compact::live_open(half) {
         0
     } else {
-        SCRUB_AT.store(end, Ordering::Relaxed);
-        1
+        -5
     }
 }
 
@@ -257,10 +219,11 @@ fn insert(hash: u64) -> i64 {
     let Some(mem) = region() else {
         return -5;
     };
-    let Some(half) = blocklist::pair_half_mut(mem, SCRUB_HALF.load(Ordering::Relaxed)) else {
+    let Some(half) = blocklist::compact::live_half_mut(mem, SCRUB_HALF.load(Ordering::Relaxed))
+    else {
         return -5;
     };
-    if blocklist::insert(half, hash) {
+    if blocklist::compact::live_append(half, hash) {
         1
     } else {
         0
@@ -272,25 +235,37 @@ fn commit() -> i64 {
         return -11;
     };
     if DROP_TICK.load(Ordering::Acquire) != SCRUB_TICK.load(Ordering::Relaxed) {
-        SCRUB_AT.store(0, Ordering::Relaxed);
         return -1;
     }
     let Some(mem) = region() else {
         return -5;
     };
     let idx = SCRUB_HALF.load(Ordering::Relaxed);
-    let gen = {
-        let Some(half) = blocklist::pair_half_mut(mem, idx) else {
+    let sealed = {
+        let Some(half) = blocklist::compact::live_half_mut(mem, idx) else {
             return -5;
         };
-        let gen = blocklist::generation(half);
-        if gen != 0 && gen % 2 == 1 {
-            blocklist::commit(half);
-        }
-        gen
+        blocklist::compact::live_seal(half, blocklist::compact::SEAL_OPS)
     };
-    if gen != 0 && gen % 2 == 1 {
-        blocklist::pair_set_active(mem, idx);
+    // 1 means the sort is still running. The caller yields so the owner
+    // can poll DNS. Lookups keep reading the other half.
+    if !sealed {
+        return 1;
+    }
+    let publish = {
+        let Some(half) = blocklist::compact::live_half_mut(mem, idx) else {
+            return -5;
+        };
+        let gen = blocklist::compact::live_generation(half);
+        if gen != 0 && !gen.is_multiple_of(2) {
+            blocklist::compact::live_publish(half);
+            true
+        } else {
+            false
+        }
+    };
+    if publish {
+        blocklist::compact::live_set_active(mem, idx);
     }
     0
 }
@@ -331,9 +306,9 @@ fn fill_stats(out: &mut [u8]) -> usize {
     };
     out[0] = state;
     let (domains, size) = if let Some(mem) = region() {
-        (blocklist::pair_count(mem), mem.len() as u64)
+        (blocklist::compact::live_count(mem), mem.len() as u64)
     } else {
-        (0, block_mem::size() as u64)
+        (0, block_mem::hash_size() as u64)
     };
     out[8..16].copy_from_slice(&domains.to_le_bytes());
     out[16..24].copy_from_slice(&BLOCKED.load(Ordering::Relaxed).to_le_bytes());

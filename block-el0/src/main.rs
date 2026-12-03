@@ -338,8 +338,9 @@ fn publish(cfg: &Cfg) -> Option<[u32; NLIST]> {
     let use_latest =
         latest.epoch != cfg.epoch || latest.enabled != cfg.enabled || active_changed(&latest, cfg);
     let cfg = if use_latest { &latest } else { cfg };
-    // Each call zeros a slice and returns. Yielding between slices lets the
-    // owner poll the NIC, so DNS keeps answering while the table is rebuilt.
+    // begin opens the inactive half. A seal step returns 1 until that half
+    // is sorted and published. Yielding between steps lets the owner poll
+    // the NIC, so DNS keeps answering from the other half.
     let mut misses = 0;
     loop {
         match block(0, 0, 0, 0, 0, 0) {
@@ -382,8 +383,21 @@ fn publish(cfg: &Cfg) -> Option<[u32; NLIST]> {
             }
         }
     }
-    if block(2, 0, 0, 0, 0, 0) < 0 {
-        return None;
+    misses = 0;
+    loop {
+        match block(2, 0, 0, 0, 0, 0) {
+            0 => break,
+            1 => {
+                let _ = sys(YIELD, 0, 0, 0, 0, 0, 0);
+            }
+            _ => {
+                misses += 1;
+                if misses >= 8 {
+                    return None;
+                }
+                let _ = sys(YIELD, 0, 0, 0, 0, 0, 0);
+            }
+        }
     }
     let shown = active.min(blocklist::URL_MAX) as u64;
     let tail = if cfg.enabled { shown } else { 0 };

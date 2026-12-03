@@ -111,11 +111,10 @@ SECTIONS
     ASSERT(__block_start > __heap_end, "block region overlaps the heap")
     ASSERT(__block_start > __crash_end, "block region overlaps crash")
 
-    /* HDMI scanout. The block table is the last fixed reservation below
-       the GPU split, so the framebuffer is the next object. 8 MiB is four
-       2 MiB blocks: one 1920x1080 XRGB frame is 8,294,400 bytes, and the
-       strict map retargets whole 2 MiB blocks to non-cacheable. Not loaded
-       and not zeroed. */
+    /* HDMI scanout. 8 MiB is four 2 MiB blocks: one 1920x1080 XRGB frame
+       is 8,294,400 bytes, and the strict map retargets whole 2 MiB blocks
+       to non-cacheable. Not loaded and not zeroed. The sorted-hash table
+       is the next object. */
     .hdmi_fb 0xFFFF000006000000 (NOLOAD) :
     {
         __hdmi_fb_start = .;
@@ -125,4 +124,22 @@ SECTIONS
     ASSERT(__hdmi_fb_start >= __block_end, "hdmi fb overlaps the block table")
     ASSERT(__hdmi_fb_start > __heap_end, "hdmi fb overlaps the heap")
     ASSERT(__hdmi_fb_end - __hdmi_fb_start == 0x800000, "hdmi fb size")
+
+    /* Two sorted-hash copies. 17,000,000 names are 136,000,000 bytes each.
+       Pair head 8, half head 32: raw size 272,000,072, rounded to a 2 MiB
+       map block (0x10400000). Starts at the first byte after the scanout.
+       The default gpu_mem on a Pi 4 with 1 GiB or more is 76 MiB at the
+       top of the first 1 GiB, so ARM RAM in that gigabyte ends at
+       0x3B400000. config.txt does not set gpu_mem. Not loaded, not zeroed. */
+    .hashes 0xFFFF000006800000 (NOLOAD) :
+    {
+        __hash_start = .;
+        . += 0x10400000;
+        __hash_end = .;
+    }
+    ASSERT(__hash_start >= __hdmi_fb_end, "hash table overlaps hdmi")
+    ASSERT(__hash_start > __heap_end, "hash table overlaps the heap")
+    ASSERT(__hash_start > __crash_end, "hash table overlaps crash")
+    ASSERT(__hash_end - __hash_start == 0x10400000, "hash region size")
+    ASSERT(__hash_end <= 0xFFFF00003B400000, "hash table overlaps the GPU split")
 }
