@@ -9,8 +9,9 @@
 //! compact instead of being truncated, and the HTTP body limit stays 4096.
 //! `BLOCK.JSN` is a separate document. It is always pretty-printed, up to
 //! [`BLOCK_DOC_MAX`], because a few dozen lists do not fit in 4096 bytes.
-//! The block page restores that file on its own route. Every other HTTP
-//! body stays at [`UPLOAD_MAX`].
+//! The block page restores that file on its own route. A Pi-hole
+//! `adlists.list` paste uses [`ADLISTS_TEXT_MAX`] on its own route. Every
+//! other HTTP body stays at [`UPLOAD_MAX`].
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
@@ -111,6 +112,12 @@ pub const BLOCK_NOTE_LEN: usize = 80;
 /// bodies stay at [`UPLOAD_MAX`]. The block-file route accepts a larger
 /// body so this document can be restored.
 pub const BLOCK_DOC_MAX: usize = 32 * 1024;
+/// Raw Pi-hole `adlists.list` paste. Sixty-four URLs of [`BLOCK_URL_LEN`]
+/// plus a newline fit (`64 * 161` is 10304), with room for the `#` header
+/// those files carry. A longer paste is rejected whole. The form on the
+/// block page is percent-encoded, so that route allows three times this
+/// plus a short field overhead.
+pub const ADLISTS_TEXT_MAX: usize = 16 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error {
@@ -1583,6 +1590,116 @@ impl BlockDoc {
     }
 }
 
+/// Counts from one `adlists.list` paste. `doc` passed [`BlockDoc::render`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdlistImport {
+    pub added: usize,
+    pub already: usize,
+    pub repeated: usize,
+    pub doc: BlockDoc,
+}
+
+/// Merge Pi-hole `adlists.list` text into `doc`.
+///
+/// Pi-hole's gravity reader keeps a line unless it is empty or starts with
+/// `#`. This also drops one trailing CR and surrounding ASCII spaces and
+/// tabs, so a file saved on Windows still imports, and it ignores one
+/// leading UTF-8 BOM. The block-page form decoder turns each percent-encoded
+/// byte into one character, so that BOM also arrives as U+00EF U+00BB U+00BF.
+/// A comment or a blank line is not a URL. Every other
+/// line must pass [`check_block_url`]. A line that does not is an error.
+/// `doc` is not changed: the caller keeps the previous file.
+///
+/// A URL already in `doc` stays on that row, with its note and enabled
+/// flag. A URL that appears again in the paste is kept once. A new URL is
+/// appended, enabled, with an empty note. `enabled`, `refresh_secs`, and
+/// `allow` stay. The result is still at most [`BLOCK_LIST_MAX`] lists.
+/// One more is an error. This function does not write the file.
+pub fn import_adlists(doc: &BlockDoc, text: &str) -> Result<AdlistImport, Error> {
+    let text = strip_adlist_bom(text);
+    if text.len() > ADLISTS_TEXT_MAX {
+        return Err(Error::new(
+            "adlists",
+            &alloc::format!("exceeds {ADLISTS_TEXT_MAX} bytes"),
+        ));
+    }
+    let mut extra = Vec::new();
+    let mut seen_existing = Vec::new();
+    let mut added = 0usize;
+    let mut already = 0usize;
+    let mut repeated = 0usize;
+    for (index, raw) in text.split('\n').enumerate() {
+        let line = adlist_line(raw);
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if !check_block_url(line) {
+            return Err(Error::new(
+                "adlists",
+                &alloc::format!("line {}: expected http or https url", index + 1),
+            ));
+        }
+        let in_doc = doc.lists.iter().any(|list| list.url == line);
+        let in_new = extra.iter().any(|url| url == line);
+        if in_new || (in_doc && seen_existing.iter().any(|url| url == line)) {
+            repeated += 1;
+        } else if in_doc {
+            already += 1;
+            seen_existing.push(line.to_string());
+        } else {
+            extra.push(line.to_string());
+            added += 1;
+        }
+    }
+    let room = BLOCK_LIST_MAX.saturating_sub(doc.lists.len());
+    if extra.len() > room {
+        let overflow = extra.len() - room;
+        let noun = if overflow == 1 { "list" } else { "lists" };
+        return Err(Error::new(
+            "lists",
+            &alloc::format!(
+                "out of bounds (max {BLOCK_LIST_MAX}); {overflow} new {noun} would not fit"
+            ),
+        ));
+    }
+    let mut next = doc.clone();
+    for url in extra {
+        next.lists.push(MergedList {
+            url,
+            note: String::new(),
+            enabled: true,
+        });
+    }
+    next.render()?;
+    Ok(AdlistImport {
+        added,
+        already,
+        repeated,
+        doc: next,
+    })
+}
+
+/// A raw UTF-8 BOM, or the three characters the form decoder emits for one.
+fn strip_adlist_bom(text: &str) -> &str {
+    if let Some(rest) = text.strip_prefix('\u{feff}') {
+        return rest;
+    }
+    text.strip_prefix("\u{ef}\u{bb}\u{bf}").unwrap_or(text)
+}
+
+/// One trailing CR, then leading and trailing spaces and tabs.
+fn adlist_line(raw: &str) -> &str {
+    let raw = raw.strip_suffix('\r').unwrap_or(raw);
+    raw.trim_matches(|ch: char| ch == ' ' || ch == '\t')
+}
+
+/// The `adlists` field of the block-page form. The decoded text, not the
+/// percent-encoded body, has to fit in [`ADLISTS_TEXT_MAX`].
+pub fn posted_adlists(body: &str) -> Result<String, Error> {
+    let raw = form_value(body, "adlists").ok_or_else(|| Error::new("adlists", "missing"))?;
+    decode_form_value_max(raw, ADLISTS_TEXT_MAX)
+}
+
 /// Apply one page edit. The input is not changed. A 65th list, a duplicate
 /// URL, a missing URL, or a document that fails [`BlockDoc::render`] is an
 /// error and the caller keeps the previous file.
@@ -2942,5 +3059,179 @@ mod tests {
             assert!(commit_block_upload(&mut stored, &compact).is_err());
             assert_eq!(stored.as_deref(), Some(again.as_str()));
         }
+    }
+
+    fn filled(count: usize) -> BlockDoc {
+        let mut doc = BlockDoc::empty();
+        let mut index = 0;
+        while index < count {
+            let url = alloc::format!("https://example.com/n{index}.txt");
+            doc = apply_block_edit(&doc, add(&url, "kept", index != 1)).unwrap();
+            index += 1;
+        }
+        doc
+    }
+
+    #[test]
+    fn adlists_paste_merges_and_skips_comments() {
+        assert!(64 * (BLOCK_URL_LEN + 1) <= ADLISTS_TEXT_MAX);
+        assert_eq!(ADLISTS_TEXT_MAX, 16 * 1024);
+        let mut doc = apply_block_edit(
+            &BlockDoc::empty(),
+            add("https://example.com/keep.txt", "say \"hi\"", false),
+        )
+        .unwrap();
+        doc = apply_block_edit(
+            &doc,
+            BlockEdit::Settings {
+                enabled: true,
+                refresh_secs: 7_200,
+                allow: vec![String::from("ok.example")],
+            },
+        )
+        .unwrap();
+        let before = doc.clone();
+        let text = concat!(
+            "\u{feff}# Pi-hole adlists.list\r\n",
+            "\r\n",
+            "https://example.com/keep.txt\r\n",
+            "https://example.com/new.txt\r\n",
+            "https://example.com/new.txt\r\n",
+            "  https://example.com/second.txt  \r\n",
+            "# https://example.com/off.txt\n",
+            "http://10.0.2.2/list.txt\n",
+        );
+        let imported = import_adlists(&doc, text).unwrap();
+        assert_eq!(imported.added, 3);
+        assert_eq!(imported.already, 1);
+        assert_eq!(imported.repeated, 1);
+        assert_eq!(doc, before);
+        assert!(imported.doc.enabled);
+        assert_eq!(imported.doc.refresh_secs, 7_200);
+        assert_eq!(imported.doc.allow, vec![String::from("ok.example")]);
+        assert_eq!(imported.doc.lists.len(), 4);
+        assert_eq!(imported.doc.lists[0].url, "https://example.com/keep.txt");
+        assert_eq!(imported.doc.lists[0].note, "say \"hi\"");
+        assert!(!imported.doc.lists[0].enabled);
+        assert_eq!(imported.doc.lists[1].url, "https://example.com/new.txt");
+        assert!(imported.doc.lists[1].enabled);
+        assert_eq!(imported.doc.lists[1].note, "");
+        assert_eq!(imported.doc.lists[2].url, "https://example.com/second.txt");
+        assert_eq!(imported.doc.lists[3].url, "http://10.0.2.2/list.txt");
+        let urls: Vec<&str> = imported
+            .doc
+            .lists
+            .iter()
+            .map(|list| list.url.as_str())
+            .collect();
+        assert!(!urls.contains(&"https://example.com/off.txt"));
+        let form_bom = "\u{ef}\u{bb}\u{bf}# form bom\nhttps://example.com/form.txt\n";
+        let formed = import_adlists(&imported.doc, form_bom).unwrap();
+        assert_eq!(formed.added, 1);
+        assert_eq!(
+            formed.doc.lists.last().unwrap().url,
+            "https://example.com/form.txt"
+        );
+        let quiet = import_adlists(&imported.doc, "# nothing\n\n").unwrap();
+        assert_eq!(quiet.added, 0);
+        assert_eq!(quiet.already, 0);
+        assert_eq!(quiet.repeated, 0);
+        assert_eq!(quiet.doc, imported.doc);
+    }
+
+    #[test]
+    fn adlists_paste_rejects_a_bad_line_and_the_65th_list() {
+        let doc = filled(2);
+        let err = import_adlists(&doc, "#\n\nftp://example.com/a\n").unwrap_err();
+        assert_eq!(err.text(), "adlists: line 3: expected http or https url");
+        assert_eq!(doc.lists.len(), 2);
+        let inline = import_adlists(&doc, "https://example.com/a.txt # note\n").unwrap_err();
+        assert_eq!(inline.text(), "adlists: line 1: expected http or https url");
+        let long = "https://example.com/".to_string() + &"a".repeat(BLOCK_URL_LEN);
+        let err = import_adlists(&doc, &long).unwrap_err();
+        assert!(err.text().contains("line 1"));
+        let full = filled(BLOCK_LIST_MAX);
+        let err = import_adlists(&full, "https://example.com/one-more.txt\n").unwrap_err();
+        assert_eq!(
+            err.text(),
+            "lists: out of bounds (max 64); 1 new list would not fit"
+        );
+        assert_eq!(full.lists.len(), BLOCK_LIST_MAX);
+        let mut many = String::new();
+        let mut index = 0;
+        while index < BLOCK_LIST_MAX + 1 {
+            many.push_str(&alloc::format!("https://example.com/u{index}.txt\n"));
+            index += 1;
+        }
+        let err = import_adlists(&BlockDoc::empty(), &many).unwrap_err();
+        assert_eq!(
+            err.text(),
+            "lists: out of bounds (max 64); 1 new list would not fit"
+        );
+        let mut big = String::from("#");
+        while big.len() <= ADLISTS_TEXT_MAX {
+            big.push('x');
+        }
+        let err = import_adlists(&doc, &big).unwrap_err();
+        assert_eq!(
+            err.text(),
+            alloc::format!("adlists: exceeds {ADLISTS_TEXT_MAX} bytes")
+        );
+        assert_eq!(doc.lists.len(), 2);
+    }
+
+    #[test]
+    fn sixty_four_max_length_urls_fit_in_one_adlists_paste() {
+        let mut text = String::new();
+        let mut index = 0;
+        while index < BLOCK_LIST_MAX {
+            let url = alloc::format!(
+                "https://example.com/{}{}.txt",
+                index,
+                "a".repeat(BLOCK_URL_LEN)
+            );
+            let url = url[..BLOCK_URL_LEN].to_string();
+            assert!(check_block_url(&url), "{url}");
+            text.push_str(&url);
+            text.push('\n');
+            index += 1;
+        }
+        assert!(text.len() <= ADLISTS_TEXT_MAX, "len {}", text.len());
+        let imported = import_adlists(&BlockDoc::empty(), &text).unwrap();
+        assert_eq!(imported.added, BLOCK_LIST_MAX);
+        assert_eq!(imported.doc.lists.len(), BLOCK_LIST_MAX);
+        assert!(imported
+            .doc
+            .lists
+            .iter()
+            .all(|list| list.enabled && list.note.is_empty()));
+        let room = filled(BLOCK_LIST_MAX - 2);
+        let mut again = String::from("# again\n");
+        again.push_str(&alloc::format!("{}\n", room.lists[0].url));
+        again.push_str("https://example.com/extra-a.txt\n");
+        again.push_str("https://example.com/extra-b.txt\n");
+        again.push_str("https://example.com/extra-a.txt\n");
+        let imported = import_adlists(&room, &again).unwrap();
+        assert_eq!(imported.added, 2);
+        assert_eq!(imported.already, 1);
+        assert_eq!(imported.repeated, 1);
+        assert_eq!(imported.doc.lists.len(), BLOCK_LIST_MAX);
+        assert_eq!(imported.doc.lists[1].note, "kept");
+        let err = import_adlists(
+            &imported.doc,
+            "https://example.com/extra-c.txt\nhttps://example.com/extra-d.txt\n",
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.text(),
+            "lists: out of bounds (max 64); 2 new lists would not fit"
+        );
+        let raw = "a".repeat(ADLISTS_TEXT_MAX + 1);
+        let body = alloc::format!("csrf=abcdef&adlists={raw}");
+        let err = posted_adlists(&body).unwrap_err();
+        assert!(err.text().contains("16384"));
+        let ok = posted_adlists("adlists=https%3A%2F%2Fexample.com%2Fa.txt%0A").unwrap();
+        assert_eq!(ok, "https://example.com/a.txt\n");
+        assert!(posted_adlists("csrf=abcdef").is_err());
     }
 }

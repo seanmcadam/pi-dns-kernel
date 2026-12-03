@@ -370,7 +370,7 @@ if grep -q "DNS Server ready" qemu/boot-output.txt && \
    grep -q "MMU and caches enabled" qemu/boot-output.txt && \
    grep -q "Entered at EL1" qemu/boot-output.txt && \
    grep -q "Running at EL1" qemu/boot-output.txt && \
-   grep -q "version 0.3.37" qemu/boot-output.txt && \
+   grep -q "version 0.3.38" qemu/boot-output.txt && \
    grep -q "boot unknown" qemu/boot-output.txt; then
     echo "✓ Kernel booted successfully"
     TESTS_PASSED=$((TESTS_PASSED + 1))
@@ -484,7 +484,7 @@ echo "Test 5: HTTP GET /status"
 if command -v curl &> /dev/null; then
     if timeout 5 curl -s -u admin:admin http://127.0.0.1:${HTTP_HOST_PORT}/status > qemu/http-status.txt 2>&1; then
         RESULT=$(cat qemu/http-status.txt)
-        if echo "$RESULT" | grep -q '"status":"running"' && echo "$RESULT" | grep -q '"version":"0.3.37"'; then
+        if echo "$RESULT" | grep -q '"status":"running"' && echo "$RESULT" | grep -q '"version":"0.3.38"'; then
             echo "✓ HTTP request successful, server is running"
             TESTS_PASSED=$((TESTS_PASSED + 1))
         else
@@ -661,7 +661,7 @@ if html.lstrip().startswith("{"):
 if forced.get("status") != "running" or plain.get("status") != "running":
     print("json", forced.get("status"), plain.get("status"))
     sys.exit(1)
-if forced.get("version") != plain.get("version") or "0.3.37" not in html:
+if forced.get("version") != plain.get("version") or "0.3.38" not in html:
     print("version", forced.get("version"), plain.get("version"))
     sys.exit(1)
 if "<pre>" not in dns_page or "&quot;upstreams&quot;: [" not in dns_page:
@@ -3094,12 +3094,12 @@ def uptime():
     return json.loads(page)
 
 status, home, _ = req("GET", "/")
-if status != 200 or b'href="/firmware"' not in home or b"0.3.37" not in home:
+if status != 200 or b'href="/firmware"' not in home or b"0.3.38" not in home:
     fail("home missing firmware link %s" % home[:300])
 status, page, _ = req("GET", "/firmware")
 if status != 200 or b"Firmware update" not in page or b"FWTEST.BIN" not in page:
     fail("firmware page %s %s" % (status, page[:300]))
-if b"tryboot flag: no" not in page or b"confirm('Reboot this machine?')" not in page or b"0.3.37" not in page or b"Promote" not in page or b"Rollback" not in page:
+if b"tryboot flag: no" not in page or b"confirm('Reboot this machine?')" not in page or b"0.3.38" not in page or b"Promote" not in page or b"Rollback" not in page:
     fail("firmware page flags %s" % page[:400])
 status, _, _ = req("GET", "/firmware", auth=False)
 if status != 401:
@@ -3115,7 +3115,7 @@ doc = uptime()
 for key in ("version", "fw_staged", "fw_bytes", "fw_backup", "fw_tryboot", "fw_tryboot_hw", "fw_tryboot_file", "fw_temp", "fw_sha256", "fw_result", "fw_phase", "fw_progress", "fw_total", "fw_booted", "fw_boot_sha256", "fw_bak"):
     if key not in doc:
         fail("status missing %s" % key)
-if doc["fw_backup"] != 1 or doc["fw_tryboot_hw"] != 0 or doc["fw_tryboot"] != 0 or doc["fw_tryboot_file"] != 0 or doc["fw_staged"] != 0 or doc["version"] != "0.3.37" or doc["fw_booted"] != "unknown":
+if doc["fw_backup"] != 1 or doc["fw_tryboot_hw"] != 0 or doc["fw_tryboot"] != 0 or doc["fw_tryboot_file"] != 0 or doc["fw_staged"] != 0 or doc["version"] != "0.3.38" or doc["fw_booted"] != "unknown":
     fail("initial firmware status %s" % doc)
 if doc.get("fs_mounted") != 1 or doc.get("sd_state") != "virtio" or doc.get("sd_blocks", 0) < 1 or doc.get("sd_error") != "" or doc.get("sd_mode") != "none" or doc.get("sd_clock_hz") != 0:
     fail("sd status %s" % {k: doc.get(k) for k in ("sd_state", "sd_error", "sd_blocks", "fs_mounted", "sd_mode", "sd_clock_hz")})
@@ -3362,12 +3362,12 @@ while time.time() < deadline:
         serial = open(serial_path, "rb").read()
         if b"power: reboot" not in serial or b"power: psci reset" not in serial:
             fail("firmware reboot did not log the reset")
-        if doc.get("fw_booted") != "unknown" or doc.get("fw_result") == "reboot requested" or doc.get("version") != "0.3.37":
+        if doc.get("fw_booted") != "unknown" or doc.get("fw_result") == "reboot requested" or doc.get("version") != "0.3.38":
             fail("boot report %s" % {k: doc.get(k) for k in ("fw_booted", "fw_result", "version")})
         if doc.get("fw_result") != "normal boot":
             fail("stale reboot result %s" % doc.get("fw_result"))
         serial_now = open(serial_path, "rb").read()
-        if b"version 0.3.37" not in serial_now or b"boot unknown" not in serial_now:
+        if b"version 0.3.38" not in serial_now or b"boot unknown" not in serial_now:
             fail("boot log missing version")
         print("reboot", before, doc["uptime"], "banners", old_n, new_n)
         break
@@ -5474,6 +5474,165 @@ if cmp -s /tmp/block-round.json /tmp/block-after-cap.json; then
     TESTS_PASSED=$((TESTS_PASSED + 1))
 else
     echo "✗ BLOCK.JSN changed when the list cap was hit"
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
+
+if echo "$BLOCK_PAGE" | grep -q "Import adlists.list" && echo "$BLOCK_PAGE" | grep -q 'action="/block/import"' && echo "$BLOCK_PAGE" | grep -q "16384" && echo "$BLOCK_PAGE" | grep -q "at most 64 lists"; then
+    echo "✓ /block offers an adlists.list paste"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    echo "✗ /block is missing the adlists.list paste"
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
+
+IMP_UNAUTH=$(curl -s -o /dev/null -w "%{http_code}" --max-time 10 -X POST \
+    --data "adlists=https://example.com/a.txt" \
+    "http://127.0.0.1:${HTTP_HOST_PORT}/block/import" 2>/dev/null || echo "000")
+IMP_GET=$(curl -s -u admin:admin -o /dev/null -w "%{http_code}" --max-time 10 \
+    "http://127.0.0.1:${HTTP_HOST_PORT}/block/import" 2>/dev/null || echo "000")
+IMP_NOCSRF=$(curl -s -u admin:admin --max-time 10 -o /tmp/adlists-csrf.txt -w "%{http_code}" -X POST \
+    --data "adlists=https://example.com/a.txt" \
+    "http://127.0.0.1:${HTTP_HOST_PORT}/block/import" 2>/dev/null || echo "000")
+if [ "$IMP_UNAUTH" = "401" ] && [ "$IMP_GET" = "405" ] && [ "$IMP_NOCSRF" = "403" ] && grep -q "^csrf$" /tmp/adlists-csrf.txt; then
+    echo "✓ adlists import requires auth, POST, and csrf"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    echo "✗ adlists import gates returned $IMP_UNAUTH $IMP_GET $IMP_NOCSRF"
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
+
+if python3 - "$BLOCK_TOKEN" "$HTTP_HOST_PORT" <<'PY'
+import json, pathlib, sys, urllib.error, urllib.parse, urllib.request
+token, port = sys.argv[1], sys.argv[2]
+base = "http://127.0.0.1:%s" % port
+auth = "Basic YWRtaW46YWRtaW4="
+
+def call(path, data=None, headers=None):
+    req = urllib.request.Request(base + path, data=data, method="POST" if data is not None else "GET")
+    req.add_header("Authorization", auth)
+    for key, value in (headers or {}).items():
+        req.add_header(key, value)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return resp.status, resp.read()
+    except urllib.error.HTTPError as err:
+        return err.code, err.read()
+
+text = (
+    "\ufeff# Pi-hole adlists.list\r\n"
+    "\r\n"
+    "https://example.com/new.txt\r\n"
+    "http://example.com/list.txt\r\n"
+    "https://example.com/new.txt\r\n"
+    "  https://example.com/second.txt  \r\n"
+    "# https://example.com/off.txt\n"
+    "http://10.0.2.2/lan.txt\n"
+)
+body = urllib.parse.urlencode({"csrf": token, "adlists": text}).encode()
+status, page = call("/block/import", body, {"Content-Type": "application/x-www-form-urlencoded"})
+want = b"Import added 3 lists. 1 already stored. 1 repeated line kept once."
+if status != 200 or want not in page or b"https://example.com/off.txt" in page:
+    print("import", status, page[:400])
+    sys.exit(1)
+status, raw = call("/config/file/block")
+pathlib.Path("/tmp/block-after-import.json").write_bytes(raw)
+doc = json.loads(raw)
+urls = [item["url"] for item in doc["lists"]]
+if urls != [
+    "http://example.com/list.txt",
+    "https://example.com/new.txt",
+    "https://example.com/second.txt",
+    "http://10.0.2.2/lan.txt",
+]:
+    print("urls", urls)
+    sys.exit(1)
+kept = doc["lists"][0]
+if kept["note"] != "lan" or kept["enabled"] != 1:
+    print("kept", kept)
+    sys.exit(1)
+for item in doc["lists"][1:]:
+    if item["note"] != "" or item["enabled"] != 1:
+        print("new", item)
+        sys.exit(1)
+if doc["version"] != 2 or doc["enabled"] != 1 or doc["refresh_secs"] != 7200 or doc["allow"] != ["example.org"]:
+    print("header", doc["enabled"], doc["refresh_secs"], doc["allow"])
+    sys.exit(1)
+if not raw.startswith(b"{\n"):
+    print("not pretty")
+    sys.exit(1)
+status, quiet = call(
+    "/block/import",
+    urllib.parse.urlencode({"csrf": token, "adlists": "# nothing\n\n"}).encode(),
+    {"Content-Type": "application/x-www-form-urlencoded"},
+)
+if status != 200 or b"Import added 0 lists. 0 already stored. 0 repeated lines kept once." not in quiet:
+    print("quiet", status, quiet[:240])
+    sys.exit(1)
+status, again = call("/config/file/block")
+if again != raw:
+    print("quiet rewrite")
+    sys.exit(1)
+status, bad = call(
+    "/block/import",
+    urllib.parse.urlencode({"csrf": token, "adlists": "https://example.com/third.txt\nftp://example.com/nope.txt\n"}).encode(),
+    {"Content-Type": "application/x-www-form-urlencoded"},
+)
+if status != 400 or b"adlists: line 2: expected http or https url" not in bad:
+    print("bad line", status, bad[:200])
+    sys.exit(1)
+status, after_bad = call("/config/file/block")
+if after_bad != raw:
+    print("bad line wrote")
+    sys.exit(1)
+status, raw_add = call(
+    "/block/import",
+    b"https://example.com/raw.txt\n",
+    {"Content-Type": "text/plain", "X-CSRF": token},
+)
+if status != 200 or b"Import added 1 list. 0 already stored. 0 repeated lines kept once." not in raw_add:
+    print("raw", status, raw_add[:240])
+    sys.exit(1)
+if b"https://example.com/raw.txt" not in raw_add:
+    print("raw missing url")
+    sys.exit(1)
+status, mid = call("/config/file/block")
+pathlib.Path("/tmp/block-before-overflow.json").write_bytes(mid)
+extra = "".join("https://example.com/over%d.txt\n" % i for i in range(64))
+status, overflow = call(
+    "/block/import",
+    extra.encode(),
+    {"Content-Type": "text/plain", "X-CSRF": token},
+)
+if status != 400 or b"out of bounds (max 64)" not in overflow or b"would not fit" not in overflow:
+    print("overflow", status, overflow[:240])
+    sys.exit(1)
+status, after_over = call("/config/file/block")
+if after_over != mid:
+    print("overflow wrote")
+    sys.exit(1)
+huge = b"x" * 20000
+status, sized = call("/block/import", huge, {"Content-Type": "text/plain", "X-CSRF": token})
+if status != 400 or b"adlists: exceeds 16384 bytes" not in sized:
+    print("size", status, sized[:200])
+    sys.exit(1)
+status, after_size = call("/config/file/block")
+if after_size != mid:
+    print("size wrote")
+    sys.exit(1)
+PY
+then
+    echo "✓ adlists.list import merged, rejected a bad line, and stopped at 64"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    echo "✗ adlists.list import failed"
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
+curl -s -u admin:admin --max-time 10 "http://127.0.0.1:${HTTP_HOST_PORT}/config/file/config" > /tmp/block-config-after-import.json 2>/dev/null || true
+if cmp -s /tmp/original-block-config.json /tmp/block-config-after-import.json; then
+    echo "✓ CONFIG.JSN was left untouched by the adlists import"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    echo "✗ CONFIG.JSN changed during the adlists import"
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
 
