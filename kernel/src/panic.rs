@@ -22,13 +22,16 @@ fn panic(info: &PanicInfo) -> ! {
         #[cfg(not(feature = "board-pi4"))]
         halt();
     }
-    let _ = writeln!(UartWriter, "\r\n!!! KERNEL PANIC !!!\r\n{}\r\n", info);
     let (file, line) = match info.location() {
         Some(loc) => (loc.file().as_bytes(), loc.line()),
         None => (b"".as_slice(), 0),
     };
-    let mut msg = [0u8; 48];
-    let msg_len = {
+    // One past PREINIT_REASON_MAX so the alloc-before-init line fits whole.
+    let mut msg = [0u8; crate::crash_rec::PREINIT_REASON_MAX + 1];
+    let preinit = crate::memory::preinit_alloc();
+    let msg_len = if let Some((size, lr)) = preinit {
+        crate::crash_rec::format_alloc_before_init(&mut msg, size as u64, lr as u64)
+    } else {
         let mut cap = Msg {
             buf: &mut msg,
             n: 0,
@@ -36,6 +39,18 @@ fn panic(info: &PanicInfo) -> ! {
         let _ = write!(cap, "{}", info.message());
         cap.n
     };
+    if preinit.is_some() {
+        match core::str::from_utf8(&msg[..msg_len]) {
+            Ok(text) => {
+                let _ = writeln!(UartWriter, "\r\n!!! KERNEL PANIC !!!\r\n{}\r\n", text);
+            }
+            Err(_) => {
+                let _ = writeln!(UartWriter, "\r\n!!! KERNEL PANIC !!!\r\n{}\r\n", info);
+            }
+        }
+    } else {
+        let _ = writeln!(UartWriter, "\r\n!!! KERNEL PANIC !!!\r\n{}\r\n", info);
+    }
     let mut raw = [0u8; 80];
     let n = crate::fault_log::format_panic_line(&mut raw, b"kern", file, line, &msg[..msg_len]);
     if let Ok(text) = core::str::from_utf8(&raw[..n]) {

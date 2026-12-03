@@ -26,9 +26,15 @@ const NAME_MAX: usize = 16;
 const ID_MAX: usize = 32;
 
 /// Full record size. A loop-only slot is [`LOOP_LEN`] bytes.
-/// 1328 is the previous layout, still accepted. 1336 adds `unix_secs`.
+/// 1328 is the original layout. 1336 adds `unix_secs`. 1352 adds
+/// `heap_used` and `heap_peak`. Older lengths still load.
 pub const RECORD_LEN_V1: usize = 1328;
-pub const RECORD_LEN: usize = 1336;
+pub const RECORD_LEN_V2: usize = 1336;
+pub const RECORD_LEN: usize = 1352;
+
+/// Longest `alloc before init size=<digits> lr=<16 hex>` line.
+/// Twenty digits covers a `u64` size.
+pub const PREINIT_REASON_MAX: usize = 63;
 
 pub fn kind_name(kind: u16) -> &'static str {
     match kind {
@@ -132,6 +138,10 @@ pub struct Draft<'a> {
     pub boot_id: &'a [u8],
     /// Unix seconds at the crash, or 0 when the clock was not synced.
     pub unix_secs: u64,
+    /// Bytes in live heap blocks at the crash, headers included.
+    pub heap_used: u64,
+    /// High water of `heap_used` since `init`, or 0 when the heap never started.
+    pub heap_peak: u64,
 }
 
 pub struct Record {
@@ -158,6 +168,8 @@ pub struct Record {
     pub boot_id: [u8; ID_MAX],
     pub boot_n: usize,
     pub unix_secs: u64,
+    pub heap_used: u64,
+    pub heap_peak: u64,
 }
 
 /// `None` when the slot is empty, short, or the checksum does not match.
@@ -172,7 +184,7 @@ pub fn load_loop(raw: &[u8]) -> Option<LoopState> {
     if len < LOOP_LEN || len as usize > raw.len() {
         return None;
     }
-    if len != LOOP_LEN && len as usize != RECORD_LEN && len as usize != RECORD_LEN_V1 {
+    if len != LOOP_LEN && !known_record(len as usize) {
         return None;
     }
     if read_u32(raw, OFF_SUM) != checksum(&raw[..len as usize]) {
@@ -188,7 +200,7 @@ pub fn load_loop(raw: &[u8]) -> Option<LoopState> {
 pub fn load_record(raw: &[u8]) -> Option<Record> {
     let state = load_loop(raw)?;
     let len = read_u32(raw, 8) as usize;
-    if (len != RECORD_LEN && len != RECORD_LEN_V1) || raw.len() < len {
+    if !known_record(len) || raw.len() < len {
         return None;
     }
     let kind = read_u16(raw, 6);
@@ -223,10 +235,18 @@ pub fn load_record(raw: &[u8]) -> Option<Record> {
     version[..ver_n].copy_from_slice(&raw[1276..1276 + ver_n]);
     let mut boot_id = [0u8; ID_MAX];
     boot_id[..id_n].copy_from_slice(&raw[1296..1296 + id_n]);
-    let unix_secs = if len >= RECORD_LEN {
+    let unix_secs = if len >= RECORD_LEN_V2 {
         read_u64(raw, RECORD_LEN_V1)
     } else {
         0
+    };
+    let (heap_used, heap_peak) = if len >= RECORD_LEN {
+        (
+            read_u64(raw, RECORD_LEN_V2),
+            read_u64(raw, RECORD_LEN_V2 + 8),
+        )
+    } else {
+        (0, 0)
     };
     Some(Record {
         state,
@@ -252,7 +272,13 @@ pub fn load_record(raw: &[u8]) -> Option<Record> {
         boot_id,
         boot_n: id_n,
         unix_secs,
+        heap_used,
+        heap_peak,
     })
+}
+
+fn known_record(len: usize) -> bool {
+    len == RECORD_LEN || len == RECORD_LEN_V2 || len == RECORD_LEN_V1
 }
 
 /// Drop the crash text and restart the file sequence.
@@ -338,6 +364,8 @@ pub fn store_record(raw: &mut [u8], draft: &Draft<'_>) -> bool {
     write_u32(raw, 1292, id_n as u32);
     raw[1296..1296 + id_n].copy_from_slice(&draft.boot_id[..id_n]);
     write_u64(raw, RECORD_LEN_V1, draft.unix_secs);
+    write_u64(raw, RECORD_LEN_V2, draft.heap_used);
+    write_u64(raw, RECORD_LEN_V2 + 8, draft.heap_peak);
     let sum = checksum(&raw[..RECORD_LEN]);
     write_u32(raw, OFF_SUM, sum);
     true
@@ -400,8 +428,24 @@ pub fn render(view: &Record, out: &mut [u8]) -> usize {
     }
     n = push(out, n, b"summary ");
     n = push(out, n, &view.summary[..view.summary_n]);
+    n = push(out, n, b"\nheap_used ");
+    n = push_dec(out, n, view.heap_used);
+    n = push(out, n, b"\nheap_peak ");
+    n = push_dec(out, n, view.heap_peak);
     n = push(out, n, b"\n");
     n
+}
+
+/// `alloc before init size=<n> lr=<16 lowercase hex>`.
+///
+/// At most [`PREINIT_REASON_MAX`] bytes. The panic path prints this instead
+/// of the generic out-of-memory line when the heap was not initialized.
+pub fn format_alloc_before_init(out: &mut [u8], size: u64, lr: u64) -> usize {
+    let mut n = 0;
+    n = push(out, n, b"alloc before init size=");
+    n = push_dec(out, n, size);
+    n = push(out, n, b" lr=");
+    push_hex(out, n, lr)
 }
 
 /// IEEE CRC-32 of `raw`, with the checksum field treated as zero.
@@ -490,7 +534,9 @@ mod tests {
             summary: b"data abort ec=25",
             version: b"0.1.81",
             boot_id: b"pi4dns-boot-id:0.1.81",
-            unix_secs: 0,
+            unix_secs: 1_700_000_000,
+            heap_used: 4096,
+            heap_peak: 8192,
         };
         let mut raw = [0u8; SLOT];
         assert!(store_record(&mut raw, &draft));
@@ -506,7 +552,13 @@ mod tests {
             minfmt::crc32_ieee(&raw[..RECORD_LEN], OFF_SUM..OFF_SUM + 4)
         );
         assert_eq!(sum, checksum(&raw[..RECORD_LEN]));
-        assert_eq!(sum, 0x8B6E_AE98);
+        assert_eq!(sum, 0xA9D8_B490);
+        assert_eq!(view_heap(&raw), (4096, 8192));
+    }
+
+    fn view_heap(raw: &[u8]) -> (u64, u64) {
+        let view = load_record(raw).unwrap();
+        (view.heap_used, view.heap_peak)
     }
 
     #[test]
@@ -528,6 +580,8 @@ mod tests {
         assert_eq!(&view.stack[..view.stack_n], &[0xde, 0xad]);
         assert_eq!(&view.log[..view.log_n], b"boot line\n");
         assert_eq!(&view.summary[..view.summary_n], b"data abort ec=25");
+        assert_eq!(view.heap_used, 4096);
+        assert_eq!(view.heap_peak, 8192);
         raw[48] ^= 0xff;
         assert!(load_record(&raw).is_none());
         assert!(load_loop(&raw).is_none());
@@ -620,6 +674,11 @@ mod tests {
         assert!(text.contains("elr 0000000000001234"));
         assert!(text.contains("summary data abort ec=25"));
         assert!(text.contains("boot line"));
+        let summary_at = text.find("summary ").unwrap();
+        let used_at = text.find("\nheap_used 4096\n").unwrap();
+        let peak_at = text.find("\nheap_peak 8192\n").unwrap();
+        assert!(summary_at < used_at && used_at < peak_at);
+        assert!(text.ends_with("heap_peak 8192\n"));
         let mut kept = [0u8; SLOT];
         store_loop(
             &mut kept,
@@ -637,6 +696,52 @@ mod tests {
                 safe: 1,
                 seq: 3,
             }
+        );
+    }
+
+    #[test]
+    fn older_records_load_and_new_lines_stay_at_the_end() {
+        let mut raw = sample();
+        resign(&mut raw, RECORD_LEN_V2);
+        let view = load_record(&raw).unwrap();
+        assert_eq!(view.unix_secs, 1_700_000_000);
+        assert_eq!(view.heap_used, 0);
+        assert_eq!(view.heap_peak, 0);
+        assert_eq!(view.elr, 0x1234);
+        let mut text = [0u8; 2048];
+        let n = render(&view, &mut text);
+        let text = core::str::from_utf8(&text[..n]).unwrap();
+        assert!(text.contains("summary data abort ec=25\n"));
+        assert!(text.ends_with("heap_used 0\nheap_peak 0\n"));
+
+        let mut raw = sample();
+        resign(&mut raw, RECORD_LEN_V1);
+        let view = load_record(&raw).unwrap();
+        assert_eq!(view.unix_secs, 0);
+        assert_eq!(view.heap_used, 0);
+        assert_eq!(view.heap_peak, 0);
+        assert_eq!(&view.summary[..view.summary_n], b"data abort ec=25");
+    }
+
+    fn resign(raw: &mut [u8], len: usize) {
+        write_u32(raw, 8, len as u32);
+        raw[len..RECORD_LEN].fill(0);
+        let sum = checksum(&raw[..len]);
+        write_u32(raw, OFF_SUM, sum);
+    }
+
+    #[test]
+    fn alloc_before_init_reason_names_the_size_and_the_link_register() {
+        let mut buf = [0u8; PREINIT_REASON_MAX];
+        let n = format_alloc_before_init(&mut buf, 40, 0xffff_0000_0009_dc5c);
+        let text = core::str::from_utf8(&buf[..n]).unwrap();
+        assert_eq!(text, "alloc before init size=40 lr=ffff00000009dc5c");
+        let n = format_alloc_before_init(&mut buf, u64::MAX, u64::MAX);
+        assert_eq!(n, PREINIT_REASON_MAX);
+        let text = core::str::from_utf8(&buf[..n]).unwrap();
+        assert_eq!(
+            text,
+            "alloc before init size=18446744073709551615 lr=ffffffffffffffff"
         );
     }
 }

@@ -38,6 +38,9 @@ mod failover;
 mod health;
 
 #[cfg(test)]
+mod early_boot;
+
+#[cfg(test)]
 mod hdmi_decision_tests {
     use super::hdmi_decision::{decide_boot_action, BootDecision};
 

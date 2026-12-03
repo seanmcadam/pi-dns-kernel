@@ -223,18 +223,16 @@ fn fields_from_text(text: &[u8]) -> Option<(u64, &[u8])> {
     let uptime = line_value(text, b"uptime_ms ")
         .and_then(parse_u64)
         .unwrap_or(0);
-    let summary = text
-        .windows(8)
-        .position(|window| window == b"summary ")
-        .map(|at| {
-            let rest = &text[at + 8..];
-            if rest.last() == Some(&b'\n') {
-                &rest[..rest.len() - 1]
-            } else {
-                rest
-            }
-        })?;
+    // Summary is one line. Heap stats are appended after it.
+    let summary = line_value(text, b"summary ")?;
     Some((uptime, summary))
+}
+
+fn heap_water() -> (u64, u64) {
+    match crate::memory::ALLOCATOR.stats_best_effort() {
+        Some((used, peak)) => (used as u64, peak as u64),
+        None => (0, 0),
+    }
 }
 
 fn line_value<'a>(text: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
@@ -381,6 +379,7 @@ pub fn flush_user() {
     }
     let seq = crash_rec::next_seq(prev.seq, present);
     let mut packed = [0u8; crash_rec::RECORD_LEN];
+    let heap = heap_water();
     let draft = Draft {
         kind: crash_rec::KIND_FAULT,
         streak: 0,
@@ -401,6 +400,8 @@ pub fn flush_user() {
         version: version::VERSION.as_bytes(),
         boot_id: version::BOOT_ID_STR.as_bytes(),
         unix_secs: crate::clock::unix_secs().unwrap_or(0).max(0) as u64,
+        heap_used: heap.0,
+        heap_peak: heap.1,
     };
     if !crash_rec::store_record(&mut packed, &draft) {
         return;
@@ -523,6 +524,7 @@ fn capture(
     let mut frames = [0u64; 8];
     let fp = if regs.len() > 29 { regs[29] } else { 0 };
     let frame_n = walk_frames(fp, &mut frames);
+    let heap = heap_water();
     let draft = Draft {
         kind,
         streak: decision.streak,
@@ -543,6 +545,8 @@ fn capture(
         version: version::VERSION.as_bytes(),
         boot_id: version::BOOT_ID_STR.as_bytes(),
         unix_secs: crate::clock::unix_secs().unwrap_or(0).max(0) as u64,
+        heap_used: heap.0,
+        heap_peak: heap.1,
     };
     if !crash_rec::store_record(raw, &draft) {
         BUSY.store(false, Ordering::Release);
