@@ -91,6 +91,8 @@ pub const HTTP_HOLD: u64 = 82;
 
 /// Job ring full. `TCP_CLOSE` restores the previous descriptor kind.
 pub const EAGAIN: i64 = -11;
+/// `CONFIG_READ` which=2 when `BLOCK.JSN` is not on the card.
+pub const BLOCK_ABSENT: i64 = -61;
 
 pub fn sys(num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
     let ret: u64;

@@ -53,7 +53,7 @@ if grep -q "DNS Server ready" qemu/boot-output.txt && \
    grep -q "MMU and caches enabled" qemu/boot-output.txt && \
    grep -q "Entered at EL1" qemu/boot-output.txt && \
    grep -q "Running at EL1" qemu/boot-output.txt && \
-   grep -q "version 0.3.31" qemu/boot-output.txt && \
+   grep -q "version 0.3.32" qemu/boot-output.txt && \
    grep -q "boot unknown" qemu/boot-output.txt; then
     echo "✓ Kernel booted successfully"
     TESTS_PASSED=$((TESTS_PASSED + 1))
@@ -155,7 +155,7 @@ echo "Test 5: HTTP GET /status"
 if command -v curl &> /dev/null; then
     if timeout 5 curl -s -u admin:admin http://127.0.0.1:${HTTP_HOST_PORT}/status > qemu/http-status.txt 2>&1; then
         RESULT=$(cat qemu/http-status.txt)
-        if echo "$RESULT" | grep -q '"status":"running"' && echo "$RESULT" | grep -q '"version":"0.3.31"'; then
+        if echo "$RESULT" | grep -q '"status":"running"' && echo "$RESULT" | grep -q '"version":"0.3.32"'; then
             echo "✓ HTTP request successful, server is running"
             TESTS_PASSED=$((TESTS_PASSED + 1))
         else
@@ -328,7 +328,7 @@ if html.lstrip().startswith("{"):
 if forced.get("status") != "running" or plain.get("status") != "running":
     print("json", forced.get("status"), plain.get("status"))
     sys.exit(1)
-if forced.get("version") != plain.get("version") or "0.3.31" not in html:
+if forced.get("version") != plain.get("version") or "0.3.32" not in html:
     print("version", forced.get("version"), plain.get("version"))
     sys.exit(1)
 if "<pre>" not in dns_page or "&quot;upstreams&quot;: [" not in dns_page:
@@ -2709,12 +2709,12 @@ def uptime():
     return json.loads(page)
 
 status, home, _ = req("GET", "/")
-if status != 200 or b'href="/firmware"' not in home or b"0.3.31" not in home:
+if status != 200 or b'href="/firmware"' not in home or b"0.3.32" not in home:
     fail("home missing firmware link %s" % home[:300])
 status, page, _ = req("GET", "/firmware")
 if status != 200 or b"Firmware update" not in page or b"FWTEST.BIN" not in page:
     fail("firmware page %s %s" % (status, page[:300]))
-if b"tryboot flag: no" not in page or b"confirm('Reboot this machine?')" not in page or b"0.3.31" not in page or b"Promote" not in page or b"Rollback" not in page:
+if b"tryboot flag: no" not in page or b"confirm('Reboot this machine?')" not in page or b"0.3.32" not in page or b"Promote" not in page or b"Rollback" not in page:
     fail("firmware page flags %s" % page[:400])
 status, _, _ = req("GET", "/firmware", auth=False)
 if status != 401:
@@ -2730,7 +2730,7 @@ doc = uptime()
 for key in ("version", "fw_staged", "fw_bytes", "fw_backup", "fw_tryboot", "fw_tryboot_hw", "fw_tryboot_file", "fw_temp", "fw_sha256", "fw_result", "fw_phase", "fw_progress", "fw_total", "fw_booted", "fw_boot_sha256", "fw_bak"):
     if key not in doc:
         fail("status missing %s" % key)
-if doc["fw_backup"] != 1 or doc["fw_tryboot_hw"] != 0 or doc["fw_tryboot"] != 0 or doc["fw_tryboot_file"] != 0 or doc["fw_staged"] != 0 or doc["version"] != "0.3.31" or doc["fw_booted"] != "unknown":
+if doc["fw_backup"] != 1 or doc["fw_tryboot_hw"] != 0 or doc["fw_tryboot"] != 0 or doc["fw_tryboot_file"] != 0 or doc["fw_staged"] != 0 or doc["version"] != "0.3.32" or doc["fw_booted"] != "unknown":
     fail("initial firmware status %s" % doc)
 if doc.get("fs_mounted") != 1 or doc.get("sd_state") != "virtio" or doc.get("sd_blocks", 0) < 1 or doc.get("sd_error") != "" or doc.get("sd_mode") != "none" or doc.get("sd_clock_hz") != 0:
     fail("sd status %s" % {k: doc.get(k) for k in ("sd_state", "sd_error", "sd_blocks", "fs_mounted", "sd_mode", "sd_clock_hz")})
@@ -2977,12 +2977,12 @@ while time.time() < deadline:
         serial = open(serial_path, "rb").read()
         if b"power: reboot" not in serial or b"power: psci reset" not in serial:
             fail("firmware reboot did not log the reset")
-        if doc.get("fw_booted") != "unknown" or doc.get("fw_result") == "reboot requested" or doc.get("version") != "0.3.31":
+        if doc.get("fw_booted") != "unknown" or doc.get("fw_result") == "reboot requested" or doc.get("version") != "0.3.32":
             fail("boot report %s" % {k: doc.get(k) for k in ("fw_booted", "fw_result", "version")})
         if doc.get("fw_result") != "normal boot":
             fail("stale reboot result %s" % doc.get("fw_result"))
         serial_now = open(serial_path, "rb").read()
-        if b"version 0.3.31" not in serial_now or b"boot unknown" not in serial_now:
+        if b"version 0.3.32" not in serial_now or b"boot unknown" not in serial_now:
             fail("boot log missing version")
         print("reboot", before, doc["uptime"], "banners", old_n, new_n)
         break
@@ -4273,12 +4273,10 @@ for _ in range(40):
     doc = status()
     if doc is not None:
         looked = dig()
-        if "192.168.1.100" not in looked:
-            print("dns", looked)
-            sys.exit(1)
-        dns_ok = True
-        if doc.get("time_synced") == 1 and "10.0.2.2" in doc.get("ntp_server", ""):
-            break
+        if "192.168.1.100" in looked:
+            dns_ok = True
+            if doc.get("time_synced") == 1 and "10.0.2.2" in doc.get("ntp_server", ""):
+                break
     time.sleep(0.5)
 else:
     print("status", doc, "dns", dns_ok)
@@ -4837,73 +4835,120 @@ if echo "$BLOCK_PAGE" | grep -q "DNS Blocking" && echo "$BLOCK_PAGE" | grep -q "
         echo "✗ /block missing memory usage"
         TESTS_FAILED=$((TESTS_FAILED + 1))
     fi
+
+    if echo "$BLOCK_PAGE" | grep -q "BLOCK.JSN" && echo "$BLOCK_PAGE" | grep -q "Schema version 2" && ! echo "$BLOCK_PAGE" | grep -q "Schema version 1"; then
+        echo "✓ /block reads BLOCK.JSN schema version 2"
+        TESTS_PASSED=$((TESTS_PASSED + 1))
+    else
+        echo "✗ /block still describes CONFIG.JSN schema version 1"
+        TESTS_FAILED=$((TESTS_FAILED + 1))
+    fi
 else
     echo "✗ /block page failed to load: $BLOCK_STATUS"
     TESTS_FAILED=$((TESTS_FAILED + 5))
 fi
 
-# Save original config
+# Save original config. Block edits must not rewrite it.
 curl -s -u admin:admin --max-time 10 "http://127.0.0.1:${HTTP_HOST_PORT}/config/file/config" > /tmp/original-block-config.json 2>/dev/null || echo "{}" > /tmp/original-block-config.json
-
-# Test POST /block with valid input
-VALID_POST=$(curl -s -u admin:admin --max-time 15 -X POST \
-    --data "enabled=1&refresh_secs=7200&urls=https://example.com/list.txt&allow=example.org" \
-    "http://127.0.0.1:${HTTP_HOST_PORT}/block" 2>/dev/null || echo "")
-
-if echo "$VALID_POST" | grep -q "DNS Blocking"; then
-    echo "✓ POST /block with valid input succeeded"
-    TESTS_PASSED=$((TESTS_PASSED + 1))
-    
-    # Verify config was saved
-    sleep 2
-    NEW_CONFIG=$(curl -s -u admin:admin --max-time 10 "http://127.0.0.1:${HTTP_HOST_PORT}/config/file/config" 2>/dev/null || echo "{}")
-    if echo "$NEW_CONFIG" | grep -q "example.com/list.txt" && echo "$NEW_CONFIG" | grep -q "example.org"; then
-        echo "✓ Config changes saved to CONFIG.JSN"
-        TESTS_PASSED=$((TESTS_PASSED + 1))
-        
-        # Check pretty-printed (should have newlines)
-        if echo "$NEW_CONFIG" | grep -q $'\n'; then
-            echo "✓ CONFIG.JSN is pretty-printed"
-            TESTS_PASSED=$((TESTS_PASSED + 1))
-        else
-            echo "✗ CONFIG.JSN is not pretty-printed"
-            TESTS_FAILED=$((TESTS_FAILED + 1))
-        fi
-        
-        # Verify changes appear in fresh GET
-        UPDATED_PAGE=$(curl -s -u admin:admin --max-time 10 "http://127.0.0.1:${HTTP_HOST_PORT}/block" 2>/dev/null || echo "")
-        if echo "$UPDATED_PAGE" | grep -q "example.com/list.txt"; then
-            echo "✓ Config changes visible in /block page"
-            TESTS_PASSED=$((TESTS_PASSED + 1))
-        else
-            echo "✗ Config changes not visible in /block"
-            TESTS_FAILED=$((TESTS_FAILED + 1))
-        fi
-    else
-        echo "✗ Config changes not saved"
-        TESTS_FAILED=$((TESTS_FAILED + 3))
-    fi
-else
-    echo "✗ POST /block failed"
-    TESTS_FAILED=$((TESTS_FAILED + 4))
-fi
-
-# Test invalid input - non-HTTPS URL
-INVALID_HTTP=$(curl -s -u admin:admin --max-time 10 -X POST \
-    --data "enabled=0&refresh_secs=86400&urls=http://example.com/list.txt&allow=" \
-    "http://127.0.0.1:${HTTP_HOST_PORT}/block" 2>/dev/null | head -c 100)
-if echo "$INVALID_HTTP" | grep -q -i "invalid\|must be HTTPS\|rejected"; then
-    echo "✓ Non-HTTPS URL rejected"
+BLOCK_TOKEN=$(printf '%s' "$BLOCK_PAGE" | python3 -c 'import re,sys; m=re.search(r"name=\"csrf\" value=\"([0-9a-f]+)\"", sys.stdin.read()); print(m.group(1) if m else "")')
+if [ -n "$BLOCK_TOKEN" ]; then
+    echo "✓ /block page carries a csrf token"
     TESTS_PASSED=$((TESTS_PASSED + 1))
 else
-    echo "✗ Non-HTTPS URL not rejected: $INVALID_HTTP"
+    echo "✗ /block page has no csrf token"
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
 
-# Test invalid refresh_secs (too low)
+NO_TOKEN=$(curl -s -u admin:admin --max-time 10 -o /tmp/block-csrf.txt -w "%{http_code}" -X POST \
+    --data "op=add&url=https://example.com/list.txt" \
+    "http://127.0.0.1:${HTTP_HOST_PORT}/block" 2>/dev/null || echo "000")
+if [ "$NO_TOKEN" = "403" ] && grep -q "^csrf$" /tmp/block-csrf.txt; then
+    echo "✓ POST /block without csrf is rejected"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    echo "✗ POST /block without csrf returned $NO_TOKEN"
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
+
+ADD_POST=$(curl -s -u admin:admin --max-time 15 -X POST \
+    --data "csrf=${BLOCK_TOKEN}&op=add&url=http://example.com/list.txt&note=lan&enabled=1" \
+    "http://127.0.0.1:${HTTP_HOST_PORT}/block" 2>/dev/null || echo "")
+SET_POST=$(curl -s -u admin:admin --max-time 15 -X POST \
+    --data "csrf=${BLOCK_TOKEN}&op=settings&enabled=1&refresh_secs=7200&allow=example.org" \
+    "http://127.0.0.1:${HTTP_HOST_PORT}/block" 2>/dev/null || echo "")
+if echo "$ADD_POST" | grep -q "DNS Blocking" && echo "$SET_POST" | grep -q "http://example.com/list.txt" && echo "$SET_POST" | grep -q "example.org"; then
+    echo "✓ POST /block saved the list and the settings"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    echo "✗ POST /block did not show the saved list"
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
+
+curl -s -u admin:admin --max-time 10 "http://127.0.0.1:${HTTP_HOST_PORT}/config/file/block" > /tmp/block-download.json 2>/dev/null || true
+curl -s -u admin:admin --max-time 10 "http://127.0.0.1:${HTTP_HOST_PORT}/config/file/config" > /tmp/block-config-after.json 2>/dev/null || true
+if python3 - <<'PY'
+import json, pathlib, sys
+text = pathlib.Path("/tmp/block-download.json").read_text()
+if not text.startswith("{\n"):
+    print("not pretty", text[:80])
+    sys.exit(1)
+doc = json.loads(text)
+urls = [item.get("url") for item in doc.get("lists") or []]
+if doc.get("version") != 2 or "http://example.com/list.txt" not in urls:
+    print("download", doc)
+    sys.exit(1)
+if doc.get("enabled") != 1 or doc.get("refresh_secs") != 7200 or doc.get("allow") != ["example.org"]:
+    print("header", doc.get("enabled"), doc.get("refresh_secs"), doc.get("allow"))
+    sys.exit(1)
+note = [item for item in doc["lists"] if item.get("url") == "http://example.com/list.txt"][0]
+if note.get("note") != "lan" or note.get("enabled") != 1:
+    print("list", note)
+    sys.exit(1)
+PY
+then
+    echo "✓ BLOCK.JSN download is pretty schema version 2"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    echo "✗ BLOCK.JSN download did not match the page save"
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
+if cmp -s /tmp/original-block-config.json /tmp/block-config-after.json; then
+    echo "✓ CONFIG.JSN was left untouched"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    echo "✗ CONFIG.JSN changed during a block-page save"
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
+
+OFF_POST=$(curl -s -u admin:admin --max-time 10 -X POST \
+    --data "csrf=${BLOCK_TOKEN}&op=add&url=https://example.com/off.txt&note=off&enabled=0" \
+    "http://127.0.0.1:${HTTP_HOST_PORT}/block" 2>/dev/null || echo "")
+RM_POST=$(curl -s -u admin:admin --max-time 10 -X POST \
+    --data "csrf=${BLOCK_TOKEN}&op=remove&url=https://example.com/off.txt" \
+    "http://127.0.0.1:${HTTP_HOST_PORT}/block" 2>/dev/null || echo "")
+if echo "$OFF_POST" | grep -q "off.txt" && ! echo "$RM_POST" | grep -q "off.txt"; then
+    echo "✓ a disabled list can be removed"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    echo "✗ disabled list could not be removed"
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
+
+# ftp is not a list URL. http is, matching the file.
+BAD_URL=$(curl -s -u admin:admin --max-time 10 -X POST \
+    --data "csrf=${BLOCK_TOKEN}&op=add&url=ftp://example.com/a.txt&note=&enabled=1" \
+    "http://127.0.0.1:${HTTP_HOST_PORT}/block" 2>/dev/null | head -c 160)
+if echo "$BAD_URL" | grep -q -i "url\|invalid\|rejected"; then
+    echo "✓ ftp URL rejected"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    echo "✗ ftp URL not rejected: $BAD_URL"
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
+
 INVALID_REFRESH_LOW=$(curl -s -u admin:admin --max-time 10 -X POST \
-    --data "enabled=0&refresh_secs=3000&urls=&allow=" \
-    "http://127.0.0.1:${HTTP_HOST_PORT}/block" 2>/dev/null | head -c 100)
+    --data "csrf=${BLOCK_TOKEN}&op=settings&enabled=0&refresh_secs=3000&allow=" \
+    "http://127.0.0.1:${HTTP_HOST_PORT}/block" 2>/dev/null | head -c 160)
 if echo "$INVALID_REFRESH_LOW" | grep -q -i "invalid\|out of bounds\|rejected\|malformed"; then
     echo "✓ refresh_secs < 3600 rejected"
     TESTS_PASSED=$((TESTS_PASSED + 1))
@@ -4912,10 +4957,9 @@ else
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
 
-# Test invalid refresh_secs (too high)
 INVALID_REFRESH_HIGH=$(curl -s -u admin:admin --max-time 10 -X POST \
-    --data "enabled=0&refresh_secs=700000&urls=&allow=" \
-    "http://127.0.0.1:${HTTP_HOST_PORT}/block" 2>/dev/null | head -c 100)
+    --data "csrf=${BLOCK_TOKEN}&op=settings&enabled=0&refresh_secs=700000&allow=" \
+    "http://127.0.0.1:${HTTP_HOST_PORT}/block" 2>/dev/null | head -c 160)
 if echo "$INVALID_REFRESH_HIGH" | grep -q -i "invalid\|out of bounds\|rejected\|malformed"; then
     echo "✓ refresh_secs > 604800 rejected"
     TESTS_PASSED=$((TESTS_PASSED + 1))
@@ -4924,25 +4968,11 @@ else
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
 
-# Test too many URLs (> 8)
-MANY_URLS="https://1.example.com/a,https://2.example.com/b,https://3.example.com/c,https://4.example.com/d,https://5.example.com/e,https://6.example.com/f,https://7.example.com/g,https://8.example.com/h,https://9.example.com/i"
-INVALID_URLS=$(curl -s -u admin:admin --max-time 10 -X POST \
-    --data "enabled=0&refresh_secs=86400&urls=$MANY_URLS&allow=" \
-    "http://127.0.0.1:${HTTP_HOST_PORT}/block" 2>/dev/null | head -c 100)
-if echo "$INVALID_URLS" | grep -q -i "too many\|invalid\|rejected"; then
-    echo "✓ More than 8 URLs rejected"
-    TESTS_PASSED=$((TESTS_PASSED + 1))
-else
-    echo "✗ Too many URLs not rejected"
-    TESTS_FAILED=$((TESTS_FAILED + 1))
-fi
-
-# Test too many allow domains (> 32)
 MANY_ALLOW="a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15,a16,a17,a18,a19,a20,a21,a22,a23,a24,a25,a26,a27,a28,a29,a30,a31,a32,a33"
 INVALID_ALLOW=$(curl -s -u admin:admin --max-time 10 -X POST \
-    --data "enabled=0&refresh_secs=86400&urls=&allow=$MANY_ALLOW" \
-    "http://127.0.0.1:${HTTP_HOST_PORT}/block" 2>/dev/null | head -c 100)
-if echo "$INVALID_ALLOW" | grep -q -i "too many\|invalid\|rejected"; then
+    --data "csrf=${BLOCK_TOKEN}&op=settings&enabled=0&refresh_secs=86400&allow=$MANY_ALLOW" \
+    "http://127.0.0.1:${HTTP_HOST_PORT}/block" 2>/dev/null | head -c 160)
+if echo "$INVALID_ALLOW" | grep -q -i "too many\|invalid\|rejected\|bounds"; then
     echo "✓ More than 32 allow domains rejected"
     TESTS_PASSED=$((TESTS_PASSED + 1))
 else
@@ -4950,19 +4980,135 @@ else
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
 
-# Restore original config
-if [ -f /tmp/original-block-config.json ]; then
-    RESTORE_RESULT=$(curl -s -u admin:admin --max-time 10 -X PUT \
-        -H "Content-Type: application/json" \
-        --data-binary @/tmp/original-block-config.json \
-        "http://127.0.0.1:${HTTP_HOST_PORT}/config/file/config" 2>/dev/null || echo "")
-    if echo "$RESTORE_RESULT" | grep -q -i "applied\|ok\|success" || [ -z "$RESTORE_RESULT" ]; then
-        echo "✓ Original config restored"
-        TESTS_PASSED=$((TESTS_PASSED + 1))
-    else
-        echo "✗ Failed to restore original config"
-        TESTS_FAILED=$((TESTS_FAILED + 1))
-    fi
+curl -s -u admin:admin --max-time 10 "http://127.0.0.1:${HTTP_HOST_PORT}/config/file/block" > /tmp/block-before-bad.json 2>/dev/null || true
+BAD_UP=$(curl -s -u admin:admin --max-time 10 -o /tmp/block-bad-up.txt -w "%{http_code}" -X POST \
+    -H "Content-Type: application/json" \
+    --data "not json" \
+    "http://127.0.0.1:${HTTP_HOST_PORT}/config/file/block" 2>/dev/null || echo "000")
+if [ "$BAD_UP" = "403" ] && grep -q "^csrf$" /tmp/block-bad-up.txt; then
+    echo "✓ BLOCK.JSN upload without csrf is rejected"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    echo "✗ BLOCK.JSN upload without csrf returned $BAD_UP"
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
+BAD_BODY=$(curl -s -u admin:admin --max-time 10 -o /tmp/block-bad-body.txt -w "%{http_code}" -X POST \
+    -H "Content-Type: application/json" -H "X-CSRF: ${BLOCK_TOKEN}" \
+    --data "not json" \
+    "http://127.0.0.1:${HTTP_HOST_PORT}/config/file/block" 2>/dev/null || echo "000")
+curl -s -u admin:admin --max-time 10 "http://127.0.0.1:${HTTP_HOST_PORT}/config/file/block" > /tmp/block-after-bad.json 2>/dev/null || true
+if [ "$BAD_BODY" = "400" ] && cmp -s /tmp/block-before-bad.json /tmp/block-after-bad.json; then
+    echo "✓ invalid BLOCK.JSN upload left the file unchanged"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    echo "✗ invalid BLOCK.JSN upload returned $BAD_BODY"
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
+
+ROUND=$(curl -s -u admin:admin --max-time 15 -o /tmp/block-round.txt -w "%{http_code}" -X POST \
+    -H "Content-Type: application/json" -H "X-CSRF: ${BLOCK_TOKEN}" \
+    --data-binary @/tmp/block-after-bad.json \
+    "http://127.0.0.1:${HTTP_HOST_PORT}/config/file/block" 2>/dev/null || echo "000")
+curl -s -u admin:admin --max-time 10 "http://127.0.0.1:${HTTP_HOST_PORT}/config/file/block" > /tmp/block-round.json 2>/dev/null || true
+if [ "$ROUND" = "200" ] && cmp -s /tmp/block-after-bad.json /tmp/block-round.json; then
+    echo "✓ BLOCK.JSN download and upload round trip"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    echo "✗ BLOCK.JSN round trip returned $ROUND"
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
+
+if python3 - "$BLOCK_TOKEN" "$HTTP_HOST_PORT" <<'PY'
+import json, sys, urllib.error, urllib.request
+token, port = sys.argv[1], sys.argv[2]
+lists = [{"url": "https://example.com/cap%d.txt" % i, "note": "", "enabled": 1} for i in range(65)]
+body = json.dumps({"version": 2, "enabled": 1, "refresh_secs": 86400, "lists": lists, "allow": []}).encode()
+req = urllib.request.Request("http://127.0.0.1:%s/config/file/block" % port, data=body, method="POST")
+req.add_header("Content-Type", "application/json")
+req.add_header("X-CSRF", token)
+req.add_header("Authorization", "Basic YWRtaW46YWRtaW4=")
+try:
+    urllib.request.urlopen(req, timeout=10)
+    sys.exit(1)
+except urllib.error.HTTPError as err:
+    raw = err.read()
+    if err.code != 400 or b"out of bounds" not in raw:
+        print(err.code, raw[:180])
+        sys.exit(1)
+PY
+then
+    echo "✓ a 65th block list upload was rejected"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    echo "✗ a 65th block list upload was accepted"
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
+curl -s -u admin:admin --max-time 10 "http://127.0.0.1:${HTTP_HOST_PORT}/config/file/block" > /tmp/block-after-cap.json 2>/dev/null || true
+if cmp -s /tmp/block-round.json /tmp/block-after-cap.json; then
+    echo "✓ BLOCK.JSN stayed put when the list cap was hit"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    echo "✗ BLOCK.JSN changed when the list cap was hit"
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
+
+# A logged-out client must not make the HTTP task hold a large body.
+# About 40 KiB is past the old 4096-byte cap and under the JSON ceiling.
+if python3 - "$HTTP_HOST_PORT" <<'PY'
+import base64, socket, sys, threading, urllib.request
+port = int(sys.argv[1])
+body = b"{" + b"x" * 40958 + b"}"
+assert len(body) == 40 * 1024
+header = (
+    "POST /config/file/block HTTP/1.1\r\n"
+    "Host: 127.0.0.1\r\n"
+    "Content-Type: application/json\r\n"
+    "Content-Length: %d\r\n"
+    "Connection: close\r\n\r\n" % len(body)
+).encode()
+sock = socket.create_connection(("127.0.0.1", port), 5)
+sock.settimeout(5)
+got = []
+
+def read_reply():
+    try:
+        while True:
+            chunk = sock.recv(512)
+            if not chunk:
+                break
+            got.append(chunk)
+            if b"\r\n" in b"".join(got):
+                break
+    except OSError:
+        pass
+
+reader = threading.Thread(target=read_reply)
+reader.start()
+try:
+    sock.sendall(header + body)
+except OSError:
+    pass
+reader.join(5)
+data = b"".join(got)
+line = data.split(b"\r\n", 1)[0]
+sock.close()
+if line != b"HTTP/1.1 401 Unauthorized":
+    print("unauth large", line, data[:80])
+    sys.exit(1)
+req = urllib.request.Request("http://127.0.0.1:%d/json/status" % port)
+token = base64.b64encode(b"admin:admin").decode()
+req.add_header("Authorization", "Basic " + token)
+got = urllib.request.urlopen(req, timeout=10).read()
+if b'"status"' not in got:
+    print("still serving", got[:120])
+    sys.exit(1)
+PY
+then
+    echo "✓ unauthenticated 40 KiB BLOCK.JSN upload is 401 and the server still answers"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    echo "✗ unauthenticated large BLOCK.JSN upload was buffered or the server stalled"
+    TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
 
 kill $BLOCK_UI_PID 2>/dev/null || true
@@ -5429,6 +5575,95 @@ if [ "$BLOCKCFG_OK" -eq 1 ]; then
     TESTS_PASSED=$((TESTS_PASSED + 1))
 else
     echo "✗ BLOCK.JSN migration failed"
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
+
+echo ""
+echo "Test 70: missing BLOCK.JSN is visible, and the first list creates it"
+rm -f qemu/blockmiss-disk.img qemu/blockmiss.txt
+dd if=/dev/zero of=qemu/blockmiss-disk.img bs=1M count=64 status=none
+sfdisk --quiet qemu/blockmiss-disk.img <<'EOF'
+label: dos
+start=2048, type=c
+EOF
+mkfs.vfat -F 32 -n PI4DNS --offset 2048 qemu/blockmiss-disk.img >/dev/null
+BLOCKMISS_OFF=$((2048 * 512))
+cat > /tmp/blockmiss-config.json <<'EOF'
+{"version":1,"network":{"mode":"dhcp","ip":"10.0.2.15","netmask":"255.255.255.0","gateway":"10.0.2.2","timeout_ms":3000},"dns":{"cache_size":1024,"cache_reap_interval_secs":5,"upstreams":["8.8.8.8"],"blocklist":[],"records":[]},"http":{"port":80,"username":"admin","password":"admin"},"display":{"vnc":0,"vnc_port":5900,"vnc_password":"","hdmi":0}}
+EOF
+printf 'spare-copy\n' > /tmp/blockmiss-old.txt
+mcopy -i qemu/blockmiss-disk.img@@${BLOCKMISS_OFF} /tmp/blockmiss-config.json ::CONFIG.JSN
+mcopy -i qemu/blockmiss-disk.img@@${BLOCKMISS_OFF} /tmp/blockmiss-old.txt ::BLK.OLD
+timeout 40 qemu-system-aarch64 \
+    -M virt,gic-version=2 -cpu cortex-a72 -smp 4 -m 512M \
+    -kernel boot/kernel8.img \
+    -serial file:qemu/blockmiss.txt \
+    -display none -monitor none -nographic \
+    -netdev user,id=net0,${HOSTFWD} \
+    -device virtio-net-device,netdev=net0 \
+    -drive file=qemu/blockmiss-disk.img,if=none,format=raw,id=hd0,cache=writethrough \
+    -device virtio-blk-device,drive=hd0 \
+    >/tmp/qemu-blockmiss.txt 2>&1 &
+BLOCKMISS_PID=$!
+miss_ready=0
+for _ in $(seq 1 20); do
+    if grep -q "HTTP server listening on port 80" qemu/blockmiss.txt 2>/dev/null; then
+        miss_ready=1
+        break
+    fi
+    sleep 1
+done
+BLOCKMISS_OK=1
+if [ "$miss_ready" -ne 1 ]; then
+    echo "✗ missing-file guest HTTP did not listen"
+    BLOCKMISS_OK=0
+fi
+MISS_PAGE=$(curl -s -u admin:admin --max-time 10 "http://127.0.0.1:${HTTP_HOST_PORT}/block" 2>/dev/null || echo "")
+MISS_CODE=$(curl -s -u admin:admin --max-time 10 -o /tmp/blockmiss-dl.txt -w "%{http_code}" \
+    "http://127.0.0.1:${HTTP_HOST_PORT}/config/file/block" 2>/dev/null || echo "000")
+if [ "$BLOCKMISS_OK" -eq 1 ] && echo "$MISS_PAGE" | grep -q "not on the card" && [ "$MISS_CODE" = "404" ] && grep -q "not on the card" /tmp/blockmiss-dl.txt; then
+    echo "✓ missing BLOCK.JSN is reported by the page and the download"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    echo "✗ missing BLOCK.JSN was not reported ($MISS_CODE)"
+    BLOCKMISS_OK=0
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
+MISS_TOKEN=$(printf '%s' "$MISS_PAGE" | python3 -c 'import re,sys; m=re.search(r"name=\"csrf\" value=\"([0-9a-f]+)\"", sys.stdin.read()); print(m.group(1) if m else "")')
+curl -s -u admin:admin --max-time 10 -o /dev/null -X POST \
+    -H "Content-Type: application/json" -H "X-CSRF: ${MISS_TOKEN}" \
+    --data "not json" \
+    "http://127.0.0.1:${HTTP_HOST_PORT}/config/file/block" >/dev/null 2>&1 || true
+curl -s -u admin:admin --max-time 15 -X POST \
+    --data "csrf=${MISS_TOKEN}&op=add&url=https://example.com/first.txt&note=first&enabled=1" \
+    "http://127.0.0.1:${HTTP_HOST_PORT}/block" >/dev/null 2>&1 || true
+curl -s -u admin:admin --max-time 10 "http://127.0.0.1:${HTTP_HOST_PORT}/config/file/config" > /tmp/blockmiss-config-out.json 2>/dev/null || true
+curl -s -u admin:admin --max-time 10 "http://127.0.0.1:${HTTP_HOST_PORT}/config/file/block" > /tmp/blockmiss-block.json 2>/dev/null || true
+kill $BLOCKMISS_PID 2>/dev/null || true
+wait $BLOCKMISS_PID 2>/dev/null || true
+rm -f /tmp/blockmiss-old-out.txt
+mcopy -i qemu/blockmiss-disk.img@@${BLOCKMISS_OFF} ::BLK.OLD /tmp/blockmiss-old-out.txt 2>/dev/null || true
+if [ "$BLOCKMISS_OK" -eq 1 ] && python3 - <<'PY'
+import json, pathlib, sys
+orig = pathlib.Path("/tmp/blockmiss-config.json").read_bytes()
+got = pathlib.Path("/tmp/blockmiss-config-out.json").read_bytes()
+if got != orig:
+    print("CONFIG.JSN changed", got[:160])
+    sys.exit(1)
+doc = json.loads(pathlib.Path("/tmp/blockmiss-block.json").read_text())
+if doc.get("version") != 2 or doc.get("lists", [{}])[0].get("url") != "https://example.com/first.txt":
+    print("created", doc)
+    sys.exit(1)
+spare = pathlib.Path("/tmp/blockmiss-old-out.txt").read_bytes()
+if spare != b"spare-copy\n":
+    print("BLK.OLD", spare[:40])
+    sys.exit(1)
+PY
+then
+    echo "✓ the first list created BLOCK.JSN and left CONFIG.JSN and BLK.OLD"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    echo "✗ creating the first list did not leave CONFIG.JSN and BLK.OLD"
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
 

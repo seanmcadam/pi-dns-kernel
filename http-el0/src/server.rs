@@ -6,7 +6,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
-use http_server::{parse_basic_auth, HttpMethod, HttpRequest, HttpResponse, ParseError};
+use http_server::{parse_basic_auth, HttpMethod, HttpRequest, HttpResponse};
 
 #[path = "firmware.rs"]
 mod firmware;
@@ -26,12 +26,12 @@ static WAITING: [AtomicU32; HTTP_WORKERS] = [
 ];
 
 use crate::syscall::{
-    sys, AUTH, BLOCK, BOOT, BOARD, CACHE_ENTRIES, CACHE_PLANT, CLOCK, CONFIG_ADD, CONFIG_READ,
-    CONFIG_RECORDS, CONFIG_REMOVE, CONFIG_SET_CACHE, CONFIG_WRITE, CRASH, CSRF, DEBUG_CRASH,
-    DEBUG_SPIN, DEBUG_STATUS, DISPLAY_IO, DISPLAY_SET, EAGAIN, EXIT, FAULT_GUARD, FAULT_TEXT, HEAP,
-    HDMI_CONSOLE, HTTP_HOLD, HTTP_INFO, LOG_FILE, LOG_FILL, LOG_RECENT, LOG_RELOAD, NET_ARM,
-    NET_COUNTERS, NET_EXTRA, POWER, SD_STATUS, TCP_ACCEPT, TCP_LISTEN, TCP_RECV, TCP_SEND, TICK_HZ,
-    UPTIME_SECS, UPSTREAM_HEALTH, VCLOG_READ, VNC_CTRL, YIELD,
+    sys, AUTH, BLOCK, BLOCK_ABSENT, BOARD, BOOT, CACHE_ENTRIES, CACHE_PLANT, CLOCK, CONFIG_ADD,
+    CONFIG_READ, CONFIG_RECORDS, CONFIG_REMOVE, CONFIG_SET_CACHE, CONFIG_WRITE, CRASH, CSRF,
+    DEBUG_CRASH, DEBUG_SPIN, DEBUG_STATUS, DISPLAY_IO, DISPLAY_SET, EAGAIN, EXIT, FAULT_GUARD,
+    FAULT_TEXT, HDMI_CONSOLE, HEAP, HTTP_HOLD, HTTP_INFO, LOG_FILE, LOG_FILL, LOG_RECENT,
+    LOG_RELOAD, NET_ARM, NET_COUNTERS, NET_EXTRA, POWER, SD_STATUS, TCP_ACCEPT, TCP_LISTEN,
+    TCP_RECV, TCP_SEND, TICK_HZ, UPSTREAM_HEALTH, UPTIME_SECS, VCLOG_READ, VNC_CTRL, YIELD,
 };
 
 pub fn run() -> ! {
@@ -101,23 +101,89 @@ fn handoff(conn: u32) -> bool {
     false
 }
 
+/// Headers stay inside this until `Authorization` has been checked.
+/// A caller that is not logged in cannot make a worker hold a large body.
+const HEADER_LIMIT: usize = 4096;
+
 fn serve(conn: i64) {
     let mut buf: Vec<u8> = Vec::new();
-    loop {
-        // Firmware chunks are raw 16 KiB plus headers. Every other body
-        // stays at 4096, which `ready` enforces once the path is known.
-        if buf.len() >= 18 * 1024 {
-            let mut response = HttpResponse::new(400, "Bad Request");
-            response.set_body(b"upload exceeds 4096 bytes");
-            send_response(conn, &response);
+    let header_len = loop {
+        if let Some(mark) = header_mark(&buf) {
+            break mark + 4;
+        }
+        if buf.len() >= HEADER_LIMIT {
+            send_response(conn, &HttpResponse::new(400, "Bad Request"));
             return;
         }
+        let room = HEADER_LIMIT - buf.len();
         let mut tmp = [0u8; 512];
+        let take = room.min(tmp.len());
+        let n = recv_some(conn, &mut tmp[..take]);
+        if n <= 0 {
+            return;
+        }
+        buf.extend_from_slice(&tmp[..n as usize]);
+    };
+    // Parse the header block only. The body is not copied yet.
+    let Ok(mut request) = HttpRequest::parse(&buf[..header_len]) else {
+        send_response(conn, &HttpResponse::new(400, "Bad Request"));
+        return;
+    };
+    if !check_auth(&request) {
+        send_response(conn, &HttpResponse::unauthorized());
+        return;
+    }
+    let (path, _) = http_server::split_target(&request.path);
+    let max = body_max(&request, path);
+    let already = buf.len().saturating_sub(header_len);
+    let body = if let Some(length) = content_length(&request) {
+        if length > max {
+            send_response(conn, &oversize_response(path));
+            return;
+        }
+        // One buffer, sized from Content-Length. No geometric doubling
+        // and no second copy of the body inside the parser.
+        let mut body = Vec::new();
+        body.reserve_exact(length);
+        let take = already.min(length);
+        body.extend_from_slice(&buf[header_len..header_len + take]);
+        drop(buf);
+        while body.len() < length {
+            let mut tmp = [0u8; 512];
+            let room = (length - body.len()).min(tmp.len());
+            let n = recv_some(conn, &mut tmp[..room]);
+            if n <= 0 {
+                return;
+            }
+            body.extend_from_slice(&tmp[..n as usize]);
+        }
+        body
+    } else {
+        buf[header_len..].to_vec()
+    };
+    request.body = body;
+    if let Some(name) = log_download(&request) {
+        send_log_file(conn, name);
+        return;
+    }
+    let response = handle(&request);
+    send_response(conn, &response);
+}
+
+fn header_mark(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|mark| mark == b"\r\n\r\n")
+}
+
+fn recv_some(conn: i64, dst: &mut [u8]) -> i64 {
+    if dst.is_empty() {
+        return 0;
+    }
+    loop {
         let n = sys(
             TCP_RECV,
             conn as u64,
-            tmp.as_mut_ptr() as u64,
-            tmp.len() as u64,
+            dst.as_mut_ptr() as u64,
+            dst.len() as u64,
             0,
             0,
             0,
@@ -126,66 +192,7 @@ fn serve(conn: i64) {
             yield_now();
             continue;
         }
-        if n <= 0 {
-            return;
-        }
-        buf.extend_from_slice(&tmp[..n as usize]);
-        match ready(&buf) {
-            Ready::Wait => continue,
-            Ready::Bad => {
-                send_response(conn, &HttpResponse::new(400, "Bad Request"));
-                return;
-            }
-            Ready::Oversize => {
-                let mut response = HttpResponse::new(400, "Bad Request");
-                response.set_body(b"upload exceeds 4096 bytes");
-                send_response(conn, &response);
-                return;
-            }
-            Ready::Request(request) => {
-                if let Some(name) = log_download(&request) {
-                    if !check_auth(&request) {
-                        send_response(conn, &HttpResponse::unauthorized());
-                        return;
-                    }
-                    send_log_file(conn, name);
-                    return;
-                }
-                let response = handle(&request);
-                send_response(conn, &response);
-                return;
-            }
-        }
-    }
-}
-
-enum Ready {
-    Wait,
-    Bad,
-    Oversize,
-    Request(HttpRequest),
-}
-
-fn ready(buf: &[u8]) -> Ready {
-    match HttpRequest::parse(buf) {
-        Err(ParseError::Incomplete) => Ready::Wait,
-        Err(_) => Ready::Bad,
-        Ok(request) => {
-            if let Some(length) = content_length(&request) {
-                let max = if request.path == "/firmware/chunk" {
-                    16 * 1024
-                } else {
-                    4096
-                };
-                if length > max || request.body.len() > max {
-                    return Ready::Oversize;
-                }
-                if request.body.len() < length {
-                    return Ready::Wait;
-                }
-            }
-            Ready::Request(request)
-        }
+        return n;
     }
 }
 
@@ -193,6 +200,40 @@ fn content_length(request: &HttpRequest) -> Option<usize> {
     request
         .get_header("Content-Length")
         .and_then(|value| value.parse().ok())
+}
+
+/// Body ceiling after the caller is logged in.
+///
+/// A raw `BLOCK.JSN` upload is [`config::BLOCK_DOC_MAX`]. The larger
+/// allowance is only for a percent-encoded form, which is what the
+/// paste box submits.
+fn body_max(request: &HttpRequest, path: &str) -> usize {
+    if path == "/firmware/chunk" {
+        16 * 1024
+    } else if path == "/config/file/block" {
+        let form = request.get_header("Content-Type").is_some_and(|value| {
+            value
+                .to_ascii_lowercase()
+                .contains("application/x-www-form-urlencoded")
+        });
+        if form {
+            config::BLOCK_DOC_MAX * 3 + 256
+        } else {
+            config::BLOCK_DOC_MAX
+        }
+    } else {
+        4096
+    }
+}
+
+fn oversize_response(path: &str) -> HttpResponse {
+    let mut response = HttpResponse::new(400, "Bad Request");
+    if path == "/config/file/block" {
+        response.set_body(b"block config exceeds 32768 bytes");
+    } else {
+        response.set_body(b"upload exceeds 4096 bytes");
+    }
+    response
 }
 
 fn handle(request: &HttpRequest) -> HttpResponse {
@@ -235,6 +276,7 @@ fn handle(request: &HttpRequest) -> HttpResponse {
         "/power" => handle_power(request),
         "/config/file/config" => handle_config_file(request, 0),
         "/config/file/log" => handle_config_file(request, 1),
+        "/config/file/block" => handle_block_file(request),
         "/debug/log-fill" => handle_log_fill(request),
         "/debug/hold-close" => handle_hold_close(request),
         "/debug/cache-plant" => handle_cache_plant(request),
@@ -272,9 +314,7 @@ fn handle_log_config(request: &HttpRequest) -> HttpResponse {
             let body = core::str::from_utf8(&request.body).unwrap_or("");
             let max = form_value(body, "max_bytes").unwrap_or("");
             let archives = form_value(body, "archives").unwrap_or("");
-            let json = format!(
-                "{{\"version\":1,\"max_bytes\":{max},\"archives\":{archives}}}"
-            );
+            let json = format!("{{\"version\":1,\"max_bytes\":{max},\"archives\":{archives}}}");
             store_config(1, &json)
         }
         _ => HttpResponse::new(405, "Method Not Allowed"),
@@ -374,239 +414,463 @@ fn handle_block(request: &HttpRequest) -> HttpResponse {
 }
 
 fn block_page() -> HttpResponse {
-    let status = block_status();
-    let config = read_config_file(0).unwrap_or_default();
-    let current = json_block(&config);
-    let html = format!(
-        r#"<!DOCTYPE html>
-<html><body>
-<h1>DNS Blocking</h1>
-<p>Downloaded domain block lists. Configure block URLs, enable/disable, and set refresh interval.</p>
-<h2>Status</h2>
-{status}
-<h2>Configuration</h2>
-<p>File <code>CONFIG.JSN</code>, field <code>block</code>. Schema version 1.</p>
-<p>enabled: 0 (off) or 1 (on). refresh_secs: 3600..=604800 (default 86400). urls: up to 8 HTTPS URLs, max 160 bytes each. allow: up to 32 domain suffixes, max 253 bytes each.</p>
-<p>Current:</p>
-{current}
-<form method="POST" action="/block">
-<label>enabled <input type="number" name="enabled" min="0" max="1" required></label>
-<label>refresh_secs <input type="number" name="refresh_secs" min="3600" max="604800" required></label>
-<label>urls (comma-separated) <input name="urls" size="80"></label>
-<label>allow (comma-separated) <input name="allow" size="80"></label>
-<button type="submit">Save</button>
-</form>
-<p><a href="/">Home</a></p>
-<p><a href="/config/file/config">Download CONFIG.JSN</a></p>
-</body></html>"#
-    );
+    let (summary, rows) = block_snapshot();
+    let token = csrf_token();
+    let loaded = load_block_doc();
+    let html = render_block_page(&summary, &rows, &token, &loaded);
     html_response(&html)
 }
 
-fn block_status() -> String {
-    let mut buf = [0u8; 4096];
+enum BlockRaw {
+    Absent,
+    Error,
+    Text(String),
+}
+
+enum BlockView {
+    Absent,
+    Unreadable,
+    Ready(config::BlockDoc),
+}
+
+fn load_block_doc() -> BlockView {
+    match read_block_raw() {
+        BlockRaw::Absent => BlockView::Absent,
+        BlockRaw::Error => BlockView::Unreadable,
+        BlockRaw::Text(text) => match config::BlockDoc::from_text(&text) {
+            Ok(doc) => BlockView::Ready(doc),
+            Err(_) => BlockView::Unreadable,
+        },
+    }
+}
+
+fn read_block_raw() -> BlockRaw {
+    let mut buf = Vec::new();
+    buf.resize(config::BLOCK_DOC_MAX, 0);
+    let n = sys(
+        CONFIG_READ,
+        2,
+        buf.as_mut_ptr() as u64,
+        buf.len() as u64,
+        0,
+        0,
+        0,
+    );
+    if n == BLOCK_ABSENT {
+        return BlockRaw::Absent;
+    }
+    if n < 0 || n as usize > buf.len() {
+        return BlockRaw::Error;
+    }
+    buf.truncate(n as usize);
+    match String::from_utf8(buf) {
+        Ok(text) => BlockRaw::Text(text),
+        Err(_) => BlockRaw::Error,
+    }
+}
+
+fn write_block_text(text: &str) -> Result<(), String> {
+    let mut err = [0u8; 240];
+    let rc = sys(
+        CONFIG_WRITE,
+        2,
+        text.as_ptr() as u64,
+        text.len() as u64,
+        err.as_mut_ptr() as u64,
+        err.len() as u64,
+        0,
+    );
+    if rc < 0 {
+        let end = err.iter().position(|byte| *byte == 0).unwrap_or(err.len());
+        let message = core::str::from_utf8(&err[..end]).unwrap_or("rejected");
+        return Err(message.to_string());
+    }
+    Ok(())
+}
+
+struct Listed {
+    url: String,
+    entries: u32,
+    updated: i64,
+    error: String,
+}
+
+fn block_snapshot() -> (String, Option<Vec<Listed>>) {
+    let mut buf = [0u8; 2048];
     let n = sys(BLOCK, 4, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0, 0);
     if n < 48 {
-        return String::from("<p>Block status unavailable</p>");
+        return (String::from("<p>Block status unavailable</p>"), None);
     }
     let n = n as usize;
-    let state = buf[0];
-    let state_text = match state {
+    let state_text = match buf[0] {
         1 => "loading",
         2 => "up",
         _ => "down",
     };
-    
-    let mut domains_bytes = [0u8; 8];
-    domains_bytes.copy_from_slice(&buf[8..16]);
-    let domains = u64::from_le_bytes(domains_bytes);
-    
-    let mut blocked_bytes = [0u8; 8];
-    blocked_bytes.copy_from_slice(&buf[16..24]);
-    let blocked = u64::from_le_bytes(blocked_bytes);
-    
-    let mut used_bytes = [0u8; 8];
-    used_bytes.copy_from_slice(&buf[24..32]);
-    let used = u64::from_le_bytes(used_bytes);
-    
-    let mut size_bytes = [0u8; 8];
-    size_bytes.copy_from_slice(&buf[32..40]);
-    let size = u64::from_le_bytes(size_bytes);
-    
-    let url_count = buf[40];
-    
-    let mut html = format!(
+    let domains = u64::from_le_bytes(buf[8..16].try_into().unwrap_or([0; 8]));
+    let blocked = u64::from_le_bytes(buf[16..24].try_into().unwrap_or([0; 8]));
+    let used = u64::from_le_bytes(buf[24..32].try_into().unwrap_or([0; 8]));
+    let size = u64::from_le_bytes(buf[32..40].try_into().unwrap_or([0; 8]));
+    let summary = format!(
         "<p><b>State:</b> {state_text}</p>\n\
          <p><b>Blocked domains:</b> {domains}</p>\n\
          <p><b>Block hits:</b> {blocked}</p>\n\
          <p><b>Memory used:</b> {used} of {size} bytes</p>\n"
     );
-    
-    if url_count > 0 {
-        html.push_str("<h3>Block Lists</h3>\n<table border='1'>\n\
-                       <tr><th>File</th><th>URL</th><th>Entries</th><th>Last Update</th><th>Next Refresh</th><th>Error</th></tr>\n");
-        
-        let mut off = 48;
-        let mut i = 0;
-        while i < url_count && off + 36 <= n {
-            let name = &buf[off..off + 12];
-            let name = core::str::from_utf8(name).unwrap_or("").trim_end_matches('\0');
-            let url_len = buf[off + 12] as usize;
-            let err_len = buf[off + 13] as usize;
-            
-            let mut entries_bytes = [0u8; 4];
-            entries_bytes.copy_from_slice(&buf[off + 16..off + 20]);
-            let entries = u32::from_le_bytes(entries_bytes);
-            
-            let mut mtime_bytes = [0u8; 8];
-            mtime_bytes.copy_from_slice(&buf[off + 20..off + 28]);
-            let mtime = i64::from_le_bytes(mtime_bytes);
-            
-            let mut next_bytes = [0u8; 8];
-            next_bytes.copy_from_slice(&buf[off + 28..off + 36]);
-            let next = i64::from_le_bytes(next_bytes);
-            
-            off += 36;
-            
-            let url = if off + url_len <= n {
-                let url_bytes = &buf[off..off + url_len];
-                off += url_len;
-                core::str::from_utf8(url_bytes).unwrap_or("")
-            } else {
-                ""
-            };
-            
-            let err = if off + err_len <= n {
-                let err_bytes = &buf[off..off + err_len];
-                off += err_len;
-                core::str::from_utf8(err_bytes).unwrap_or("")
-            } else {
-                ""
-            };
-            
-            let mtime_str = if mtime > 0 {
-                format!("Unix {mtime}")
-            } else {
-                String::from("never")
-            };
-            
-            let next_str = if next > 0 {
-                format!("Unix {next}")
-            } else {
-                String::from("pending")
-            };
-            
-            let err_cell = if err.is_empty() {
-                String::from("OK")
-            } else {
-                format!("<span style='color:red'>{}</span>", err)
-            };
-            
-            html.push_str(&format!(
-                "<tr><td>{name}</td><td>{url}</td><td>{entries}</td><td>{mtime_str}</td><td>{next_str}</td><td>{err_cell}</td></tr>\n"
-            ));
-            
-            i += 1;
-        }
-        html.push_str("</table>\n");
+    let count = buf[40] as usize;
+    if count == 0 {
+        return (summary, Some(Vec::new()));
     }
-    
+    let mut rows = Vec::new();
+    let mut off = 48;
+    let mut index = 0;
+    while index < count && off + 36 <= n.min(buf.len()) {
+        let url_len = buf[off + 12] as usize;
+        let err_len = buf[off + 13] as usize;
+        let entries = u32::from_le_bytes(buf[off + 16..off + 20].try_into().unwrap_or([0; 4]));
+        let updated = i64::from_le_bytes(buf[off + 20..off + 28].try_into().unwrap_or([0; 8]));
+        off += 36;
+        if off + url_len + err_len > n.min(buf.len()) {
+            break;
+        }
+        let url = core::str::from_utf8(&buf[off..off + url_len])
+            .unwrap_or("")
+            .to_string();
+        off += url_len;
+        let error = core::str::from_utf8(&buf[off..off + err_len])
+            .unwrap_or("")
+            .to_string();
+        off += err_len;
+        if !url.is_empty() {
+            rows.push(Listed {
+                url,
+                entries,
+                updated,
+                error,
+            });
+        }
+        index += 1;
+    }
+    (summary, Some(rows))
+}
+
+fn render_block_page(
+    summary: &str,
+    rows: &Option<Vec<Listed>>,
+    token: &str,
+    loaded: &BlockView,
+) -> String {
+    let show_stats = rows.as_ref().is_some_and(|items| !items.is_empty());
+    let mut html = String::from(
+        "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>DNS Blocking</title></head><body>\n\
+         <h1>DNS Blocking</h1>\n\
+         <p>Downloaded domain block lists. Each list can be turned on or off, noted, or removed.</p>\n\
+         <h2>Status</h2>\n",
+    );
+    html.push_str(summary);
+    html.push_str("<h2>Lists</h2>\n");
+    match loaded {
+        BlockView::Absent => html.push_str(
+            "<p>File <code>BLOCK.JSN</code> is not on the card. Schema version 2. \
+             Saving a list or the settings below creates the file. CONFIG.JSN is not changed.</p>\n",
+        ),
+        BlockView::Unreadable => html.push_str(
+            "<p>File <code>BLOCK.JSN</code> is on the card but could not be read. \
+             It was left unchanged. Upload a valid file to replace it.</p>\n",
+        ),
+        BlockView::Ready(_) => html.push_str(
+            "<p>File <code>BLOCK.JSN</code>. Schema version 2. \
+             enabled is 0 or 1. refresh_secs is 3600..=604800. \
+             Up to 64 lists. A URL is http or https, the same check the file uses. \
+             allow is up to 32 hostnames.</p>\n",
+        ),
+    }
+    if let BlockView::Ready(doc) = loaded {
+        html.push_str(&list_table(doc, rows, show_stats, token));
+        html.push_str(&settings_form(doc, token));
+        html.push_str(&add_form(token));
+    } else if matches!(loaded, BlockView::Absent) {
+        let doc = config::BlockDoc::empty();
+        html.push_str(&settings_form(&doc, token));
+        html.push_str(&add_form(token));
+    }
+    html.push_str(
+        "<h2>Save and restore</h2>\n<p><a href=\"/config/file/block\">Download BLOCK.JSN</a></p>\n",
+    );
+    html.push_str(&upload_form(token));
+    html.push_str("<p><a href=\"/\">Home</a></p>\n</body></html>\n");
     html
 }
 
-fn block_save(request: &HttpRequest) -> HttpResponse {
-    let body = core::str::from_utf8(&request.body).unwrap_or("");
-    let enabled = form_value(body, "enabled")
-        .and_then(|text| text.parse::<u64>().ok())
-        .unwrap_or(0);
-    let refresh = form_value(body, "refresh_secs")
-        .and_then(|text| text.parse::<u64>().ok())
-        .unwrap_or(86400);
-    let urls_text = form_value(body, "urls").unwrap_or("");
-    let allow_text = form_value(body, "allow").unwrap_or("");
-    
-    if refresh < 3600 || refresh > 604800 {
-        return bad_json("refresh_secs out of bounds (must be 3600-604800)");
+fn list_table(
+    doc: &config::BlockDoc,
+    rows: &Option<Vec<Listed>>,
+    show_stats: bool,
+    token: &str,
+) -> String {
+    let mut html = String::from("<table border=\"1\">\n<tr><th>URL</th><th>Note</th><th>On</th>");
+    if show_stats {
+        html.push_str("<th>Entries</th><th>Last update</th><th>Error</th>");
     }
-    
-    let Some(mut config) = read_config_file(0) else {
-        return HttpResponse::internal_error();
+    html.push_str("<th></th></tr>\n");
+    for list in &doc.lists {
+        let url = html_escape(&list.url);
+        let note = html_escape(&list.note);
+        let on = if list.enabled { "1" } else { "0" };
+        let off = if list.enabled { "0" } else { "1" };
+        html.push_str(&format!("<tr><td>{url}</td><td>"));
+        html.push_str(&format!(
+            "<form method=\"POST\" action=\"/block\">\
+             <input type=\"hidden\" name=\"csrf\" value=\"{token}\">\
+             <input type=\"hidden\" name=\"op\" value=\"note\">\
+             <input type=\"hidden\" name=\"url\" value=\"{url}\">\
+             <input name=\"note\" value=\"{note}\" maxlength=\"80\">\
+             <button type=\"submit\">Save note</button></form>"
+        ));
+        html.push_str("</td><td>");
+        html.push_str(&format!(
+            "<form method=\"POST\" action=\"/block\">\
+             <input type=\"hidden\" name=\"csrf\" value=\"{token}\">\
+             <input type=\"hidden\" name=\"op\" value=\"enable\">\
+             <input type=\"hidden\" name=\"url\" value=\"{url}\">\
+             <select name=\"enabled\"><option value=\"{on}\" selected>{on}</option>\
+             <option value=\"{off}\">{off}</option></select>\
+             <button type=\"submit\">Save</button></form>"
+        ));
+        html.push_str("</td>");
+        if show_stats {
+            html.push_str(&stat_cells(rows, &list.url));
+        }
+        html.push_str(&format!(
+            "<td><form method=\"POST\" action=\"/block\">\
+             <input type=\"hidden\" name=\"csrf\" value=\"{token}\">\
+             <input type=\"hidden\" name=\"op\" value=\"remove\">\
+             <input type=\"hidden\" name=\"url\" value=\"{url}\">\
+             <button type=\"submit\">Remove</button></form></td></tr>\n"
+        ));
+    }
+    html.push_str("</table>\n");
+    html
+}
+
+fn stat_cells(rows: &Option<Vec<Listed>>, url: &str) -> String {
+    let Some(rows) = rows else {
+        return String::new();
     };
-    
-    let urls: Vec<&str> = urls_text.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
-    let allow: Vec<&str> = allow_text.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
-    
-    if urls.len() > 8 || allow.len() > 32 {
-        return bad_json("too many URLs or allow entries");
+    let Some(row) = rows.iter().find(|row| row.url == url) else {
+        return String::from("<td></td><td></td><td></td>");
+    };
+    let error = html_escape(&row.error);
+    format!(
+        "<td>{}</td><td>Unix {}</td><td>{}</td>",
+        row.entries, row.updated, error
+    )
+}
+
+fn settings_form(doc: &config::BlockDoc, token: &str) -> String {
+    let enabled = if doc.enabled { "1" } else { "0" };
+    let other = if doc.enabled { "0" } else { "1" };
+    let allow = html_escape(&doc.allow.join("\n"));
+    format!(
+        "<h2>Settings</h2>\n\
+         <form method=\"POST\" action=\"/block\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{token}\">\
+         <input type=\"hidden\" name=\"op\" value=\"settings\">\
+         <label>enabled <select name=\"enabled\">\
+         <option value=\"{enabled}\" selected>{enabled}</option>\
+         <option value=\"{other}\">{other}</option></select></label>\
+         <label>refresh_secs <input name=\"refresh_secs\" value=\"{}\"></label>\
+         <label>allow, one hostname per line <textarea name=\"allow\">{allow}</textarea></label>\
+         <button type=\"submit\">Save settings</button></form>\n",
+        doc.refresh_secs
+    )
+}
+
+fn add_form(token: &str) -> String {
+    format!(
+        "<h2>Add a list</h2>\n\
+         <form method=\"POST\" action=\"/block\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{token}\">\
+         <input type=\"hidden\" name=\"op\" value=\"add\">\
+         <label>url <input name=\"url\" size=\"80\"></label>\
+         <label>note <input name=\"note\" maxlength=\"80\"></label>\
+         <label>enabled <select name=\"enabled\"><option value=\"1\" selected>1</option>\
+         <option value=\"0\">0</option></select></label>\
+         <button type=\"submit\">Add</button></form>\n"
+    )
+}
+
+fn upload_form(token: &str) -> String {
+    format!(
+        "<form method=\"POST\" action=\"/config/file/block\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{token}\">\
+         <label>Paste BLOCK.JSN <textarea name=\"json\"></textarea></label>\
+         <button type=\"submit\">Upload</button></form>\n\
+         <p>A raw JSON body with header <code>X-CSRF</code> uses the same token.</p>\n"
+    )
+}
+
+fn block_save(request: &HttpRequest) -> HttpResponse {
+    let Ok(body) = core::str::from_utf8(&request.body) else {
+        return bad_request("malformed form");
+    };
+    let token = csrf_token();
+    if !config::csrf_matches(&token, body) {
+        return csrf_rejected();
     }
-    
-    for url in &urls {
-        if url.len() > 160 || !url.starts_with("https://") {
-            return bad_json("invalid URL (must be HTTPS, max 160 bytes)");
+    let loaded = load_block_doc();
+    let doc = match loaded {
+        BlockView::Unreadable => {
+            return bad_request("BLOCK.JSN could not be read and was left unchanged");
         }
+        BlockView::Absent => config::BlockDoc::empty(),
+        BlockView::Ready(doc) => doc,
+    };
+    let edit = match block_edit(body) {
+        Ok(edit) => edit,
+        Err(message) => return bad_request(&message),
+    };
+    let next = match config::apply_block_edit(&doc, edit) {
+        Ok(next) => next,
+        Err(err) => return bad_request(&err.text()),
+    };
+    let pretty = match next.render() {
+        Ok(text) => text,
+        Err(err) => return bad_request(&err.text()),
+    };
+    if let Err(message) = write_block_text(&pretty) {
+        return bad_request(&message);
     }
-    
-    for name in &allow {
-        if name.len() > 253 {
-            return bad_json("allow name too long (max 253 bytes)");
-        }
-    }
-    
-    update_block_config(&mut config, enabled != 0, refresh, &urls, &allow);
-    
-    let rc = sys(
-        CONFIG_WRITE,
-        0,
-        config.as_ptr() as u64,
-        config.len() as u64,
-        0,
-        0,
-        0,
-    );
-    if rc < 0 {
-        return HttpResponse::internal_error();
-    }
-    
     block_page()
 }
 
-fn update_block_config(config: &mut String, enabled: bool, refresh: u64, urls: &[&str], allow: &[&str]) {
-    if let Some(start) = config.find("\"block\"") {
-        let mut depth = 0;
-        let mut in_block = false;
-        let mut end = start;
-        for (i, ch) in config[start..].char_indices() {
-            if ch == '{' {
-                depth += 1;
-                in_block = true;
-            } else if ch == '}' {
-                depth -= 1;
-                if in_block && depth == 0 {
-                    end = start + i + 1;
-                    break;
-                }
-            }
+fn block_edit(body: &str) -> Result<config::BlockEdit, String> {
+    match form_value(body, "op").unwrap_or("") {
+        "settings" => Ok(config::BlockEdit::Settings {
+            enabled: form_flag(body, "enabled")?,
+            refresh_secs: form_number(body, "refresh_secs")?,
+            allow: split_allow(&form_decoded(body, "allow")?),
+        }),
+        "add" => Ok(config::BlockEdit::Add {
+            url: form_decoded(body, "url")?,
+            note: form_decoded(body, "note")?,
+            enabled: match form_value(body, "enabled") {
+                Some(_) => form_flag(body, "enabled")?,
+                None => true,
+            },
+        }),
+        "remove" => Ok(config::BlockEdit::Remove {
+            url: form_decoded(body, "url")?,
+        }),
+        "note" => Ok(config::BlockEdit::Note {
+            url: form_decoded(body, "url")?,
+            note: form_decoded(body, "note")?,
+        }),
+        "enable" => Ok(config::BlockEdit::ListEnabled {
+            url: form_decoded(body, "url")?,
+            enabled: form_flag(body, "enabled")?,
+        }),
+        _ => Err(String::from("op")),
+    }
+}
+
+fn form_decoded(body: &str, key: &str) -> Result<String, String> {
+    let raw = form_value(body, key).unwrap_or("");
+    config::decode_form_value(raw).map_err(|err| err.text())
+}
+
+fn form_flag(body: &str, key: &str) -> Result<bool, String> {
+    match form_value(body, key).unwrap_or("") {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => Err(alloc::format!("{key} out of bounds")),
+    }
+}
+
+fn form_number(body: &str, key: &str) -> Result<u64, String> {
+    form_value(body, key)
+        .unwrap_or("")
+        .parse()
+        .map_err(|_| alloc::format!("{key} out of bounds"))
+}
+
+fn split_allow(text: &str) -> Vec<String> {
+    text.split(|ch: char| ch == '\n' || ch == '\r' || ch == ',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn csrf_rejected() -> HttpResponse {
+    let mut response = HttpResponse::new(403, "Forbidden");
+    response.set_body(b"csrf");
+    response
+}
+
+fn handle_block_file(request: &HttpRequest) -> HttpResponse {
+    match request.method {
+        HttpMethod::GET => block_download(),
+        HttpMethod::POST | HttpMethod::PUT => block_upload(request),
+        _ => HttpResponse::new(405, "Method Not Allowed"),
+    }
+}
+
+fn block_download() -> HttpResponse {
+    match read_block_raw() {
+        BlockRaw::Absent => {
+            let mut response = HttpResponse::new(404, "Not Found");
+            response.set_body(b"BLOCK.JSN is not on the card\n");
+            response.add_header("Content-Type", "text/plain; charset=utf-8");
+            response
         }
-        
-        if end > start {
-            let before = config[..start].to_string();
-            let after = config[end..].to_string();
-            
-            let enabled_val = if enabled { 1 } else { 0 };
-            let urls_json: Vec<String> = urls.iter().map(|u| format!("\"{}\"", u)).collect();
-            let allow_json: Vec<String> = allow.iter().map(|a| format!("\"{}\"", a)).collect();
-            
-            let block_obj = format!(
-                "\"block\":{{\"enabled\":{},\"refresh_secs\":{},\"urls\":[{}],\"allow\":[{}]}}",
-                enabled_val,
-                refresh,
-                urls_json.join(","),
-                allow_json.join(",")
-            );
-            
-            *config = format!("{}{}{}", before, block_obj, after);
+        BlockRaw::Error => {
+            let mut response = HttpResponse::new(500, "Internal Server Error");
+            response.set_body(b"BLOCK.JSN could not be read\n");
+            response.add_header("Content-Type", "text/plain; charset=utf-8");
+            response
+        }
+        BlockRaw::Text(text) => {
+            let mut response = HttpResponse::ok(&text);
+            response.add_header("Content-Type", "application/json");
+            response.add_header("Content-Disposition", "attachment; filename=\"BLOCK.JSN\"");
+            response
         }
     }
+}
+
+fn block_upload(request: &HttpRequest) -> HttpResponse {
+    let Ok(body) = core::str::from_utf8(&request.body) else {
+        return bad_request("malformed json");
+    };
+    let token = csrf_token();
+    let text = if block_body_is_json(request, body) {
+        if !config::csrf_header_matches(&token, request.get_header("X-CSRF")) {
+            return csrf_rejected();
+        }
+        body.to_string()
+    } else if !config::csrf_matches(&token, body) {
+        return csrf_rejected();
+    } else {
+        match config::posted_json_max(body, config::BLOCK_DOC_MAX) {
+            Ok(text) => text,
+            Err(err) => return bad_request(&err.text()),
+        }
+    };
+    if let Err(message) = write_block_text(&text) {
+        return bad_request(&message);
+    }
+    block_page()
+}
+
+fn block_body_is_json(request: &HttpRequest, body: &str) -> bool {
+    if request
+        .get_header("Content-Type")
+        .is_some_and(|value| value.to_ascii_lowercase().contains("application/json"))
+    {
+        return true;
+    }
+    body.trim_start().starts_with('{')
 }
 
 fn handle_display(request: &HttpRequest) -> HttpResponse {
@@ -627,7 +891,11 @@ fn handle_display(request: &HttpRequest) -> HttpResponse {
             let mut raw = [0u8; 8];
             let n = password.len().min(raw.len());
             raw[..n].copy_from_slice(&password.as_bytes()[..n]);
-            let pass_len = if password.len() > 8 { 9 } else { password.len() as u64 };
+            let pass_len = if password.len() > 8 {
+                9
+            } else {
+                password.len() as u64
+            };
             let mut err = [0u8; 160];
             let rc = sys(
                 DISPLAY_SET,
@@ -644,7 +912,11 @@ fn handle_display(request: &HttpRequest) -> HttpResponse {
                 return bad_json(message);
             }
             let present = sys(DISPLAY_IO, 7, 0, 0, 0, 0, 0);
-            let hdmi_state = if present == 1 { "queued" } else { "unavailable" };
+            let hdmi_state = if present == 1 {
+                "queued"
+            } else {
+                "unavailable"
+            };
             let body = format!(
                 "{{\"status\":\"applied\",\"vnc\":\"queued\",\"hdmi\":\"{hdmi_state}\"}}\n"
             );
@@ -843,7 +1115,9 @@ fn handle_log_fill(request: &HttpRequest) -> HttpResponse {
         return HttpResponse::new(405, "Method Not Allowed");
     }
     let body = core::str::from_utf8(&request.body).unwrap_or("");
-    let count = form_value(body, "n").and_then(|text| text.parse().ok()).unwrap_or(0u64);
+    let count = form_value(body, "n")
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(0u64);
     if count == 0 || count > 200 {
         return bad_json("n out of bounds");
     }
@@ -967,7 +1241,15 @@ fn handle_crash_clear(request: &HttpRequest) -> HttpResponse {
 
 fn handle_crash_body(op: u64) -> HttpResponse {
     let mut buf = [0u8; 4096];
-    let n = sys(CRASH, op, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0, 0);
+    let n = sys(
+        CRASH,
+        op,
+        buf.as_mut_ptr() as u64,
+        buf.len() as u64,
+        0,
+        0,
+        0,
+    );
     let text = if n > 0 {
         core::str::from_utf8(&buf[..n as usize]).unwrap_or("none\n")
     } else {
@@ -1000,7 +1282,13 @@ fn crash_token(raw: &[u8]) -> String {
     let mut out = String::new();
     for byte in &raw[..end] {
         let ch = *byte as char;
-        if ch.is_ascii_alphanumeric() || ch == ' ' || ch == '-' || ch == '.' || ch == '=' || ch == ':' {
+        if ch.is_ascii_alphanumeric()
+            || ch == ' '
+            || ch == '-'
+            || ch == '.'
+            || ch == '='
+            || ch == ':'
+        {
             out.push(ch);
         }
     }
@@ -1605,7 +1893,18 @@ document.getElementById("doc").textContent = JSON.stringify(JSON.parse(raw), nul
 /// rendered log `GET /vclog` returns. `vclog_status` says whether that
 /// copy wrapped or was truncated, and the `/chosen/log` size. Virt and
 /// Pi 5 report none, 0x0, zero recoveries, and `none`.
-fn hdmi_status() -> (String, String, u64, String, String, String, String, String, u64, String) {
+fn hdmi_status() -> (
+    String,
+    String,
+    u64,
+    String,
+    String,
+    String,
+    String,
+    String,
+    u64,
+    String,
+) {
     let mut buf = [0u8; 836];
     let n = sys(
         HDMI_CONSOLE,
@@ -1704,7 +2003,10 @@ fn handle_vclog() -> HttpResponse {
 }
 
 fn text_field(bytes: &[u8]) -> String {
-    let end = bytes.iter().position(|byte| *byte == 0).unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(bytes.len());
     String::from(core::str::from_utf8(&bytes[..end]).unwrap_or("none"))
 }
 
@@ -1738,7 +2040,25 @@ fn net_counters() -> (u64, u64, u64, u64, u64) {
 /// forward_full, reply_drops, poll_count, poll_us, poll_max_us,
 /// irq_rearms, tx_full, tx_slow. Zeros if the kernel did not return the
 /// 136-byte block. `dns_inflight` is the forward-table depth.
-fn net_extra() -> (u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) {
+fn net_extra() -> (
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+) {
     let mut buf = [0u8; 136];
     let n = sys(
         NET_EXTRA,
@@ -1759,8 +2079,23 @@ fn net_extra() -> (u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u
         u64::from_le_bytes(raw)
     };
     (
-        word(0), word(1), word(2), word(3), word(4), word(5), word(6), word(7), word(8), word(9),
-        word(10), word(11), word(12), word(13), word(14), word(15), word(16),
+        word(0),
+        word(1),
+        word(2),
+        word(3),
+        word(4),
+        word(5),
+        word(6),
+        word(7),
+        word(8),
+        word(9),
+        word(10),
+        word(11),
+        word(12),
+        word(13),
+        word(14),
+        word(15),
+        word(16),
     )
 }
 
@@ -1786,7 +2121,11 @@ fn sd_fields() -> String {
     let mounted = u32::from_le_bytes([buf[52], buf[53], buf[54], buf[55]]);
     let mode = if n >= 76 {
         let mode = json_token(&buf[56..72]);
-        if mode.is_empty() { String::from("none") } else { mode }
+        if mode.is_empty() {
+            String::from("none")
+        } else {
+            mode
+        }
     } else {
         String::from("none")
     };
@@ -2162,7 +2501,15 @@ fn add_record_from_body(request: &HttpRequest) -> HttpResponse {
     let value = form_value(body, "value").unwrap_or("");
     let ttl = form_value(body, "ttl").unwrap_or("300");
     let line = format!("{name} {record_type} {value} {ttl}");
-    match sys(CONFIG_ADD, line.as_ptr() as u64, line.len() as u64, 0, 0, 0, 0) {
+    match sys(
+        CONFIG_ADD,
+        line.as_ptr() as u64,
+        line.len() as u64,
+        0,
+        0,
+        0,
+        0,
+    ) {
         0 => html_ok(&format!("Record added: {name}")),
         _ => {
             let mut response = HttpResponse::new(400, "Bad Request");
@@ -2175,7 +2522,15 @@ fn add_record_from_body(request: &HttpRequest) -> HttpResponse {
 fn delete_record_from_body(request: &HttpRequest) -> HttpResponse {
     let body = core::str::from_utf8(&request.body).unwrap_or("");
     let name = form_value(body, "name").unwrap_or("");
-    match sys(CONFIG_REMOVE, name.as_ptr() as u64, name.len() as u64, 0, 0, 0, 0) {
+    match sys(
+        CONFIG_REMOVE,
+        name.as_ptr() as u64,
+        name.len() as u64,
+        0,
+        0,
+        0,
+        0,
+    ) {
         0 => html_ok(&format!("Record removed: {name}")),
         1 => HttpResponse::not_found(),
         _ => {
@@ -2235,7 +2590,10 @@ fn load_records() -> Vec<Record> {
         let Some(name) = parts.next() else { continue };
         let Some(kind) = parts.next() else { continue };
         let Some(value) = parts.next() else { continue };
-        let ttl = parts.next().and_then(|text| text.parse().ok()).unwrap_or(300);
+        let ttl = parts
+            .next()
+            .and_then(|text| text.parse().ok())
+            .unwrap_or(300);
         records.push(Record {
             name: name.into(),
             kind: kind.into(),
@@ -2251,7 +2609,10 @@ fn http_info() -> (u16, String) {
         return (80, String::from("admin"));
     };
     let mut parts = text.split_whitespace();
-    let port = parts.next().and_then(|text| text.parse().ok()).unwrap_or(80);
+    let port = parts
+        .next()
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(80);
     let user = parts.next().unwrap_or("admin").into();
     (port, user)
 }
@@ -2541,4 +2902,3 @@ mod tests {
         assert!(json.contains(r#""block_state":"down""#));
     }
 }
-

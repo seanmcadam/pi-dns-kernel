@@ -169,6 +169,8 @@ const EIO: i64 = -5;
 const EMFILE: i64 = -6;
 const EMSGSIZE: i64 = -7;
 const EAGAIN: i64 = -11;
+/// `CONFIG_READ` of `BLOCK.JSN` when that file is not on the card.
+const BLOCK_ABSENT: i64 = -61;
 
 const MAX_FD: usize = 24;
 const MAX_PACKET: usize = 4096;
@@ -2106,6 +2108,9 @@ fn cache_plant(op: u64, ttl: u64) -> i64 {
 }
 
 fn config_read(which: u64, buf: u64, cap: u64) -> i64 {
+    if which == 2 {
+        return block_config_read(buf, cap);
+    }
     if which > 1 || cap == 0 || cap > 8192 || !crate::mmu::user_write_ok(buf, cap) {
         return EFAULT;
     }
@@ -2123,6 +2128,9 @@ fn config_read(which: u64, buf: u64, cap: u64) -> i64 {
 }
 
 fn config_write(which: u64, ptr: u64, len: u64, err: u64, err_cap: u64) -> i64 {
+    if which == 2 {
+        return block_config_write(ptr, len, err, err_cap);
+    }
     if which > 1 {
         return EINVAL;
     }
@@ -2149,6 +2157,52 @@ fn config_write(which: u64, ptr: u64, len: u64, err: u64, err_cap: u64) -> i64 {
                 0
             }
         }
+        Err(message) => {
+            let _ = write_err(err, err_cap, &message);
+            EINVAL
+        }
+    }
+}
+
+/// which=2. The document is up to 32 KiB, so the copy lives on the heap.
+fn block_config_read(buf: u64, cap: u64) -> i64 {
+    if cap == 0 || cap > config::BLOCK_DOC_MAX as u64 || !crate::mmu::user_write_ok(buf, cap) {
+        return EFAULT;
+    }
+    match crate::config_manager::read_block_file() {
+        Ok(None) => BLOCK_ABSENT,
+        Ok(Some(text)) => {
+            let bytes = text.as_bytes();
+            let n = bytes.len().min(cap as usize);
+            if write_user(buf, &bytes[..n]) {
+                n as i64
+            } else {
+                EFAULT
+            }
+        }
+        Err(_) => EIO,
+    }
+}
+
+fn block_config_write(ptr: u64, len: u64, err: u64, err_cap: u64) -> i64 {
+    if len > config::BLOCK_DOC_MAX as u64 {
+        let _ = write_err(err, err_cap, "block config exceeds 32768 bytes");
+        return EINVAL;
+    }
+    if len > 0 && !crate::mmu::user_slice_ok(ptr, len) {
+        return EFAULT;
+    }
+    let mut raw = Vec::new();
+    raw.resize(len as usize, 0);
+    if len > 0 && !copy_user(ptr, &mut raw) {
+        return EFAULT;
+    }
+    let Ok(text) = core::str::from_utf8(&raw) else {
+        let _ = write_err(err, err_cap, "malformed json");
+        return EINVAL;
+    };
+    match crate::config_manager::store_block_text(text) {
+        Ok(()) => 0,
         Err(message) => {
             let _ = write_err(err, err_cap, &message);
             EINVAL
