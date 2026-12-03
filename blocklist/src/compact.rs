@@ -1,20 +1,18 @@
 //! Sorted 64-bit domain hashes in caller-provided storage.
 //!
-//! The live table in the parent module is an open-addressed map of `u64`
-//! slots kept at half load, double-buffered in a fixed region (32 MiB on
-//! Pi 4 and Pi 5, 16 MiB on virt). One published half of the 32 MiB region
-//! holds 1,048,573 names. This module is a different layout for lists that
-//! do not fit there: one sorted `u64` per distinct name, 8 bytes each.
-//! Seventeen million names, the deduplicated size of the list this is
-//! aimed at, are 136,000,000 bytes of hashes. A second copy is the same
-//! again. Those figures are `count * 8`, not a timed allocation of that
-//! many names. The file form adds a 32-byte header.
+//! One name is one `u64`, 8 bytes. Seventeen million distinct names, the
+//! deduplicated size this is aimed at, are 136,000,000 bytes. A second
+//! copy, so a rebuild can finish before lookups switch, is the same again.
+//! Those figures are `count * 8`, not a timed allocation of that many names.
+//! The file form adds a 32-byte header.
 //!
-//! The slice is the whole table. Nothing here reads the kernel block
-//! region, allocates, or answers a DNS query. The live lookup path is
-//! unchanged.
+//! The kernel keeps two arrays in the `.hashes` region and answers DNS from
+//! the published one. Sealing is resumable, so one call does not sort the
+//! whole table. Nothing here allocates, maps RAM, or opens `BLOCK.DB`.
 
-use super::{feed, name_hash, normalize_into};
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use super::{fail_open, feed, name_hash, normalize_into};
 
 /// Bytes of one stored hash. A sealed table of `n` names occupies `n` times this.
 pub const ENTRY_BYTES: usize = core::mem::size_of::<u64>();
@@ -411,6 +409,399 @@ fn read_u64(bytes: &[u8]) -> u64 {
     u64::from_le_bytes(buf)
 }
 
+/// Bytes before the two halves. The word is the active index, 0 or 1.
+pub const LIVE_HEAD: usize = 8;
+
+/// Bytes at the front of one half: magic, generation, count, seal cursor.
+pub const HALF_HEAD: usize = 32;
+
+/// Heap steps one [`live_seal`] call will take. The owner polls between calls.
+pub const SEAL_OPS: usize = 32 * 1024;
+
+/// Little-endian `BLKHS1` plus two NULs. Not [`DB_MAGIC`] and not the
+/// open-addressed table magic.
+pub const HALF_MAGIC: u64 = u64::from_le_bytes(*b"BLKHS1\0\0");
+
+/// MMU block. [`region_bytes`] rounds a pair up to this so the linker
+/// reservation is a whole number of 2 MiB map entries.
+pub const REGION_ALIGN: u64 = 2 * 1024 * 1024;
+
+const PHASE_APPEND: u32 = 0;
+const PHASE_HEAPIFY: u32 = 1;
+const PHASE_EXTRACT: u32 = 2;
+const PHASE_DEDUP: u32 = 3;
+const PHASE_SEALED: u32 = 4;
+
+const _: () = assert!(LIVE_HEAD == 8);
+const _: () = assert!(HALF_HEAD == 32);
+const _: () = assert!(REGION_ALIGN == 0x20_0000);
+
+/// Bytes for two halves that can each hold `names` hashes, rounded up to
+/// [`REGION_ALIGN`]. This is the linker reservation, not a heap allocation.
+pub const fn region_bytes(names: u64) -> Option<u64> {
+    let hashes = match names.checked_mul(ENTRY_BYTES as u64) {
+        Some(n) => n,
+        None => return None,
+    };
+    let body = match (HALF_HEAD as u64).checked_add(hashes) {
+        Some(n) => n,
+        None => return None,
+    };
+    let pair = match body.checked_mul(2) {
+        Some(n) => n,
+        None => return None,
+    };
+    let raw = match (LIVE_HEAD as u64).checked_add(pair) {
+        Some(n) => n,
+        None => return None,
+    };
+    let rounded = match raw.checked_add(REGION_ALIGN - 1) {
+        Some(n) => n / REGION_ALIGN * REGION_ALIGN,
+        None => return None,
+    };
+    Some(rounded)
+}
+
+/// Names one half of a region of `region_len` bytes can hold.
+pub fn live_slots(region_len: usize) -> usize {
+    match half_len(region_len) {
+        Some(half) => half.saturating_sub(HALF_HEAD) / ENTRY_BYTES,
+        None => 0,
+    }
+}
+
+/// Index of the half a rebuild should fill.
+pub fn live_inactive(region: &[u8]) -> u64 {
+    1 - load_active(region)
+}
+
+pub fn live_half(region: &[u8], index: u64) -> Option<&[u8]> {
+    let half = half_len(region.len())?;
+    let start = LIVE_HEAD + (index as usize & 1) * half;
+    region.get(start..start + half)
+}
+
+pub fn live_half_mut(region: &mut [u8], index: u64) -> Option<&mut [u8]> {
+    let half = half_len(region.len())?;
+    let start = LIVE_HEAD + (index as usize & 1) * half;
+    region.get_mut(start..start + half)
+}
+
+/// Generation of one half. `0` means the magic is absent or the half was
+/// unpublished. An odd value means a rebuild owns the half.
+pub fn live_generation(half: &[u8]) -> u64 {
+    if load_u64(half, 0) != HALF_MAGIC {
+        return 0;
+    }
+    load_u64(half, 8)
+}
+
+/// Mark `half` as the rebuild target and drop its count. The other half
+/// is not touched. The generation becomes odd, so a lookup of this half
+/// fails open until [`live_publish`].
+pub fn live_open(half: &mut [u8]) -> bool {
+    if half.len() < HALF_HEAD + ENTRY_BYTES || !(half.as_ptr() as usize).is_multiple_of(8) {
+        return false;
+    }
+    let prev = live_generation(half);
+    let next = prev.wrapping_add(1) | 1;
+    store_u64(half, 0, HALF_MAGIC);
+    store_u64(half, 8, next);
+    store_u64(half, 16, 0);
+    store_u64(half, 24, pack_phase(PHASE_APPEND, 0));
+    true
+}
+
+/// Append `hash` to an open half. Zero is stored as 1, matching [`name_hash`].
+/// `false` means the half is not open or it has no free slot.
+pub fn live_append(half: &mut [u8], hash: u64) -> bool {
+    if live_generation(half).is_multiple_of(2) || phase_of(load_u64(half, 24)) != PHASE_APPEND {
+        return false;
+    }
+    let hash = if hash == 0 { 1 } else { hash };
+    let count = load_u64(half, 16) as usize;
+    let cap = slot_cap(half);
+    if count >= cap || u32::try_from(count).is_err() {
+        return false;
+    }
+    let ptr = half.as_mut_ptr();
+    unsafe {
+        ptr.add(HALF_HEAD)
+            .cast::<u64>()
+            .add(count)
+            .write_volatile(hash);
+    }
+    store_u64(half, 16, (count + 1) as u64);
+    true
+}
+
+/// Advance the sort of an open half by at most `ops` steps.
+///
+/// `true` means the half is sorted and duplicate hashes are gone. A later
+/// call on a sealed or published half does not reshuffle it.
+pub fn live_seal(half: &mut [u8], ops: usize) -> bool {
+    if live_generation(half).is_multiple_of(2) {
+        return true;
+    }
+    let cap = slot_cap(half);
+    let aux = load_u64(half, 24);
+    let mut phase = phase_of(aux);
+    let mut cursor = cursor_of(aux);
+    let stored = load_u64(half, 16);
+    let (mut count, mut keep) = if phase == PHASE_DEDUP {
+        ((stored >> 32) as usize, stored as u32)
+    } else {
+        (stored as usize, 1)
+    };
+    if count > cap || u32::try_from(count).is_err() {
+        store_u64(half, 16, 0);
+        store_u64(half, 24, pack_phase(PHASE_SEALED, 0));
+        return true;
+    }
+    if phase == PHASE_SEALED {
+        return true;
+    }
+    let state = {
+        let slots = unsafe {
+            core::slice::from_raw_parts_mut(half.as_mut_ptr().add(HALF_HEAD).cast::<u64>(), cap)
+        };
+        seal_slots(slots, count, phase, keep, cursor, ops)
+    };
+    phase = state.0;
+    keep = state.1;
+    cursor = state.2;
+    count = state.3;
+    if phase == PHASE_DEDUP {
+        store_u64(half, 16, ((count as u64) << 32) | u64::from(keep));
+    } else {
+        store_u64(half, 16, count as u64);
+    }
+    store_u64(half, 24, pack_phase(phase, cursor));
+    phase == PHASE_SEALED
+}
+
+/// Make an odd, sealed generation even. A half that is still sorting is
+/// left alone, so a lookup cannot observe an unsorted array.
+pub fn live_publish(half: &mut [u8]) {
+    let gen = live_generation(half);
+    if gen == 0 || gen.is_multiple_of(2) {
+        return;
+    }
+    if phase_of(load_u64(half, 24)) != PHASE_SEALED {
+        return;
+    }
+    store_u64(half, 8, gen + 1);
+}
+
+pub fn live_set_active(region: &mut [u8], index: u64) {
+    if region.len() < LIVE_HEAD || !(region.as_ptr() as usize).is_multiple_of(8) {
+        return;
+    }
+    unsafe {
+        (*region.as_mut_ptr().cast::<AtomicU64>()).store(index & 1, Ordering::Release);
+    }
+}
+
+/// `true` when the published half contains `hash`. A flip or an unpublish
+/// during the probe fails open.
+pub fn live_contains(region: &[u8], hash: u64) -> bool {
+    let active = load_active(region);
+    let Some(half) = live_half(region, active) else {
+        return false;
+    };
+    let before = live_generation(half);
+    if before == 0 || !before.is_multiple_of(2) {
+        return false;
+    }
+    let n = load_u64(half, 16) as usize;
+    let Some(slots) = slots_ref(half, n) else {
+        return false;
+    };
+    let hit = contains_hash(slots, hash);
+    let after = live_generation(half);
+    if load_active(region) != active {
+        return false;
+    }
+    fail_open(before, after, hit)
+}
+
+/// Distinct names in the published half. Zero when that half is unpublished.
+pub fn live_count(region: &[u8]) -> u64 {
+    let active = load_active(region);
+    let Some(half) = live_half(region, active) else {
+        return 0;
+    };
+    let before = live_generation(half);
+    if before == 0 || !before.is_multiple_of(2) {
+        return 0;
+    }
+    let n = load_u64(half, 16);
+    if load_active(region) != active || live_generation(half) != before {
+        return 0;
+    }
+    n
+}
+
+/// Clear the published half's generation. The other half is left alone.
+pub fn live_unpublish(region: &mut [u8]) {
+    let active = load_active(region);
+    let Some(half) = live_half_mut(region, active) else {
+        return;
+    };
+    if half.len() >= 16 {
+        store_u64(half, 8, 0);
+    }
+}
+
+fn half_len(region_len: usize) -> Option<usize> {
+    if region_len < LIVE_HEAD + (HALF_HEAD + ENTRY_BYTES) * 2 {
+        return None;
+    }
+    let half = ((region_len - LIVE_HEAD) / 2) & !7;
+    if half < HALF_HEAD + ENTRY_BYTES {
+        return None;
+    }
+    Some(half)
+}
+
+fn slot_cap(half: &[u8]) -> usize {
+    half.len().saturating_sub(HALF_HEAD) / ENTRY_BYTES
+}
+
+fn slots_ref(half: &[u8], n: usize) -> Option<&[u64]> {
+    if n > slot_cap(half) || !(half.as_ptr() as usize).is_multiple_of(8) {
+        return None;
+    }
+    Some(unsafe { core::slice::from_raw_parts(half.as_ptr().add(HALF_HEAD).cast::<u64>(), n) })
+}
+
+fn load_active(region: &[u8]) -> u64 {
+    if region.len() < LIVE_HEAD || !(region.as_ptr() as usize).is_multiple_of(8) {
+        return 0;
+    }
+    unsafe { (*region.as_ptr().cast::<AtomicU64>()).load(Ordering::Acquire) & 1 }
+}
+
+fn load_u64(bytes: &[u8], offset: usize) -> u64 {
+    if bytes.len() < offset + 8 {
+        return 0;
+    }
+    let ptr = unsafe { bytes.as_ptr().add(offset) };
+    if !(ptr as usize).is_multiple_of(8) {
+        return read_u64(&bytes[offset..offset + 8]);
+    }
+    unsafe { core::ptr::read_volatile(ptr.cast::<u64>()) }
+}
+
+fn store_u64(bytes: &mut [u8], offset: usize, value: u64) {
+    if bytes.len() < offset + 8 {
+        return;
+    }
+    let ptr = unsafe { bytes.as_mut_ptr().add(offset) };
+    if (ptr as usize).is_multiple_of(8) {
+        unsafe { core::ptr::write_volatile(ptr.cast::<u64>(), value) };
+    } else {
+        bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    }
+}
+
+fn pack_phase(phase: u32, cursor: u32) -> u64 {
+    (u64::from(phase) << 32) | u64::from(cursor)
+}
+
+fn phase_of(word: u64) -> u32 {
+    (word >> 32) as u32
+}
+
+fn cursor_of(word: u64) -> u32 {
+    word as u32
+}
+
+/// `(phase, keep, cursor, count)`. `keep` matters only while deduplicating.
+fn seal_slots(
+    slots: &mut [u64],
+    count: usize,
+    mut phase: u32,
+    mut keep: u32,
+    mut cursor: u32,
+    mut ops: usize,
+) -> (u32, u32, u32, usize) {
+    let n = count;
+    if phase == PHASE_APPEND {
+        if n <= 1 {
+            return (PHASE_SEALED, 0, 0, n);
+        }
+        phase = PHASE_HEAPIFY;
+        cursor = (n / 2) as u32;
+        keep = 0;
+    }
+    while ops > 0 && phase == PHASE_HEAPIFY {
+        if cursor == 0 {
+            break;
+        }
+        cursor -= 1;
+        sift_down(slots, cursor as usize, n);
+        ops -= 1;
+    }
+    if phase == PHASE_HEAPIFY && cursor == 0 {
+        phase = PHASE_EXTRACT;
+        cursor = n as u32;
+    }
+    while ops > 0 && phase == PHASE_EXTRACT {
+        if cursor <= 1 {
+            break;
+        }
+        cursor -= 1;
+        let end = cursor as usize;
+        slots.swap(0, end);
+        sift_down(slots, 0, end);
+        ops -= 1;
+    }
+    if phase == PHASE_EXTRACT && cursor <= 1 {
+        phase = PHASE_DEDUP;
+        keep = 1;
+        cursor = 1;
+    }
+    while ops > 0 && phase == PHASE_DEDUP {
+        let read = cursor as usize;
+        let kept = keep as usize;
+        if read >= n || kept == 0 || kept > n {
+            let unique = kept.min(n);
+            return (PHASE_SEALED, 0, 0, unique);
+        }
+        if slots[read] != slots[kept - 1] {
+            slots[kept] = slots[read];
+            keep = (kept + 1) as u32;
+        }
+        cursor = (read + 1) as u32;
+        ops -= 1;
+    }
+    if phase == PHASE_DEDUP && cursor as usize >= n {
+        return (PHASE_SEALED, 0, 0, keep as usize);
+    }
+    (phase, keep, cursor, n)
+}
+
+fn sift_down(slots: &mut [u64], mut root: usize, end: usize) {
+    loop {
+        let left = root * 2 + 1;
+        if left >= end {
+            break;
+        }
+        let right = left + 1;
+        let child = if right < end && slots[right] > slots[left] {
+            right
+        } else {
+            left
+        };
+        if slots[root] >= slots[child] {
+            break;
+        }
+        slots.swap(root, child);
+        root = child;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{
@@ -795,7 +1186,349 @@ example.com
     #[test]
     fn magic_is_not_the_live_table_magic() {
         assert_eq!(&DB_MAGIC.to_le_bytes(), b"BLKDB1\0\0");
+        assert_eq!(&HALF_MAGIC.to_le_bytes(), b"BLKHS1\0\0");
         assert_eq!(DB_NAME, "BLOCK.DB");
         assert_ne!(DB_MAGIC, super::super::MAGIC);
+        assert_ne!(HALF_MAGIC, DB_MAGIC);
+        assert_ne!(HALF_MAGIC, super::super::MAGIC);
+    }
+
+    fn publish(region: &mut [u8], names: &[&str]) {
+        let index = live_inactive(region);
+        {
+            let half = live_half_mut(region, index).unwrap();
+            assert!(live_open(half));
+            for name in names {
+                assert!(live_append(half, name_hash(name)), "{name}");
+            }
+            let mut steps = 0;
+            while !live_seal(half, 1) {
+                steps += 1;
+                assert!(steps < 100_000, "seal did not finish");
+            }
+            assert_eq!(live_generation(half) % 2, 1);
+            live_publish(half);
+            assert_eq!(live_generation(half) % 2, 0);
+        }
+        live_set_active(region, index);
+    }
+
+    fn sorted_unique(hashes: &[u64]) -> std::vec::Vec<u64> {
+        let mut out = std::vec::Vec::new();
+        for hash in hashes {
+            let hash = if *hash == 0 { 1 } else { *hash };
+            out.push(hash);
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    #[test]
+    fn resumable_seal_matches_a_full_sort() {
+        let mut hashes = std::vec::Vec::new();
+        let mut state = 0x1234_5678_u64;
+        let mut i = 0;
+        while i < 200 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            hashes.push(state);
+            if i % 7 == 0 {
+                hashes.push(state);
+            }
+            if i % 11 == 0 {
+                hashes.push(0);
+            }
+            i += 1;
+        }
+        let expect = sorted_unique(&hashes);
+        let slots = hashes.len() + 8;
+        let bytes = LIVE_HEAD + (HALF_HEAD + slots * ENTRY_BYTES) * 2;
+        let (mut buf, offset) = aligned(bytes);
+        let region = &mut buf[offset..offset + bytes];
+        let index = live_inactive(region);
+        {
+            let half = live_half_mut(region, index).unwrap();
+            assert!(live_open(half));
+            for hash in &hashes {
+                assert!(live_append(half, *hash));
+            }
+            let mut guard = 0;
+            while !live_seal(half, 3) {
+                guard += 1;
+                assert!(guard < 100_000);
+            }
+            live_publish(half);
+        }
+        live_set_active(region, index);
+        let n = live_count(region) as usize;
+        assert_eq!(n, expect.len());
+        let half = live_half(region, index).unwrap();
+        let got = slots_ref(half, n).unwrap();
+        assert_eq!(got, expect.as_slice());
+        assert!(got.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(live_contains(region, 0));
+        assert!(live_contains(region, expect[expect.len() / 2]));
+        assert!(!expect.contains(&4));
+        assert!(!live_contains(region, 4));
+    }
+
+    #[test]
+    fn rebuild_keeps_the_published_half_until_the_flip() {
+        let bytes = LIVE_HEAD + (HALF_HEAD + 32 * ENTRY_BYTES) * 2;
+        let (mut buf, offset) = aligned(bytes);
+        let region = &mut buf[offset..offset + bytes];
+        publish(region, &["one.example", "two.example"]);
+        assert!(live_contains(region, name_hash("one.example")));
+        assert!(live_contains(region, name_hash("two.example")));
+        assert_eq!(live_count(region), 2);
+        let index = live_inactive(region);
+        {
+            let half = live_half_mut(region, index).unwrap();
+            assert!(live_open(half));
+            assert!(live_append(half, name_hash("three.example")));
+            assert!(live_append(half, name_hash("four.example")));
+            assert!(!live_seal(half, 0));
+        }
+        assert!(live_contains(region, name_hash("one.example")));
+        assert!(!live_contains(region, name_hash("three.example")));
+        assert_eq!(live_count(region), 2);
+        let mut guard = 0;
+        loop {
+            let done = {
+                let half = live_half_mut(region, index).unwrap();
+                let done = live_seal(half, 1);
+                if done {
+                    live_publish(half);
+                }
+                done
+            };
+            if done {
+                break;
+            }
+            guard += 1;
+            assert!(guard < 10_000);
+            assert!(live_contains(region, name_hash("two.example")));
+            assert!(!live_contains(region, name_hash("three.example")));
+        }
+        live_set_active(region, index);
+        assert!(!live_contains(region, name_hash("one.example")));
+        assert!(live_contains(region, name_hash("three.example")));
+        assert!(live_contains(region, name_hash("four.example")));
+        assert_eq!(live_count(region), 2);
+        live_unpublish(region);
+        assert!(!live_contains(region, name_hash("three.example")));
+        assert_eq!(live_count(region), 0);
+    }
+
+    /// Same order as the kernel lookup: normalize, allow, then the exact hash.
+    fn decide(region: &[u8], name: &str, allow: &[&[u8]]) -> u8 {
+        let mut buf = [0u8; 253];
+        let Some(len) = normalize_into(name, &mut buf) else {
+            return 0;
+        };
+        let bytes = &buf[..len];
+        let mut i = 0;
+        while i < allow.len() {
+            if !allow[i].is_empty() && allow_covers(bytes, allow[i]) {
+                return 2;
+            }
+            i += 1;
+        }
+        let Ok(text) = core::str::from_utf8(bytes) else {
+            return 0;
+        };
+        if live_contains(region, name_hash(text)) {
+            1
+        } else {
+            0
+        }
+    }
+
+    #[test]
+    fn published_half_keeps_exact_match_and_allow_wins() {
+        let bytes = LIVE_HEAD + (HALF_HEAD + 32 * ENTRY_BYTES) * 2;
+        let (mut buf, offset) = aligned(bytes);
+        let region = &mut buf[offset..offset + bytes];
+        publish(region, &["example.com", "ads.example.com", "localhost"]);
+        let allow_parent: [&[u8]; 1] = [b"example.com"];
+        let allow_empty: [&[u8]; 1] = [b""];
+        let queries = [
+            "example.com",
+            "EXAMPLE.COM.",
+            "www.example.com",
+            "a.b.example.com",
+            "notexample.com",
+            "example.com.evil",
+            "ads.example.com",
+            "localhost",
+            "www.localhost",
+            "notlocalhost",
+            "not a domain",
+            "1.2.3.4",
+            "",
+        ];
+        for query in queries {
+            assert_eq!(
+                decide(region, query, &[]),
+                classify(slots_of(region), query, &[]),
+                "{query}"
+            );
+        }
+        assert_eq!(decide(region, "example.com", &allow_parent), 2);
+        assert_eq!(decide(region, "www.example.com", &allow_parent), 2);
+        assert_eq!(decide(region, "ads.example.com", &allow_parent), 2);
+        assert_eq!(decide(region, "notexample.com", &allow_parent), 0);
+        assert_eq!(decide(region, "example.com.evil", &allow_parent), 0);
+        assert_eq!(decide(region, "example.com", &allow_empty), 1);
+        assert_eq!(decide(region, "www.example.com", &[]), 0);
+        assert_eq!(decide(region, "not a domain", &allow_parent), 0);
+        assert_eq!(classify(slots_of(region), "www.example.com", &[]), 0);
+        assert_eq!(classify(slots_of(region), "example.com", &[]), 1);
+    }
+
+    fn slots_of(region: &[u8]) -> &[u64] {
+        let active = load_active(region);
+        let half = live_half(region, active).unwrap();
+        let n = live_count(region) as usize;
+        slots_ref(half, n).unwrap()
+    }
+
+    #[test]
+    fn two_copies_of_seventeen_million_fit_the_reserved_region() {
+        let hashes = table_bytes(FULL_LIST_NAMES).unwrap();
+        let raw = LIVE_HEAD as u64 + 2 * (HALF_HEAD as u64 + hashes);
+        let align = REGION_ALIGN;
+        let rounded = (raw + align - 1) / align * align;
+        assert_eq!(region_bytes(FULL_LIST_NAMES), Some(rounded));
+        assert_eq!(rounded, 0x1040_0000);
+        assert_eq!(hashes * 2, 272_000_000);
+        let slots = live_slots(rounded as usize);
+        let half = ((rounded as usize - LIVE_HEAD) / 2) & !7;
+        assert_eq!(slots, (half - HALF_HEAD) / ENTRY_BYTES);
+        assert_eq!(slots, 17_039_355);
+        assert!(slots >= FULL_LIST_NAMES as usize);
+        assert!(slots < (1 << 28));
+        let boards = read_boards();
+        let pi4_gpu = (1 << 30) - 76 * 1024 * 1024;
+        assert_eq!(pi4_gpu, 0x3B40_0000);
+        let pi5_low = (1 << 30) - 8 * 1024 * 1024;
+        assert_eq!(pi5_low, 0x3F80_0000);
+        let virt_end = 0x4000_0000 + 512 * 1024 * 1024;
+        assert_eq!(virt_end, 0x6000_0000);
+        assert_eq!(boards.pi4.hash, (0x0680_0000, rounded));
+        assert_eq!(boards.pi4.hdmi, (0x0600_0000, 0x80_0000));
+        assert_eq!(boards.pi4.block, (0x0400_0000, 0x200_0000));
+        assert_eq!(boards.pi4.crash, (0x0200_0000, 8192));
+        assert_eq!(boards.pi4.hash.0, boards.pi4.hdmi.0 + boards.pi4.hdmi.1);
+        assert_eq!(boards.pi4.hdmi.0, boards.pi4.block.0 + boards.pi4.block.1);
+        assert!(boards.pi4.hash.0 > boards.pi4.crash.0 + boards.pi4.crash.1);
+        assert!(boards.pi4.hash.0 + boards.pi4.hash.1 <= pi4_gpu);
+        assert_eq!(boards.pi5.hash, (0x0600_0000, rounded));
+        assert_eq!(boards.pi5.block, (0x0400_0000, 0x200_0000));
+        assert_eq!(boards.pi5.crash, (0x0200_0000, 8192));
+        assert_eq!(boards.pi5.hash.0, boards.pi5.block.0 + boards.pi5.block.1);
+        assert!(boards.pi5.crash.0 >= 0x8_0000);
+        assert!(boards.pi5.hash.0 + boards.pi5.hash.1 <= pi5_low);
+        assert!(boards.pi5.hash.0 + boards.pi5.hash.1 < 2 * (1 << 30));
+        assert_eq!(boards.virt.hash, (0x4400_0000, rounded));
+        assert_eq!(boards.virt.block, (0x4300_0000, 0x100_0000));
+        assert_eq!(boards.virt.crash, (0x4200_0000, 8192));
+        assert_eq!(
+            boards.virt.hash.0,
+            boards.virt.block.0 + boards.virt.block.1
+        );
+        assert!(boards.virt.hash.0 > boards.virt.crash.0 + boards.virt.crash.1);
+        assert!(boards.virt.hash.0 + boards.virt.hash.1 <= virt_end);
+        assert!(no_overlap(boards.pi4.crash, boards.pi4.block));
+        assert!(no_overlap(boards.pi4.block, boards.pi4.hdmi));
+        assert!(no_overlap(boards.pi4.hdmi, boards.pi4.hash));
+        assert!(no_overlap(boards.pi4.crash, boards.pi4.hash));
+        assert!(no_overlap(boards.pi5.crash, boards.pi5.hash));
+        assert!(no_overlap(boards.pi5.block, boards.pi5.hash));
+        assert!(no_overlap(boards.virt.crash, boards.virt.hash));
+        assert!(no_overlap(boards.virt.block, boards.virt.hash));
+    }
+
+    struct Board {
+        crash: (u64, u64),
+        block: (u64, u64),
+        hash: (u64, u64),
+        hdmi: (u64, u64),
+    }
+
+    struct Boards {
+        pi4: Board,
+        pi5: Board,
+        virt: Board,
+    }
+
+    fn read_boards() -> Boards {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../kernel/src/board");
+        let pi4 = std::fs::read_to_string(root.join("pi4/link.ld")).unwrap();
+        let pi5 = std::fs::read_to_string(root.join("pi5/link.ld")).unwrap();
+        let virt = std::fs::read_to_string(root.join("virt/link.ld")).unwrap();
+        let virt_rs = std::fs::read_to_string(root.join("virt/mod.rs")).unwrap();
+        assert!(virt_rs.contains("const RAM_START: u64 = 0x4000_0000;"));
+        assert!(virt_rs.contains("const RAM_END: u64 = 0x4000_0000 + 512 * 1024 * 1024;"));
+        assert!(pi4.contains("ASSERT(__hash_start >= __hdmi_fb_end"));
+        assert!(pi4.contains("ASSERT(__hash_start > __heap_end"));
+        assert!(pi4.contains("ASSERT(__hash_start > __crash_end"));
+        assert!(pi4.contains("0xFFFF00003B400000"));
+        assert!(pi5.contains("ASSERT(__hash_start == __block_end"));
+        assert!(pi5.contains("ASSERT(__hash_start > __heap_end"));
+        assert!(pi5.contains("0xFFFF00003F800000"));
+        assert!(virt.contains("ASSERT(__hash_start == __block_end"));
+        assert!(virt.contains("ASSERT(__hash_end <= 0xFFFF000060000000"));
+        Boards {
+            pi4: Board {
+                crash: section(&pi4, ".crash"),
+                block: section(&pi4, ".block"),
+                hash: section(&pi4, ".hashes"),
+                hdmi: section(&pi4, ".hdmi_fb"),
+            },
+            pi5: Board {
+                crash: section(&pi5, ".crash"),
+                block: section(&pi5, ".block"),
+                hash: section(&pi5, ".hashes"),
+                hdmi: (0, 0),
+            },
+            virt: Board {
+                crash: section(&virt, ".crash"),
+                block: section(&virt, ".block"),
+                hash: section(&virt, ".hashes"),
+                hdmi: (0, 0),
+            },
+        }
+    }
+
+    fn section(text: &str, name: &str) -> (u64, u64) {
+        let marker = format!("{name} 0x");
+        let at = text
+            .find(&marker)
+            .unwrap_or_else(|| panic!("missing {name}"));
+        let rest = &text[at + name.len() + 1..];
+        let addr_tok = rest.split_whitespace().next().unwrap();
+        let addr = u64::from_str_radix(addr_tok.trim_start_matches("0x"), 16).unwrap();
+        let phys = addr & !0xFFFF_0000_0000_0000;
+        let body = &rest[rest.find('{').unwrap()..];
+        let end = body.find('}').unwrap();
+        let inside = &body[..end];
+        let add = inside.find(". += ").unwrap();
+        let size_tok = inside[add + 5..]
+            .split(|c: char| c == ';' || c.is_whitespace())
+            .find(|tok| !tok.is_empty())
+            .unwrap();
+        let size = if let Some(hex) = size_tok.strip_prefix("0x") {
+            u64::from_str_radix(hex, 16).unwrap()
+        } else {
+            size_tok.parse().unwrap()
+        };
+        (phys, size)
+    }
+
+    fn no_overlap(left: (u64, u64), right: (u64, u64)) -> bool {
+        let left_end = left.0 + left.1;
+        let right_end = right.0 + right.1;
+        left_end <= right.0 || right_end <= left.0
     }
 }

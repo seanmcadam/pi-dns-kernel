@@ -103,4 +103,18 @@ SECTIONS
     }
     ASSERT(__block_start > __heap_end, "block region overlaps the heap")
     ASSERT(__block_start > __crash_end, "block region overlaps crash")
+
+    /* Two sorted-hash copies, same size as the Pi reservation. The 512 MiB
+       guest ends at 0x60000000. Not loaded, not zeroed. */
+    .hashes 0xFFFF000044000000 (NOLOAD) :
+    {
+        __hash_start = .;
+        . += 0x10400000;
+        __hash_end = .;
+    }
+    ASSERT(__hash_start == __block_end, "hash table is not the next object")
+    ASSERT(__hash_start > __heap_end, "hash table overlaps the heap")
+    ASSERT(__hash_start > __crash_end, "hash table overlaps crash")
+    ASSERT(__hash_end - __hash_start == 0x10400000, "hash region size")
+    ASSERT(__hash_end <= 0xFFFF000060000000, "hash table runs past guest RAM")
 }

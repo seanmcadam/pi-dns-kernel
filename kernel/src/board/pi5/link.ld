@@ -101,4 +101,20 @@ SECTIONS
     }
     ASSERT(__block_start > __heap_end, "block region overlaps the heap")
     ASSERT(__block_start > __crash_end, "block region overlaps crash")
+
+    /* Two sorted-hash copies, same size as the Pi 4 reservation. There is
+       no scanout section on this image, so the table starts at __block_end.
+       ATF owns 0..0x80000. A Pi 5 firmware reserve of 8 MiB sits at the top
+       of the first 1 GiB (0x3F800000). Not loaded, not zeroed. */
+    .hashes 0xFFFF000006000000 (NOLOAD) :
+    {
+        __hash_start = .;
+        . += 0x10400000;
+        __hash_end = .;
+    }
+    ASSERT(__hash_start == __block_end, "hash table is not the next object")
+    ASSERT(__hash_start > __heap_end, "hash table overlaps the heap")
+    ASSERT(__hash_start > __crash_end, "hash table overlaps crash")
+    ASSERT(__hash_end - __hash_start == 0x10400000, "hash region size")
+    ASSERT(__hash_end <= 0xFFFF00003F800000, "hash table overlaps the firmware reserve")
 }
