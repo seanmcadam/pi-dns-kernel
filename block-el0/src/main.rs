@@ -361,6 +361,7 @@ fn publish(cfg: &Cfg) -> Option<[u32; NLIST]> {
     }
     let mut counts = [0u32; NLIST];
     let mut active = 0usize;
+    let mut ready = 0usize;
     if cfg.enabled {
         let cached = index_lines();
         for (i, list) in cfg.lists.iter().enumerate() {
@@ -373,6 +374,7 @@ fn publish(cfg: &Cfg) -> Option<[u32; NLIST]> {
             // The index only records that a download was attempted. A file
             // without a matching sidecar is a truncated or pre-0.1.90 cache.
             if cached.iter().any(|(file, _)| file == &name) && cache_complete(url) {
+                ready += 1;
                 match load_file(&name) {
                     Ok(n) => counts[i] = n,
                     // A short read must not be reported as a full list. The
@@ -382,6 +384,13 @@ fn publish(cfg: &Cfg) -> Option<[u32; NLIST]> {
                 }
             }
         }
+    }
+    // BLOCK.DB is already the published half. Committing this empty pass
+    // would drop those names until a list cache is complete.
+    if active > 0 && ready == 0 && block(16, 0, 0, 0, 0, 0) == 1 {
+        let shown = active.min(blocklist::URL_MAX) as u64;
+        let _ = block(14, shown, 0, 0, 0, 0);
+        return Some(counts);
     }
     misses = 0;
     loop {

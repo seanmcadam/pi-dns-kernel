@@ -401,6 +401,23 @@ pub fn digest(name: &str) -> Result<fwupd::Digest, FsError> {
     })
 }
 
+/// Read `name` until EOF. `step` sees each chunk and returns false to stop.
+/// The file stays open, so a multi-megabyte image is not reopened per chunk.
+pub fn read_through(name: &str, mut step: impl FnMut(&[u8]) -> bool) -> Result<(), FsError> {
+    with_file(name, Mode::ReadOnly, |mgr, file| {
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = mgr
+                .read(file, &mut buf)
+                .map_err(|err| fs_err("read", err))?;
+            if n == 0 || !step(&buf[..n]) {
+                break;
+            }
+        }
+        Ok(())
+    })
+}
+
 /// Read `out.len()` bytes starting at `offset`. A short file returns a short
 /// slice. The file is not loaded into the heap.
 pub fn read_at(name: &str, offset: u32, out: &mut [u8]) -> Result<usize, FsError> {

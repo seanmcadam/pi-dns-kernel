@@ -71,6 +71,8 @@ pub fn unload() {
             blocklist::compact::live_unpublish(mem);
         }
     }
+    // The saved image would put those names back on the next boot.
+    crate::block_db::cancel();
     let _ = clear_rows(0);
 }
 
@@ -174,6 +176,7 @@ pub fn call(op: u64, args: [u64; 5]) -> i64 {
         }
         14 => clear_rows(args[0]),
         15 => file_len(args[0], args[1]),
+        16 => i64::from(crate::block_db::boot_loaded()),
         _ => -22,
     }
 }
@@ -266,6 +269,8 @@ fn commit() -> i64 {
     };
     if publish {
         blocklist::compact::live_set_active(mem, idx);
+        // The boot image is no longer the published half. Save this one.
+        crate::block_db::note_published();
     }
     0
 }
