@@ -5309,6 +5309,84 @@ PY
         echo "✗ BLOCK.JSN merge dropped a list the form cannot show"
         BLOCKCFG_OK=0
     fi
+    if [ "$BLOCKCFG_OK" -eq 1 ] && ! python3 - <<'PY'
+import json, pathlib, sys, urllib.error, urllib.request
+base = "http://127.0.0.1:18091"
+lists = []
+for i in range(64):
+    lists.append({
+        "url": "https://example.com/cap%d.txt" % i,
+        "note": "",
+        "enabled": 1,
+    })
+block = {
+    "version": 2,
+    "enabled": 1,
+    "refresh_secs": 86400,
+    "lists": lists,
+    "allow": ["ads.example"],
+}
+pathlib.Path("/tmp/blockcfg-cap.json").write_text(json.dumps(block, indent=2) + "\n")
+cfg = json.loads(pathlib.Path("/tmp/blockcfg-config-edit.json").read_text())
+shown = ["https://example.com/cap%d.txt" % i for i in range(7)]
+cfg["block"] = {
+    "enabled": 1,
+    "refresh_secs": 86400,
+    "urls": shown,
+    "allow": ["ads.example"],
+}
+pathlib.Path("/tmp/blockcfg-cap-config.json").write_text(json.dumps(cfg, indent=2) + "\n")
+PY
+    then
+        echo "✗ could not build a 64-list BLOCK.JSN"
+        BLOCKCFG_OK=0
+    fi
+    if [ "$BLOCKCFG_OK" -eq 1 ]; then
+        mcopy -o -i qemu/blockcfg-disk.img@@${BLOCKCFG_OFF} /tmp/blockcfg-cap.json ::BLOCK.JSN
+        mcopy -o -i qemu/blockcfg-disk.img@@${BLOCKCFG_OFF} /tmp/blockcfg-cap-config.json ::CONFIG.JSN
+    fi
+    if [ "$BLOCKCFG_OK" -eq 1 ] && ! python3 - <<'PY'
+import json, pathlib, sys, urllib.error, urllib.request
+base = "http://127.0.0.1:18091"
+cfg = json.loads(pathlib.Path("/tmp/blockcfg-cap-config.json").read_text())
+cfg["block"]["urls"] = ["https://example.com/cap%d.txt" % i for i in range(7)]
+cfg["block"]["urls"].append("https://example.com/one-more.txt")
+auth = urllib.request.HTTPBasicAuthHandler()
+auth.add_password(realm="DNS Server", uri=base, user="admin", passwd="admin")
+opener = urllib.request.build_opener(auth)
+body = json.dumps(cfg).encode()
+req = urllib.request.Request(base + "/config/file/config", data=body, method="POST")
+req.add_header("Content-Type", "application/json")
+try:
+    resp = opener.open(req, timeout=10)
+    print("cap post accepted", resp.status, resp.read()[:120])
+    sys.exit(1)
+except urllib.error.HTTPError as err:
+    raw = err.read()
+    if err.code != 400 or b"out of bounds" not in raw:
+        print("cap post", err.code, raw[:180])
+        sys.exit(1)
+except Exception as err:
+    print("cap post", err)
+    sys.exit(1)
+PY
+    then
+        echo "✗ a 65th block list was accepted"
+        BLOCKCFG_OK=0
+    fi
+    if [ "$BLOCKCFG_OK" -eq 1 ]; then
+        rm -f /tmp/blockcfg-cap-out.json /tmp/blockcfg-cap-config-out.json
+        mcopy -i qemu/blockcfg-disk.img@@${BLOCKCFG_OFF} ::BLOCK.JSN /tmp/blockcfg-cap-out.json
+        mcopy -i qemu/blockcfg-disk.img@@${BLOCKCFG_OFF} ::CONFIG.JSN /tmp/blockcfg-cap-config-out.json
+        if ! cmp -s /tmp/blockcfg-cap.json /tmp/blockcfg-cap-out.json; then
+            echo "✗ BLOCK.JSN changed when the list cap was hit"
+            BLOCKCFG_OK=0
+        fi
+        if ! cmp -s /tmp/blockcfg-cap-config.json /tmp/blockcfg-cap-config-out.json; then
+            echo "✗ CONFIG.JSN changed when the list cap was hit"
+            BLOCKCFG_OK=0
+        fi
+    fi
     printf 'not json\n' > /tmp/blockcfg-garbage.json
     mcopy -o -i qemu/blockcfg-disk.img@@${BLOCKCFG_OFF} /tmp/blockcfg-garbage.json ::BLOCK.JSN
     if [ "$BLOCKCFG_OK" -eq 1 ]; then

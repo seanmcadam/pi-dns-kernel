@@ -173,8 +173,11 @@ pub fn replace_file(name: &str, data: &[u8]) -> Result<(), FsError> {
         detail: String::from("unsupported name"),
     })?;
     write_file(tmp, data)?;
-    let _ = delete_file(old);
+    // Drop the spare name only when the live file is about to take it.
+    // If `BLOCK.JSN` is missing, `BLK.OLD` is the recoverable copy and
+    // must survive a save that has not installed the new file yet.
     if file_exists(name)? {
+        let _ = delete_file(old);
         rename_file(name, old)?;
     }
     match rename_file(tmp, name) {

@@ -1422,11 +1422,13 @@ pub fn migrate_block_section(main: &Value) -> Option<Result<String, Error>> {
 /// A new posted URL is appended, enabled, with an empty note. Notes and
 /// per-list flags of every kept list stay as they were. This function does
 /// not take `enabled`, `refresh_secs`, or `allow`: those stay on `BLOCK.JSN`.
+/// The result is at most [`BLOCK_LIST_MAX`] lists. Adding one more is an
+/// error and the caller must leave both files unchanged.
 pub fn merge_block_urls(
     current: &[BlockListIn<'_>],
     shown: &[&str],
     posted: &[&str],
-) -> Vec<MergedList> {
+) -> Result<Vec<MergedList>, Error> {
     let shown = &shown[..shown.len().min(BLOCK_URL_MAX)];
     let posted = &posted[..posted.len().min(BLOCK_URL_MAX)];
     let mut out = Vec::new();
@@ -1451,7 +1453,13 @@ pub fn merge_block_urls(
             enabled: true,
         });
     }
-    out
+    if out.len() > BLOCK_LIST_MAX {
+        return Err(Error::new(
+            "lists",
+            &alloc::format!("out of bounds (max {BLOCK_LIST_MAX})"),
+        ));
+    }
+    Ok(out)
 }
 
 /// Host or IPv4, with an optional `:port`. The port defaults to 123.
@@ -2516,7 +2524,7 @@ mod tests {
             "https://example.com/e8",
             "https://example.com/new",
         ];
-        let merged = merge_block_urls(&current, &shown, &posted);
+        let merged = merge_block_urls(&current, &shown, &posted).unwrap();
         let urls: Vec<&str> = merged.iter().map(|list| list.url.as_str()).collect();
         assert!(!urls.contains(&"https://example.com/shown"));
         assert_eq!(
@@ -2544,10 +2552,32 @@ mod tests {
         let kept = merged.iter().find(|list| list.url.contains("/e2")).unwrap();
         assert_eq!(kept.note, "two");
         assert!(kept.enabled);
-        let same = merge_block_urls(&current, &shown, &shown);
+        let same = merge_block_urls(&current, &shown, &shown).unwrap();
         assert_eq!(same.len(), current.len());
         assert_eq!(same[0].note, note);
         assert!(same[0].enabled);
         assert!(!same[1].enabled);
+    }
+
+    #[test]
+    fn a_posted_url_past_the_list_cap_is_rejected() {
+        let owned: Vec<String> = (0..BLOCK_LIST_MAX)
+            .map(|index| alloc::format!("https://example.com/list{index}"))
+            .collect();
+        let current: Vec<BlockListIn> = owned
+            .iter()
+            .map(|url| BlockListIn {
+                url,
+                note: "",
+                enabled: true,
+            })
+            .collect();
+        let shown: Vec<&str> = owned.iter().take(7).map(String::as_str).collect();
+        let mut posted = shown.clone();
+        posted.push("https://example.com/one-more");
+        let err = merge_block_urls(&current, &shown, &posted).unwrap_err();
+        assert_eq!(err.text(), "lists: out of bounds (max 64)");
+        let kept = merge_block_urls(&current, &shown, &shown).unwrap();
+        assert_eq!(kept.len(), BLOCK_LIST_MAX);
     }
 }

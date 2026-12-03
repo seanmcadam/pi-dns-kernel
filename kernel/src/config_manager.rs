@@ -1537,7 +1537,8 @@ fn preserve_block(
                 .collect();
             let shown = shown_block_urls();
             let shown_ref: Vec<&str> = shown.iter().map(|url| url.as_str()).collect();
-            let merged = config::merge_block_urls(&current, &shown_ref, &posted_urls);
+            let merged = config::merge_block_urls(&current, &shown_ref, &posted_urls)
+                .map_err(|err| err.text())?;
             next.block.enabled = block.enabled;
             next.block.refresh_secs = block.refresh_secs;
             next.block.allow = block.allow;
@@ -1652,6 +1653,10 @@ fn save_block_file(config: &Config) {
         &lists,
         &allow,
     );
+    if config::check_block_doc(&value).is_err() {
+        log::info!("BLOCK.JSN check failed");
+        return;
+    }
     let Ok(pretty) = config::format_block_document(&value) else {
         log::info!("BLOCK.JSN format failed");
         return;
