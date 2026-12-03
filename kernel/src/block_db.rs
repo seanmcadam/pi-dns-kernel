@@ -65,8 +65,16 @@ pub fn boot_loaded() -> bool {
 }
 
 /// The published half changed. Drop the boot flag and save the new image.
+///
+/// An empty publish while blocking is off is the block task's idle start.
+/// Writing `BLOCK.DB` then races the firmware writer on a card that is not
+/// using the table. The file stays absent, which boot treats as unpublished.
 pub fn note_published() {
     BOOT.store(false, Ordering::Release);
+    if !crate::config_manager::block_wants_table() {
+        *JOB.lock() = Job::idle();
+        return;
+    }
     arm();
 }
 
