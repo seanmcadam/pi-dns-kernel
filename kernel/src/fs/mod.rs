@@ -575,9 +575,13 @@ fn read_file(name: &str) -> Result<Vec<u8>, FsError> {
     with_file(name, Mode::ReadOnly, |mgr, file| {
         let mut out = Vec::new();
         let mut buf = [0u8; 512];
-        // `CONFIG.JSN` stays inside 4096. `BLOCK.JSN` is pretty-printed and
-        // holds dozens of lists, so the cap is the block document limit.
-        let cap = config::BLOCK_DOC_MAX;
+        // Other text files stay at 16 KiB. `BLOCK.JSN` and the spare copy
+        // left by a replace are pretty-printed and can hold dozens of lists.
+        let cap = if name == BLOCK_CONFIG_NAME || name == "BLK.OLD" || name == "BLK.TMP" {
+            config::BLOCK_DOC_MAX
+        } else {
+            16384
+        };
         loop {
             let n = mgr
                 .read(file, &mut buf)

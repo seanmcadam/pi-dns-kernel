@@ -528,11 +528,7 @@ pub fn store_config_file(which: u8, text: &str) -> Result<bool, String> {
             config::check(&value, config::main_fields()).map_err(|err| err.text())?;
             let previous = CURRENT.lock().clone();
             let mut next = config_from_value(&value)?;
-            if value.get("block").is_some() {
-                if let Some(prev) = previous.as_ref() {
-                    keep_list_notes(&mut next.block, &prev.block);
-                }
-            }
+            let write_block = preserve_block(&value, previous.as_ref(), &mut next)?;
             let stored = config::format_document(&value).map_err(|err| err.text())?;
             let restart = previous
                 .as_ref()
@@ -553,11 +549,9 @@ pub fn store_config_file(which: u8, text: &str) -> Result<bool, String> {
             let old = previous.unwrap_or_else(default_config);
             queue_display(&old, &next);
             log::info!("Replaced CONFIG.JSN");
-            // The form still posts `block.urls`. BLOCK.JSN is what the next
-            // boot reads, so the save writes that file from the applied
-            // lists. A boot does not copy CONFIG.JSN over an existing
-            // BLOCK.JSN.
-            save_block_file(&next);
+            if write_block {
+                save_block_file(&next);
+            }
             Ok(restart)
         }
         1 => {
@@ -1399,7 +1393,10 @@ fn finish_block(mut config: Config, config_text: Option<&str>) -> Config {
             Err(_) => log::info!("BLOCK.JSN unreadable"),
         },
         Ok(false) => {
-            if let Some(text) = config_text {
+            if let Some(block) = recover_blk_old() {
+                config.block = block;
+                log::info!("Recovered BLK.OLD to BLOCK.JSN");
+            } else if let Some(text) = config_text {
                 if text_has_block(text) {
                     migrate_block_file(text);
                 }
@@ -1492,16 +1489,144 @@ fn filename_collision(urls: &[&str]) -> bool {
     false
 }
 
-/// The old form has no per-list flag. A URL that was already stored keeps
-/// its note and its enabled bit. A new URL starts enabled with an empty note.
-fn keep_list_notes(next: &mut BlockConfig, previous: &BlockConfig) {
-    for list in &mut next.lists {
-        let Some(old) = previous.lists.iter().find(|old| old.url == list.url) else {
-            continue;
-        };
-        list.note.clone_from(&old.note);
-        list.enabled = old.enabled;
+/// `BLOCK.JSN` is the block config once it exists. A `CONFIG.JSN` save
+/// must not replace it from the posted `block` object.
+///
+/// Returns whether the caller should write `BLOCK.JSN`. An unreadable
+/// file is left on disk. A post with no `block` key leaves the live block
+/// config alone. The old form may add a URL or remove one that `CONFIG.JSN`
+/// was showing. It cannot change `enabled`, `refresh_secs`, `allow`, a
+/// disabled list, or a list the file did not show.
+fn preserve_block(
+    posted: &Value,
+    previous: Option<&Config>,
+    next: &mut Config,
+) -> Result<bool, String> {
+    match read_block_disk() {
+        BlockDisk::Missing => {
+            if posted.get("block").is_none() {
+                if let Some(prev) = previous {
+                    next.block = prev.block.clone();
+                }
+                Ok(false)
+            } else {
+                Ok(true)
+            }
+        }
+        BlockDisk::Unreadable => {
+            if let Some(prev) = previous {
+                next.block = prev.block.clone();
+            }
+            log::info!("BLOCK.JSN unreadable, left in place");
+            Ok(false)
+        }
+        BlockDisk::Ready(block) => {
+            if posted.get("block").is_none() {
+                next.block = block;
+                return Ok(false);
+            }
+            let posted_urls = posted_block_urls(posted);
+            let current: Vec<config::BlockListIn> = block
+                .lists
+                .iter()
+                .map(|list| config::BlockListIn {
+                    url: list.url.as_str(),
+                    note: list.note.as_str(),
+                    enabled: list.enabled,
+                })
+                .collect();
+            let shown = shown_block_urls();
+            let shown_ref: Vec<&str> = shown.iter().map(|url| url.as_str()).collect();
+            let merged = config::merge_block_urls(&current, &shown_ref, &posted_urls);
+            next.block.enabled = block.enabled;
+            next.block.refresh_secs = block.refresh_secs;
+            next.block.allow = block.allow;
+            next.block.lists = merged
+                .into_iter()
+                .map(|list| BlockList {
+                    url: list.url,
+                    note: list.note,
+                    enabled: list.enabled,
+                })
+                .collect();
+            let names: Vec<&str> = next
+                .block
+                .lists
+                .iter()
+                .map(|list| list.url.as_str())
+                .collect();
+            if filename_collision(&names) {
+                return Err(String::from("block.urls: filename collision"));
+            }
+            Ok(true)
+        }
     }
+}
+
+enum BlockDisk {
+    Missing,
+    Unreadable,
+    Ready(BlockConfig),
+}
+
+fn read_block_disk() -> BlockDisk {
+    match crate::fs::file_exists(crate::fs::BLOCK_CONFIG_NAME) {
+        Ok(false) => BlockDisk::Missing,
+        Ok(true) => match crate::fs::read_text(crate::fs::BLOCK_CONFIG_NAME) {
+            Ok(text) => match block_from_text(&text) {
+                Ok(block) => BlockDisk::Ready(block),
+                Err(_) => BlockDisk::Unreadable,
+            },
+            Err(_) => BlockDisk::Unreadable,
+        },
+        Err(_) => BlockDisk::Unreadable,
+    }
+}
+
+/// URLs the form loaded from the `CONFIG.JSN` that is still on disk.
+fn shown_block_urls() -> Vec<String> {
+    let Ok(text) = crate::fs::read_text(crate::fs::CONFIG_NAME) else {
+        return Vec::new();
+    };
+    let Ok(value) = config::parse(&text) else {
+        return Vec::new();
+    };
+    let Some(block) = value.get("block") else {
+        return Vec::new();
+    };
+    let Some(items) = block.get("urls").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| item.as_str().map(String::from))
+        .take(config::BLOCK_URL_MAX)
+        .collect()
+}
+
+fn posted_block_urls(value: &Value) -> Vec<&str> {
+    let Some(items) = value
+        .get("block")
+        .and_then(|block| block.get("urls"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(Value::as_str)
+        .take(config::BLOCK_URL_MAX)
+        .collect()
+}
+
+/// A power loss while replacing `BLOCK.JSN` can leave `BLK.OLD` and no
+/// `BLOCK.JSN`. Putting the old file back avoids a fresh migration from
+/// the stale `CONFIG.JSN` block key.
+fn recover_blk_old() -> Option<BlockConfig> {
+    let text = crate::fs::read_text("BLK.OLD").ok()?;
+    let block = block_from_text(&text).ok()?;
+    crate::fs::rename_file("BLK.OLD", crate::fs::BLOCK_CONFIG_NAME).ok()?;
+    Some(block)
 }
 
 fn save_block_file(config: &Config) {

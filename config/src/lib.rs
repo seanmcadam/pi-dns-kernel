@@ -242,6 +242,14 @@ pub struct BlockListIn<'a> {
     pub enabled: bool,
 }
 
+/// A list after merging a `CONFIG.JSN` form post into `BLOCK.JSN`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergedList {
+    pub url: String,
+    pub note: String,
+    pub enabled: bool,
+}
+
 /// `BLOCK.JSN` object. Key order is version, enabled, refresh, lists, allow.
 /// Each list is url, note, enabled. `enabled` is 0 or 1, matching the rest
 /// of the config files.
@@ -1404,6 +1412,48 @@ pub fn migrate_block_section(main: &Value) -> Option<Result<String, Error>> {
     Some(check_block_doc(&value).and_then(|_| format_block_document(&value)))
 }
 
+/// Merge the old form's URL list into the lists `BLOCK.JSN` already has.
+///
+/// `shown` is the URL list the form loaded from `CONFIG.JSN` (`block.urls`,
+/// at most [`BLOCK_URL_MAX`]). `posted` is what that form submitted. The
+/// form can only represent enabled lists whose URL it showed. Removing one
+/// of those drops that list. A URL the form did not show is kept, including
+/// a disabled list and any enabled list past the eight the file can hold.
+/// A new posted URL is appended, enabled, with an empty note. Notes and
+/// per-list flags of every kept list stay as they were. This function does
+/// not take `enabled`, `refresh_secs`, or `allow`: those stay on `BLOCK.JSN`.
+pub fn merge_block_urls(
+    current: &[BlockListIn<'_>],
+    shown: &[&str],
+    posted: &[&str],
+) -> Vec<MergedList> {
+    let shown = &shown[..shown.len().min(BLOCK_URL_MAX)];
+    let posted = &posted[..posted.len().min(BLOCK_URL_MAX)];
+    let mut out = Vec::new();
+    for list in current {
+        let represented = list.enabled && shown.contains(&list.url);
+        if represented && !posted.contains(&list.url) {
+            continue;
+        }
+        out.push(MergedList {
+            url: list.url.to_string(),
+            note: list.note.to_string(),
+            enabled: list.enabled,
+        });
+    }
+    for url in posted {
+        if out.iter().any(|list| list.url == *url) {
+            continue;
+        }
+        out.push(MergedList {
+            url: (*url).to_string(),
+            note: String::new(),
+            enabled: true,
+        });
+    }
+    out
+}
+
 /// Host or IPv4, with an optional `:port`. The port defaults to 123.
 pub struct NtpHost {
     pub host: String,
@@ -2425,5 +2475,79 @@ mod tests {
         );
         assert!(with_allow.contains('\n'));
         assert_eq!(accept_block(&with_allow).unwrap(), with_allow);
+    }
+
+    fn list_in<'a>(url: &'a str, note: &'a str, enabled: bool) -> BlockListIn<'a> {
+        BlockListIn { url, note, enabled }
+    }
+
+    #[test]
+    fn posted_urls_keep_lists_the_form_cannot_show() {
+        let note = "say \"hi\" \\ path";
+        let current = [
+            list_in("https://example.com/shown", note, true),
+            list_in("https://example.com/off", "disabled \"x\"", false),
+            list_in("https://example.com/e2", "two", true),
+            list_in("https://example.com/e3", "three", true),
+            list_in("https://example.com/e4", "four", true),
+            list_in("https://example.com/e5", "five", true),
+            list_in("https://example.com/e6", "six", true),
+            list_in("https://example.com/e7", "seven", true),
+            list_in("https://example.com/e8", "eight", true),
+            list_in("https://example.com/ninth", "past the form", true),
+        ];
+        let shown = [
+            "https://example.com/shown",
+            "https://example.com/e2",
+            "https://example.com/e3",
+            "https://example.com/e4",
+            "https://example.com/e5",
+            "https://example.com/e6",
+            "https://example.com/e7",
+            "https://example.com/e8",
+        ];
+        let posted = [
+            "https://example.com/e2",
+            "https://example.com/e3",
+            "https://example.com/e4",
+            "https://example.com/e5",
+            "https://example.com/e6",
+            "https://example.com/e7",
+            "https://example.com/e8",
+            "https://example.com/new",
+        ];
+        let merged = merge_block_urls(&current, &shown, &posted);
+        let urls: Vec<&str> = merged.iter().map(|list| list.url.as_str()).collect();
+        assert!(!urls.contains(&"https://example.com/shown"));
+        assert_eq!(
+            merged.iter().find(|list| list.url.contains("/off")),
+            Some(&MergedList {
+                url: String::from("https://example.com/off"),
+                note: String::from("disabled \"x\""),
+                enabled: false,
+            })
+        );
+        assert!(urls.contains(&"https://example.com/ninth"));
+        assert_eq!(
+            merged
+                .iter()
+                .find(|list| list.url.contains("/ninth"))
+                .map(|list| list.note.as_str()),
+            Some("past the form")
+        );
+        let added = merged
+            .iter()
+            .find(|list| list.url.contains("/new"))
+            .unwrap();
+        assert!(added.enabled);
+        assert_eq!(added.note, "");
+        let kept = merged.iter().find(|list| list.url.contains("/e2")).unwrap();
+        assert_eq!(kept.note, "two");
+        assert!(kept.enabled);
+        let same = merge_block_urls(&current, &shown, &shown);
+        assert_eq!(same.len(), current.len());
+        assert_eq!(same[0].note, note);
+        assert!(same[0].enabled);
+        assert!(!same[1].enabled);
     }
 }

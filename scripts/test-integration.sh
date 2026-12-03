@@ -4674,30 +4674,6 @@ raw = subprocess.check_output(
     stderr=subprocess.DEVNULL,
 )
 original = json.loads(raw)
-stored = json.loads(raw)
-stored.pop("block", None)
-subprocess.check_output(
-    ["curl", "-sf", "-u", "admin:admin", "--max-time", "5",
-     "-H", "Content-Type: application/json",
-     "--data-binary", json.dumps(stored),
-     "http://127.0.0.1:%s/config/file/config" % http],
-    stderr=subprocess.DEVNULL,
-)
-cleared = None
-ads = ""
-for _ in range(20):
-    cleared = status()
-    ads = dig("ads.example")
-    urls = (cleared or {}).get("block_urls") or []
-    if cleared and urls == [] and cleared.get("block_domains") == 0 and ads != "0.0.0.0":
-        break
-    time.sleep(0.5)
-else:
-    print("cleared", None if cleared is None else cleared.get("block_urls"), ads)
-    sys.exit(1)
-if dig("test.local") != "192.168.1.100":
-    print("local after clear", dig("test.local"))
-    sys.exit(1)
 
 def post_config(doc):
     subprocess.check_output(
@@ -4723,6 +4699,8 @@ def wait_lists(present):
 # A new URL each cycle forces a new download. Parked sockets are reused,
 # so the heap after the later cycles stays with the first one.
 base_url = original["block"]["urls"][0]
+blank = json.loads(json.dumps(original))
+blank["block"]["urls"] = []
 used = []
 for cycle in range(3):
     again = json.loads(json.dumps(original))
@@ -4731,7 +4709,7 @@ for cycle in range(3):
     if wait_lists(True) is None:
         print("reload", cycle)
         sys.exit(1)
-    post_config(stored)
+    post_config(blank)
     snap = wait_lists(False)
     if snap is None:
         print("reclear", cycle)
@@ -4742,6 +4720,28 @@ for cycle in range(3):
         sys.exit(1)
 if used[-1] > used[0] + 20480:
     print("heap grew", used)
+    sys.exit(1)
+post_config(original)
+if wait_lists(True) is None:
+    print("restore before unrelated save")
+    sys.exit(1)
+unrelated = json.loads(json.dumps(original))
+unrelated.pop("block", None)
+post_config(unrelated)
+held_block = None
+ads = ""
+for _ in range(8):
+    held_block = status()
+    ads = dig("ads.example")
+    urls = (held_block or {}).get("block_urls") or []
+    if held_block and held_block.get("block_domains", 0) >= 2 and urls and ads == "0.0.0.0":
+        break
+    time.sleep(0.05)
+else:
+    print("unrelated save cleared lists", None if held_block is None else held_block.get("block_domains"), ads)
+    sys.exit(1)
+if dig("test.local") != "192.168.1.100":
+    print("local after unrelated save", dig("test.local"))
     sys.exit(1)
 print("blocked", doc.get("block_domains"), "mtime", listed[0].get("mtime"), "allow", plain, "crash", listed_crash.decode().strip(), "heap", used)
 sys.exit(0)
@@ -5138,10 +5138,33 @@ if [ "$BLOCKCFG_OK" -eq 1 ]; then
     python3 - <<'PY'
 import json, pathlib
 doc = json.loads(pathlib.Path("/tmp/blockcfg-block.json").read_text())
-doc["lists"][0]["note"] = 'kept "quote"'
+doc["lists"][0]["note"] = 'kept "quote" \\ path'
+doc["lists"][1]["enabled"] = 0
+doc["lists"][1]["note"] = 'off "list"'
+for i in range(8):
+    doc["lists"].append({
+        "url": "https://example.com/extra%d.txt" % i,
+        "note": "n%d" % i,
+        "enabled": 1,
+    })
+doc["enabled"] = 1
+doc["refresh_secs"] = 7200
+doc["allow"] = ["ads.example"]
 pathlib.Path("/tmp/blockcfg-block-edit.json").write_text(json.dumps(doc, indent=2) + "\n")
 cfg = json.loads(pathlib.Path("/tmp/blockcfg-config.json").read_text())
-cfg["block"]["urls"][0] = "https://example.com/other.txt"
+cfg["block"]["enabled"] = 0
+cfg["block"]["refresh_secs"] = 3600
+cfg["block"]["allow"] = ["stale.example"]
+cfg["block"]["urls"] = [
+    "https://example.com/hosts.txt",
+    "https://example.com/extra0.txt",
+    "https://example.com/extra1.txt",
+    "https://example.com/extra2.txt",
+    "https://example.com/extra3.txt",
+    "https://example.com/extra4.txt",
+    "https://example.com/extra5.txt",
+    "https://example.com/extra6.txt",
+]
 pathlib.Path("/tmp/blockcfg-config-edit.json").write_text(json.dumps(cfg) + "\n")
 PY
     mcopy -o -i qemu/blockcfg-disk.img@@${BLOCKCFG_OFF} /tmp/blockcfg-block-edit.json ::BLOCK.JSN
@@ -5151,7 +5174,7 @@ PY
         -kernel boot/kernel8.img \
         -serial file:qemu/blockcfg-b.txt \
         -display none -monitor none -nographic \
-        -netdev user,id=net0 \
+        -netdev user,id=net0,hostfwd=tcp::18091-:80 \
         -device virtio-net-device,netdev=net0 \
         -drive file=qemu/blockcfg-disk.img,if=none,format=raw,id=hd0,cache=writethrough \
         -device virtio-blk-device,drive=hd0 \
@@ -5166,8 +5189,6 @@ PY
         sleep 1
     done
     sleep 1
-    kill $BLOCKCFG_PID 2>/dev/null || true
-    wait $BLOCKCFG_PID 2>/dev/null || true
     if [ "$ready" -ne 1 ]; then
         echo "✗ second boot did not load BLOCK.JSN"
         BLOCKCFG_OK=0
@@ -5179,27 +5200,149 @@ PY
     rm -f /tmp/blockcfg-config-b.json /tmp/blockcfg-block-b.json
     mcopy -i qemu/blockcfg-disk.img@@${BLOCKCFG_OFF} ::CONFIG.JSN /tmp/blockcfg-config-b.json
     mcopy -i qemu/blockcfg-disk.img@@${BLOCKCFG_OFF} ::BLOCK.JSN /tmp/blockcfg-block-b.json
-    if ! python3 - <<'PY'
-import json, pathlib, sys
+    http_ready=0
+    for _ in $(seq 1 20); do
+        if grep -q "HTTP server listening on port 80" qemu/blockcfg-b.txt 2>/dev/null; then
+            http_ready=1
+            break
+        fi
+        sleep 1
+    done
+    if [ "$http_ready" -ne 1 ]; then
+        echo "✗ block config guest HTTP did not listen"
+        BLOCKCFG_OK=0
+    fi
+    if [ "$BLOCKCFG_OK" -eq 1 ] && ! python3 - <<'PY'
+import json, pathlib, sys, urllib.request
+base = "http://127.0.0.1:18091"
 edited = pathlib.Path("/tmp/blockcfg-config-edit.json").read_bytes()
 got = pathlib.Path("/tmp/blockcfg-config-b.json").read_bytes()
 if got != edited:
-    print("CONFIG.JSN rewritten", got[:180])
+    print("CONFIG.JSN rewritten on boot", got[:180])
     sys.exit(1)
-doc = json.loads(pathlib.Path("/tmp/blockcfg-block-b.json").read_text())
-lists = doc.get("lists") or []
-if not lists or lists[0].get("url") != "https://example.com/hosts.txt":
-    print("url followed CONFIG.JSN", lists[:1])
+before = json.loads(pathlib.Path("/tmp/blockcfg-block-b.json").read_text())
+if before["lists"][0]["note"] != 'kept "quote" \\ path' or before["lists"][0]["enabled"] != 1:
+    print("boot note", before["lists"][0])
     sys.exit(1)
-if lists[0].get("note") != 'kept "quote"':
-    print("note", lists[0].get("note"))
+if before["lists"][1]["enabled"] != 0 or before["lists"][1]["note"] != 'off "list"':
+    print("boot disabled", before["lists"][1])
     sys.exit(1)
-if lists[0].get("enabled") != 1:
-    print("enabled", lists[0])
+if before["refresh_secs"] != 7200 or before["allow"] != ["ads.example"] or before["enabled"] != 1:
+    print("boot header followed CONFIG.JSN", before["refresh_secs"], before["allow"], before["enabled"])
+    sys.exit(1)
+if len([item for item in before["lists"] if item["enabled"] == 1]) != 9:
+    print("boot enabled count", before["lists"])
+    sys.exit(1)
+auth = urllib.request.HTTPBasicAuthHandler()
+auth.add_password(realm="DNS Server", uri=base, user="admin", passwd="admin")
+opener = urllib.request.build_opener(auth)
+
+def post(doc):
+    body = json.dumps(doc).encode()
+    req = urllib.request.Request(base + "/config/file/config", data=body, method="POST")
+    req.add_header("Content-Type", "application/json")
+    try:
+        resp = opener.open(req, timeout=10)
+        raw = resp.read()
+    except Exception as err:
+        print("post", err)
+        sys.exit(1)
+    if b"applied" not in raw:
+        print("post body", raw[:180])
+        sys.exit(1)
+
+cfg = json.loads(edited)
+post_urls = [
+    "https://example.com/hosts.txt",
+    "https://example.com/extra0.txt",
+    "https://example.com/extra1.txt",
+    "https://example.com/extra2.txt",
+    "https://example.com/extra3.txt",
+    "https://example.com/extra4.txt",
+    "https://example.com/extra5.txt",
+    "https://example.com/new.txt",
+]
+changed = json.loads(edited)
+changed["block"]["enabled"] = 0
+changed["block"]["refresh_secs"] = 3600
+changed["block"]["allow"] = ["nope.example"]
+changed["block"]["urls"] = post_urls
+post(changed)
+unrelated = json.loads(edited)
+unrelated.pop("block", None)
+post(unrelated)
+PY
+    then
+        echo "✗ BLOCK.JSN save did not preserve lists the form cannot show"
+        BLOCKCFG_OK=0
+    fi
+    rm -f /tmp/blockcfg-block-merged.json
+    mcopy -i qemu/blockcfg-disk.img@@${BLOCKCFG_OFF} ::BLOCK.JSN /tmp/blockcfg-block-merged.json
+    if [ "$BLOCKCFG_OK" -eq 1 ] && ! python3 - <<'PY'
+import json, pathlib, sys
+doc = json.loads(pathlib.Path("/tmp/blockcfg-block-merged.json").read_text())
+by_url = {item["url"]: item for item in doc["lists"]}
+if doc["enabled"] != 1 or doc["refresh_secs"] != 7200 or doc["allow"] != ["ads.example"]:
+    print("header changed", doc["enabled"], doc["refresh_secs"], doc["allow"])
+    sys.exit(1)
+kept = by_url.get("https://example.com/hosts.txt")
+if not kept or kept["note"] != 'kept "quote" \\ path' or kept["enabled"] != 1:
+    print("note lost", kept)
+    sys.exit(1)
+off = by_url.get("https://example.com/b.txt")
+if not off or off["enabled"] != 0 or off["note"] != 'off "list"':
+    print("disabled lost", off)
+    sys.exit(1)
+if "https://example.com/extra6.txt" in by_url:
+    print("shown url was not removed")
+    sys.exit(1)
+ninth = by_url.get("https://example.com/extra7.txt")
+if not ninth or ninth["note"] != "n7" or ninth["enabled"] != 1:
+    print("ninth lost", ninth)
+    sys.exit(1)
+added = by_url.get("https://example.com/new.txt")
+if not added or added["enabled"] != 1 or added["note"] != "":
+    print("new url", added)
     sys.exit(1)
 PY
     then
-        echo "✗ BLOCK.JSN did not win over the edited CONFIG.JSN block key"
+        echo "✗ BLOCK.JSN merge dropped a list the form cannot show"
+        BLOCKCFG_OK=0
+    fi
+    printf 'not json\n' > /tmp/blockcfg-garbage.json
+    mcopy -o -i qemu/blockcfg-disk.img@@${BLOCKCFG_OFF} /tmp/blockcfg-garbage.json ::BLOCK.JSN
+    if [ "$BLOCKCFG_OK" -eq 1 ]; then
+        python3 - <<'PY'
+import json, pathlib, urllib.request
+base = "http://127.0.0.1:18091"
+cfg = json.loads(pathlib.Path("/tmp/blockcfg-config-edit.json").read_text())
+cfg["block"]["urls"] = ["https://example.com/hosts.txt"]
+auth = urllib.request.HTTPBasicAuthHandler()
+auth.add_password(realm="DNS Server", uri=base, user="admin", passwd="admin")
+opener = urllib.request.build_opener(auth)
+body = json.dumps(cfg).encode()
+req = urllib.request.Request(base + "/config/file/config", data=body, method="POST")
+req.add_header("Content-Type", "application/json")
+opener.open(req, timeout=10).read()
+PY
+    fi
+    kill $BLOCKCFG_PID 2>/dev/null || true
+    wait $BLOCKCFG_PID 2>/dev/null || true
+    rm -f /tmp/blockcfg-block-after.json /tmp/blockcfg-garbage-out.json
+    mcopy -i qemu/blockcfg-disk.img@@${BLOCKCFG_OFF} ::BLOCK.JSN /tmp/blockcfg-garbage-out.json
+    if [ "$BLOCKCFG_OK" -eq 1 ] && ! python3 - <<'PY'
+import json, pathlib, sys
+garbage = pathlib.Path("/tmp/blockcfg-garbage-out.json").read_bytes()
+if garbage != b"not json\n":
+    print("corrupt BLOCK.JSN was replaced", garbage[:80])
+    sys.exit(1)
+PY
+    then
+        echo "✗ unreadable BLOCK.JSN was overwritten"
+        BLOCKCFG_OK=0
+    fi
+    if [ "$BLOCKCFG_OK" -eq 1 ] && ! grep -q "BLOCK.JSN unreadable, left in place" qemu/blockcfg-b.txt; then
+        echo "✗ unreadable BLOCK.JSN was not logged"
         BLOCKCFG_OK=0
     fi
 fi
