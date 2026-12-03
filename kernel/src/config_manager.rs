@@ -1124,6 +1124,16 @@ fn retire_block_caches(old_urls: &[&str], enabled: bool, new_urls: &[&str], acti
     }
 }
 
+/// Blocking is on and at least one URL is enabled, so a saved table is
+/// worth loading. An off switch or an empty URL list must not restore it.
+pub fn block_wants_table() -> bool {
+    let guard = CURRENT.lock();
+    let Some(config) = guard.as_ref() else {
+        return false;
+    };
+    config.block.enabled && config.block.lists.iter().any(|list| list.enabled)
+}
+
 pub fn block_text() -> Result<String, String> {
     let config = CURRENT.lock().clone().unwrap_or_else(default_config);
     let lists: Vec<(&str, bool)> = config

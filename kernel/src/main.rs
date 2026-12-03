@@ -6,6 +6,7 @@ extern crate alloc;
 #[cfg(feature = "board-pi4")]
 mod act;
 mod addr;
+mod block_db;
 mod block_mem;
 mod block_tab;
 mod board;
@@ -204,6 +205,9 @@ pub extern "C" fn kernel_main(entry_el: u64) -> ! {
     fw::scrub();
     fw::boot_report();
     let config = config_manager::load_config();
+    // Publish a valid BLOCK.DB before the block task rebuilds the other
+    // half. The DNS task is not running yet, so this read is not a query.
+    block_db::load();
     #[cfg(feature = "board-pi4")]
     fb_con::finish_warm_hdmi();
     board_id::report();
@@ -359,6 +363,7 @@ pub extern "C" fn kernel_main(entry_el: u64) -> ! {
         boot::poll();
         config_manager::poll_net_pending();
         fw::poll();
+        block_db::poll();
         supervisor::tick();
 
         let now = timer::millis();

@@ -9,6 +9,24 @@
 //! The kernel keeps two arrays in the `.hashes` region and answers DNS from
 //! the published one. Sealing is resumable, so one call does not sort the
 //! whole table. Nothing here allocates, maps RAM, or opens `BLOCK.DB`.
+//!
+//! `BLOCK.DB` is that image on the card. [`encode`] writes it and [`decode`]
+//! reads it back. The kernel streams the same bytes: [`parse_header`],
+//! [`checksum_start`] / [`checksum_feed`], and [`scan_hashes`]. A bad header,
+//! length, checksum, or hash order is not a table.
+//!
+//! On-disk header, 32 bytes, little-endian:
+//!
+//! | Offset | Field |
+//! | --- | --- |
+//! | 0 | magic `BLKDB1` plus two NULs ([`DB_MAGIC`]) |
+//! | 8 | version `u32`, must be [`DB_VERSION`] (1) |
+//! | 12 | flags `u32`, must be 0 |
+//! | 16 | count `u64`, number of hashes |
+//! | 24 | checksum `u64`, FNV-1a 64 of the version, the flags, the count, and the hash bytes |
+//!
+//! The hashes follow at offset 32. Each is a little-endian `u64`, non-zero,
+//! and strictly increasing. The file length is 32 plus `count * 8`.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -20,7 +38,7 @@ pub const ENTRY_BYTES: usize = core::mem::size_of::<u64>();
 /// Distinct names the sorted table is meant to hold. Tests do not allocate this.
 pub const FULL_LIST_NAMES: u64 = 17_000_000;
 
-/// File name a later stage can persist. This module does not open a file.
+/// File name of the compiled table. This module does not open a file.
 pub const DB_NAME: &str = "BLOCK.DB";
 
 /// Bytes before the first hash.
@@ -255,6 +273,102 @@ pub enum DbError {
     Capacity,
 }
 
+/// `count` and checksum from a header [`parse_header`] accepted.
+///
+/// The hash bytes are not checked yet. [`scan_hashes`] and
+/// [`checksum_feed`] do that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DbHeader {
+    pub count: u64,
+    pub checksum: u64,
+}
+
+/// Check the 32-byte header against `file_len`.
+///
+/// `file_len` must be 32 plus `count * 8`. A longer or shorter file is
+/// [`DbError::Length`], including a truncated image whose header still
+/// fits. The checksum and the hash order are not read here.
+pub fn parse_header(header: &[u8], file_len: u64) -> Result<DbHeader, DbError> {
+    if header.len() < DB_HEADER_LEN || file_len < DB_HEADER_LEN as u64 {
+        return Err(DbError::Short);
+    }
+    let magic = read_u64(&header[OFF_MAGIC..OFF_MAGIC + 8]);
+    if magic != DB_MAGIC {
+        return Err(DbError::Magic);
+    }
+    let version = read_u32(&header[OFF_VERSION..OFF_VERSION + 4]);
+    if version != DB_VERSION {
+        return Err(DbError::Version);
+    }
+    let flags = read_u32(&header[OFF_FLAGS..OFF_FLAGS + 4]);
+    if flags != 0 {
+        return Err(DbError::Flags);
+    }
+    let count = read_u64(&header[OFF_COUNT..OFF_COUNT + 8]);
+    let body = count
+        .checked_mul(ENTRY_BYTES as u64)
+        .ok_or(DbError::Length)?;
+    let total = body
+        .checked_add(DB_HEADER_LEN as u64)
+        .ok_or(DbError::Length)?;
+    if file_len != total {
+        return Err(DbError::Length);
+    }
+    let checksum = read_u64(&header[OFF_CHECKSUM..OFF_CHECKSUM + 8]);
+    Ok(DbHeader { count, checksum })
+}
+
+/// Write the 32-byte header. `out` shorter than [`DB_HEADER_LEN`] is left
+/// unchanged. The caller has already hashed the body with [`checksum_start`].
+pub fn write_header(out: &mut [u8], count: u64, checksum: u64) {
+    if out.len() < DB_HEADER_LEN {
+        return;
+    }
+    out[OFF_MAGIC..OFF_MAGIC + 8].copy_from_slice(&DB_MAGIC.to_le_bytes());
+    out[OFF_VERSION..OFF_VERSION + 4].copy_from_slice(&DB_VERSION.to_le_bytes());
+    out[OFF_FLAGS..OFF_FLAGS + 4].copy_from_slice(&0u32.to_le_bytes());
+    out[OFF_COUNT..OFF_COUNT + 8].copy_from_slice(&count.to_le_bytes());
+    out[OFF_CHECKSUM..OFF_CHECKSUM + 8].copy_from_slice(&checksum.to_le_bytes());
+}
+
+/// FNV-1a 64 over the version, the flags (always 0), and `count`.
+/// Feed the little-endian hash bytes with [`checksum_feed`].
+pub fn checksum_start(count: u64) -> u64 {
+    let mut hash = FNV_OFFSET;
+    hash = fnv_feed(hash, &DB_VERSION.to_le_bytes());
+    hash = fnv_feed(hash, &0u32.to_le_bytes());
+    fnv_feed(hash, &count.to_le_bytes())
+}
+
+/// Continue a [`checksum_start`] hash over the next hash bytes.
+pub fn checksum_feed(hash: u64, bytes: &[u8]) -> u64 {
+    fnv_feed(hash, bytes)
+}
+
+/// Continue an order check over little-endian hashes.
+///
+/// `seen == 0` means `prev` is unused. Each hash must be non-zero and
+/// greater than the previous one. `bytes` must be a multiple of 8. The
+/// return value is the new `(prev, seen)`.
+pub fn scan_hashes(bytes: &[u8], prev: u64, seen: u64) -> Result<(u64, u64), DbError> {
+    if !bytes.len().is_multiple_of(ENTRY_BYTES) {
+        return Err(DbError::Length);
+    }
+    let mut prev = prev;
+    let mut seen = seen;
+    let mut i = 0;
+    while i < bytes.len() {
+        let hash = read_u64(&bytes[i..i + ENTRY_BYTES]);
+        if hash == 0 || (seen > 0 && hash <= prev) {
+            return Err(DbError::Order);
+        }
+        prev = hash;
+        seen += 1;
+        i += ENTRY_BYTES;
+    }
+    Ok((prev, seen))
+}
+
 /// Write a `BLOCK.DB` image of a sealed table. `None` means `entries` is
 /// not strictly increasing, a hash is zero, or `out` is shorter than
 /// [`encoded_len`]. A refused call leaves `out` unchanged.
@@ -267,16 +381,14 @@ pub fn encode(entries: &[u64], out: &mut [u8]) -> Option<usize> {
         return None;
     }
     let mut at = OFF_ENTRIES;
+    let mut sum = checksum_start(entries.len() as u64);
     for entry in entries {
-        out[at..at + ENTRY_BYTES].copy_from_slice(&entry.to_le_bytes());
+        let bytes = entry.to_le_bytes();
+        out[at..at + ENTRY_BYTES].copy_from_slice(&bytes);
+        sum = checksum_feed(sum, &bytes);
         at += ENTRY_BYTES;
     }
-    let sum = checksum_parts(entries.len() as u64, &out[OFF_ENTRIES..at]);
-    out[OFF_MAGIC..OFF_MAGIC + 8].copy_from_slice(&DB_MAGIC.to_le_bytes());
-    out[OFF_VERSION..OFF_VERSION + 4].copy_from_slice(&DB_VERSION.to_le_bytes());
-    out[OFF_FLAGS..OFF_FLAGS + 4].copy_from_slice(&0u32.to_le_bytes());
-    out[OFF_COUNT..OFF_COUNT + 8].copy_from_slice(&(entries.len() as u64).to_le_bytes());
-    out[OFF_CHECKSUM..OFF_CHECKSUM + 8].copy_from_slice(&sum.to_le_bytes());
+    write_header(out, entries.len() as u64, sum);
     Some(total)
 }
 
@@ -288,32 +400,16 @@ pub fn decode(input: &[u8], slots: &mut [u64]) -> Result<usize, DbError> {
     if input.len() < DB_HEADER_LEN {
         return Err(DbError::Short);
     }
-    let magic = read_u64(&input[OFF_MAGIC..OFF_MAGIC + 8]);
-    if magic != DB_MAGIC {
-        return Err(DbError::Magic);
-    }
-    let version = read_u32(&input[OFF_VERSION..OFF_VERSION + 4]);
-    if version != DB_VERSION {
-        return Err(DbError::Version);
-    }
-    let flags = read_u32(&input[OFF_FLAGS..OFF_FLAGS + 4]);
-    if flags != 0 {
-        return Err(DbError::Flags);
-    }
-    let count_u = read_u64(&input[OFF_COUNT..OFF_COUNT + 8]);
-    let count = usize::try_from(count_u).map_err(|_| DbError::Length)?;
-    let body = count.checked_mul(ENTRY_BYTES).ok_or(DbError::Length)?;
-    let total = body.checked_add(DB_HEADER_LEN).ok_or(DbError::Length)?;
-    if input.len() != total {
-        return Err(DbError::Length);
-    }
+    let header = parse_header(input, input.len() as u64)?;
+    let count = usize::try_from(header.count).map_err(|_| DbError::Length)?;
     let bytes = &input[OFF_ENTRIES..];
-    let stored = read_u64(&input[OFF_CHECKSUM..OFF_CHECKSUM + 8]);
-    if stored != checksum_parts(count_u, bytes) {
+    if checksum_feed(checksum_start(header.count), bytes) != header.checksum {
         return Err(DbError::Checksum);
     }
-    if !bytes_in_order(bytes) {
-        return Err(DbError::Order);
+    let (end_prev, seen) = scan_hashes(bytes, 0, 0)?;
+    let _ = end_prev;
+    if seen != header.count {
+        return Err(DbError::Length);
     }
     if slots.len() < count {
         return Err(DbError::Capacity);
@@ -364,29 +460,10 @@ fn in_order(entries: &[u64]) -> bool {
     true
 }
 
-fn bytes_in_order(body: &[u8]) -> bool {
-    let mut i = 0;
-    let mut prev = 0u64;
-    let mut seen = false;
-    while i + ENTRY_BYTES <= body.len() {
-        let hash = read_u64(&body[i..i + ENTRY_BYTES]);
-        if hash == 0 || (seen && hash <= prev) {
-            return false;
-        }
-        prev = hash;
-        seen = true;
-        i += ENTRY_BYTES;
-    }
-    true
-}
-
 /// FNV-1a 64 of version, flags (always 0), count, then the hash bytes.
+#[cfg(test)]
 fn checksum_parts(count: u64, body: &[u8]) -> u64 {
-    let mut hash = FNV_OFFSET;
-    hash = fnv_feed(hash, &DB_VERSION.to_le_bytes());
-    hash = fnv_feed(hash, &0u32.to_le_bytes());
-    hash = fnv_feed(hash, &count.to_le_bytes());
-    fnv_feed(hash, body)
+    checksum_feed(checksum_start(count), body)
 }
 
 fn fnv_feed(mut hash: u64, bytes: &[u8]) -> u64 {
@@ -651,6 +728,69 @@ pub fn live_unpublish(region: &mut [u8]) {
     if half.len() >= 16 {
         store_u64(half, 8, 0);
     }
+}
+
+/// Hash bytes of one half, after the 32-byte half header.
+pub fn live_body_mut(half: &mut [u8]) -> Option<&mut [u8]> {
+    if half.len() < HALF_HEAD || !(half.as_ptr() as usize).is_multiple_of(8) {
+        return None;
+    }
+    Some(&mut half[HALF_HEAD..])
+}
+
+/// Publish `count` hashes already stored at the front of this open half.
+///
+/// The caller has checked the checksum and the order. This does not sort.
+/// The half must still be in the append phase [`live_open`] left it in.
+/// A half that is not open, or a `count` that does not fit, is left alone.
+pub fn live_install(half: &mut [u8], count: u64) -> bool {
+    let gen = live_generation(half);
+    if gen == 0 || gen.is_multiple_of(2) {
+        return false;
+    }
+    if phase_of(load_u64(half, 24)) != PHASE_APPEND {
+        return false;
+    }
+    let cap = slot_cap(half);
+    let count_us = match usize::try_from(count) {
+        Ok(n) => n,
+        Err(_) => return false,
+    };
+    if count_us > cap || u32::try_from(count_us).is_err() {
+        return false;
+    }
+    store_u64(half, 16, count);
+    store_u64(half, 24, pack_phase(PHASE_SEALED, 0));
+    store_u64(half, 8, gen + 1);
+    true
+}
+
+/// The published half, when its generation is even and non-zero.
+pub struct Published<'a> {
+    pub index: u64,
+    pub generation: u64,
+    pub hashes: &'a [u64],
+}
+
+/// Hashes in the published half. `None` when that half is unpublished
+/// or the count does not fit in it.
+pub fn live_published(region: &[u8]) -> Option<Published<'_>> {
+    let active = load_active(region);
+    let half = live_half(region, active)?;
+    let generation = live_generation(half);
+    if generation == 0 || !generation.is_multiple_of(2) {
+        return None;
+    }
+    let n = load_u64(half, 16) as usize;
+    let hashes = slots_ref(half, n)?;
+    if load_active(region) != active || live_generation(half) != generation {
+        return None;
+    }
+    Some(Published {
+        index: active,
+        generation,
+        hashes,
+    })
 }
 
 fn half_len(region_len: usize) -> Option<usize> {
@@ -1524,6 +1664,123 @@ example.com
             size_tok.parse().unwrap()
         };
         (phys, size)
+    }
+
+    #[test]
+    fn streamed_image_matches_encode_and_a_bad_one_is_not_installed() {
+        let mut slots = [0u64; 8];
+        let mut builder = Builder::new(&mut slots);
+        assert_eq!(builder.push_name("Ads.Example."), Push::Stored);
+        assert_eq!(builder.push_name("saved.example"), Push::Stored);
+        assert_eq!(builder.push_name("ok.example"), Push::Stored);
+        assert_eq!(builder.push_name("not a domain"), Push::Skip);
+        let n = builder.seal();
+        assert_eq!(n, 3);
+        let mut file = [0u8; 128];
+        let wrote = encode(builder.sealed(), &mut file).unwrap();
+        assert_eq!(wrote, DB_HEADER_LEN + n * ENTRY_BYTES);
+        let header = parse_header(&file[..DB_HEADER_LEN], wrote as u64).unwrap();
+        assert_eq!(header.count, n as u64);
+        let mut sum = checksum_start(header.count);
+        let body = &file[OFF_ENTRIES..wrote];
+        // A card read can split a hash. The checksum does not care. The
+        // order check runs on the joined, 8-byte-aligned body.
+        sum = checksum_feed(sum, &body[..3]);
+        sum = checksum_feed(sum, &body[3..11]);
+        sum = checksum_feed(sum, &body[11..]);
+        assert_eq!(sum, header.checksum);
+        let (prev, seen) = scan_hashes(body, 0, 0).unwrap();
+        assert_eq!(seen, header.count);
+        assert!(prev > 0);
+
+        assert_eq!(
+            parse_header(&file[..DB_HEADER_LEN], wrote as u64 - 1),
+            Err(DbError::Length)
+        );
+        assert_eq!(
+            parse_header(&file[..DB_HEADER_LEN], (wrote + 8) as u64),
+            Err(DbError::Length)
+        );
+        let mut bad = file;
+        bad[0] ^= 0xff;
+        assert_eq!(
+            parse_header(&bad[..DB_HEADER_LEN], wrote as u64),
+            Err(DbError::Magic)
+        );
+        bad = file;
+        bad[OFF_VERSION] = 2;
+        assert_eq!(
+            parse_header(&bad[..DB_HEADER_LEN], wrote as u64),
+            Err(DbError::Version)
+        );
+        bad = file;
+        bad[OFF_CHECKSUM] ^= 0xff;
+        let bad_header = parse_header(&bad[..DB_HEADER_LEN], wrote as u64).unwrap();
+        assert_ne!(
+            checksum_feed(checksum_start(bad_header.count), body),
+            bad_header.checksum
+        );
+        let swapped = [9u64, 2u64];
+        let mut raw = [0u8; 16];
+        raw[..8].copy_from_slice(&swapped[0].to_le_bytes());
+        raw[8..].copy_from_slice(&swapped[1].to_le_bytes());
+        assert_eq!(scan_hashes(&raw, 0, 0), Err(DbError::Order));
+        assert_eq!(scan_hashes(&raw[..7], 0, 0), Err(DbError::Length));
+        assert_eq!(scan_hashes(&[], 0, 0), Ok((0, 0)));
+
+        let bytes = LIVE_HEAD + (HALF_HEAD + 8 * ENTRY_BYTES) * 2;
+        let (mut buf, offset) = aligned(bytes);
+        let region = &mut buf[offset..offset + bytes];
+        let index = live_inactive(region);
+        {
+            let half = live_half_mut(region, index).unwrap();
+            assert!(live_open(half));
+            let dest = live_body_mut(half).unwrap();
+            dest[..body.len()].copy_from_slice(body);
+            // Still open: the bytes are in the half, and a lookup must miss.
+            assert_eq!(live_generation(half) % 2, 1);
+        }
+        assert!(!live_contains(region, name_hash("ads.example")));
+        {
+            let half = live_half_mut(region, index).unwrap();
+            assert!(live_install(half, header.count));
+        }
+        live_set_active(region, index);
+        let published = live_published(region).unwrap();
+        assert_eq!(published.hashes.len(), n);
+        assert!(contains_name(published.hashes, "ADS.EXAMPLE"));
+        assert!(contains_name(published.hashes, "saved.example"));
+        assert!(!contains_name(published.hashes, "www.ads.example"));
+        assert!(!contains_name(published.hashes, "not-a-name example"));
+        assert_eq!(
+            classify(published.hashes, "ok.example", &[b"ok.example".as_slice()]),
+            2
+        );
+        assert_eq!(
+            classify(published.hashes, "a.ok.example", &[b"ok.example"]),
+            2
+        );
+        assert_eq!(
+            classify(published.hashes, "ads.example", &[b"ok.example"]),
+            1
+        );
+        assert_eq!(
+            classify(published.hashes, "www.ads.example", &[b"ok.example"]),
+            0
+        );
+        assert_eq!(classify(published.hashes, "not a domain", &[]), 0);
+        assert_eq!(classify(published.hashes, "ads.example", &[b""]), 1);
+
+        // A count past the half is not published. The other half stays live.
+        let index = live_inactive(region);
+        {
+            let half = live_half_mut(region, index).unwrap();
+            assert!(live_open(half));
+            assert!(!live_install(half, 100));
+            assert_eq!(live_generation(half) % 2, 1);
+        }
+        assert!(live_published(region).is_some());
+        assert!(live_contains(region, name_hash("ads.example")));
     }
 
     fn no_overlap(left: (u64, u64), right: (u64, u64)) -> bool {

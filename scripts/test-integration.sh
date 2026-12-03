@@ -14,7 +14,7 @@ set -e
 #   ./scripts/test-integration.sh --list
 #
 # Selected tests still run in suite order. The virt image is always built.
-# A range cannot cross the gap: the numbers are 1-31 and 52-70.
+# A range cannot cross the gap: the numbers are 1-31 and 52-71.
 #
 # Three guests are shared. The guest is booted when any of its tests is
 # selected, and a test that was not selected does not count.
@@ -33,9 +33,9 @@ set -e
 # lines below are how that skip works. With no arguments they are all
 # entered, so the suite order and the pass/fail counts stay the same.
 
-ALL_TESTS="1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70"
+ALL_TESTS="1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71"
 # The order the bodies below already run in. A selector keeps this order.
-SUITE_ORDER="1 2 18 3 4 5 55 62 56 6 7 8 15 17 22 23 24 25 52 58 59 65 66 29 9 10 30 53 54 57 12 13 16 14 11 19 21 20 26 27 28 31 60 61 63 64 67 68 69 70"
+SUITE_ORDER="1 2 18 3 4 5 55 62 56 6 7 8 15 17 22 23 24 25 52 58 59 65 66 29 9 10 30 53 54 57 12 13 16 14 11 19 21 20 26 27 28 31 60 61 63 64 67 68 69 70 71"
 TEST_GROUPS="boot dns http telnet sched dhcp fat config hdmi upstream firmware fault pi4 pi5 smp vnc display crash watchdog ntp block load"
 FIRST_GUEST="1 2 3 4 5 6 7 8 15 17 18 19 22 23 24 25 52 55 56 58 59 62 65"
 FIRST_NET="2 3 4 5 6 7 8 15 17 18 22 23 24 25 55 56 58 59 62 65"
@@ -107,7 +107,7 @@ group_tests() {
         crash) echo "60 68" ;;
         watchdog) echo "61" ;;
         ntp) echo "63" ;;
-        block) echo "64 67 69 70" ;;
+        block) echo "64 67 69 70 71" ;;
         load) echo "20 58 59 65" ;;
         *) return 1 ;;
     esac
@@ -180,6 +180,7 @@ test_title() {
         68) echo "Crash-clear leaves safe mode" ;;
         69) echo "BLOCK.JSN migrates once and then wins" ;;
         70) echo "Missing BLOCK.JSN is visible, and the first list creates it" ;;
+        71) echo "BLOCK.DB is saved, loaded at boot, and a bad image is not published" ;;
         *) echo "" ; return 1 ;;
     esac
 }
@@ -197,7 +198,7 @@ print_list() {
     echo "  ./scripts/test-integration.sh block"
     echo "  ./scripts/test-integration.sh firmware hdmi"
     echo ""
-    echo "Ranges stay inside 1-31 or 52-70. There is no test 32 through 51."
+    echo "Ranges stay inside 1-31 or 52-71. There is no test 32 through 51."
     echo "The virt image is built either way."
     echo ""
     echo "Shared guests. That boot is kept if any of its tests is selected."
@@ -249,8 +250,8 @@ parse_token() {
         local lo hi n
         lo="${BASH_REMATCH[1]}"
         hi="${BASH_REMATCH[2]}"
-        if [ "$lo" -gt "$hi" ] || [ "$lo" -lt 1 ] || [ "$hi" -gt 70 ]; then
-            echo "bad range ${tok} (tests are 1-31 and 52-70)" >&2
+        if [ "$lo" -gt "$hi" ] || [ "$lo" -lt 1 ] || [ "$hi" -gt 71 ]; then
+            echo "bad range ${tok} (tests are 1-31 and 52-71)" >&2
             exit 2
         fi
         n="$lo"
@@ -368,7 +369,7 @@ if grep -q "DNS Server ready" qemu/boot-output.txt && \
    grep -q "MMU and caches enabled" qemu/boot-output.txt && \
    grep -q "Entered at EL1" qemu/boot-output.txt && \
    grep -q "Running at EL1" qemu/boot-output.txt && \
-   grep -q "version 0.3.35" qemu/boot-output.txt && \
+   grep -q "version 0.3.36" qemu/boot-output.txt && \
    grep -q "boot unknown" qemu/boot-output.txt; then
     echo "✓ Kernel booted successfully"
     TESTS_PASSED=$((TESTS_PASSED + 1))
@@ -482,7 +483,7 @@ echo "Test 5: HTTP GET /status"
 if command -v curl &> /dev/null; then
     if timeout 5 curl -s -u admin:admin http://127.0.0.1:${HTTP_HOST_PORT}/status > qemu/http-status.txt 2>&1; then
         RESULT=$(cat qemu/http-status.txt)
-        if echo "$RESULT" | grep -q '"status":"running"' && echo "$RESULT" | grep -q '"version":"0.3.35"'; then
+        if echo "$RESULT" | grep -q '"status":"running"' && echo "$RESULT" | grep -q '"version":"0.3.36"'; then
             echo "✓ HTTP request successful, server is running"
             TESTS_PASSED=$((TESTS_PASSED + 1))
         else
@@ -659,7 +660,7 @@ if html.lstrip().startswith("{"):
 if forced.get("status") != "running" or plain.get("status") != "running":
     print("json", forced.get("status"), plain.get("status"))
     sys.exit(1)
-if forced.get("version") != plain.get("version") or "0.3.35" not in html:
+if forced.get("version") != plain.get("version") or "0.3.36" not in html:
     print("version", forced.get("version"), plain.get("version"))
     sys.exit(1)
 if "<pre>" not in dns_page or "&quot;upstreams&quot;: [" not in dns_page:
@@ -3092,12 +3093,12 @@ def uptime():
     return json.loads(page)
 
 status, home, _ = req("GET", "/")
-if status != 200 or b'href="/firmware"' not in home or b"0.3.35" not in home:
+if status != 200 or b'href="/firmware"' not in home or b"0.3.36" not in home:
     fail("home missing firmware link %s" % home[:300])
 status, page, _ = req("GET", "/firmware")
 if status != 200 or b"Firmware update" not in page or b"FWTEST.BIN" not in page:
     fail("firmware page %s %s" % (status, page[:300]))
-if b"tryboot flag: no" not in page or b"confirm('Reboot this machine?')" not in page or b"0.3.35" not in page or b"Promote" not in page or b"Rollback" not in page:
+if b"tryboot flag: no" not in page or b"confirm('Reboot this machine?')" not in page or b"0.3.36" not in page or b"Promote" not in page or b"Rollback" not in page:
     fail("firmware page flags %s" % page[:400])
 status, _, _ = req("GET", "/firmware", auth=False)
 if status != 401:
@@ -3113,7 +3114,7 @@ doc = uptime()
 for key in ("version", "fw_staged", "fw_bytes", "fw_backup", "fw_tryboot", "fw_tryboot_hw", "fw_tryboot_file", "fw_temp", "fw_sha256", "fw_result", "fw_phase", "fw_progress", "fw_total", "fw_booted", "fw_boot_sha256", "fw_bak"):
     if key not in doc:
         fail("status missing %s" % key)
-if doc["fw_backup"] != 1 or doc["fw_tryboot_hw"] != 0 or doc["fw_tryboot"] != 0 or doc["fw_tryboot_file"] != 0 or doc["fw_staged"] != 0 or doc["version"] != "0.3.35" or doc["fw_booted"] != "unknown":
+if doc["fw_backup"] != 1 or doc["fw_tryboot_hw"] != 0 or doc["fw_tryboot"] != 0 or doc["fw_tryboot_file"] != 0 or doc["fw_staged"] != 0 or doc["version"] != "0.3.36" or doc["fw_booted"] != "unknown":
     fail("initial firmware status %s" % doc)
 if doc.get("fs_mounted") != 1 or doc.get("sd_state") != "virtio" or doc.get("sd_blocks", 0) < 1 or doc.get("sd_error") != "" or doc.get("sd_mode") != "none" or doc.get("sd_clock_hz") != 0:
     fail("sd status %s" % {k: doc.get(k) for k in ("sd_state", "sd_error", "sd_blocks", "fs_mounted", "sd_mode", "sd_clock_hz")})
@@ -3360,12 +3361,12 @@ while time.time() < deadline:
         serial = open(serial_path, "rb").read()
         if b"power: reboot" not in serial or b"power: psci reset" not in serial:
             fail("firmware reboot did not log the reset")
-        if doc.get("fw_booted") != "unknown" or doc.get("fw_result") == "reboot requested" or doc.get("version") != "0.3.35":
+        if doc.get("fw_booted") != "unknown" or doc.get("fw_result") == "reboot requested" or doc.get("version") != "0.3.36":
             fail("boot report %s" % {k: doc.get(k) for k in ("fw_booted", "fw_result", "version")})
         if doc.get("fw_result") != "normal boot":
             fail("stale reboot result %s" % doc.get("fw_result"))
         serial_now = open(serial_path, "rb").read()
-        if b"version 0.3.35" not in serial_now or b"boot unknown" not in serial_now:
+        if b"version 0.3.36" not in serial_now or b"boot unknown" not in serial_now:
             fail("boot log missing version")
         print("reboot", before, doc["uptime"], "banners", old_n, new_n)
         break
@@ -6093,6 +6094,361 @@ then
     TESTS_PASSED=$((TESTS_PASSED + 1))
 else
     echo "✗ creating the first list did not leave CONFIG.JSN and BLK.OLD"
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
+fi # selector
+
+if want 71; then # selector
+echo ""
+echo "Test 71: BLOCK.DB is saved, loaded at boot, and a bad image is not published"
+BLOCKDB_LIST_PORT=18093
+BLOCKDB_HTTP_PORT=18096
+BLOCKDB_DNS_PORT=18097
+rm -f /tmp/blockdb-http-ready
+python3 - "$BLOCKDB_LIST_PORT" <<'PY' &
+import http.server, sys
+port = int(sys.argv[1])
+body = b"0.0.0.0 ads.example\nsaved.example\nok.example\n"
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *_args):
+        return
+
+httpd = http.server.HTTPServer(("0.0.0.0", port), Handler)
+open("/tmp/blockdb-http-ready", "w").write("ok")
+httpd.serve_forever()
+PY
+BLOCKDB_HTTP_PID=$!
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    if [ -f /tmp/blockdb-http-ready ]; then
+        break
+    fi
+    sleep 0.2
+done
+BLOCKDB_OK=0
+if [ ! -f /tmp/blockdb-http-ready ]; then
+    echo "✗ block db list port is busy"
+else
+rm -f qemu/blockdb-disk.img qemu/blockdb-1.txt qemu/blockdb-2.txt qemu/blockdb-3.txt
+dd if=/dev/zero of=qemu/blockdb-disk.img bs=1M count=64 status=none
+sfdisk --quiet qemu/blockdb-disk.img <<'EOF'
+label: dos
+start=2048, type=c
+EOF
+mkfs.vfat -F 32 -n PI4DNS --offset 2048 qemu/blockdb-disk.img >/dev/null
+BLOCKDB_OFF=$((2048 * 512))
+cat > /tmp/blockdb-config.json <<EOF
+{"version":1,"network":{"mode":"dhcp","ip":"10.0.2.15","netmask":"255.255.255.0","gateway":"10.0.2.2","timeout_ms":3000},"dns":{"cache_size":1024,"cache_reap_interval_secs":5,"upstreams":["8.8.8.8","10.0.2.3"],"blocklist":[],"records":[{"name":"test.local","type":"A","value":"192.168.1.100","ttl":300}]},"http":{"port":80,"username":"admin","password":"admin"},"display":{"vnc":0,"vnc_port":5900,"vnc_password":"","hdmi":0},"ntp":{"servers":["10.0.2.2"],"interval_secs":3600,"serve":0},"block":{"enabled":1,"refresh_secs":86400,"urls":["http://10.0.2.2:${BLOCKDB_LIST_PORT}/list.txt"],"allow":["ok.example"]}}
+EOF
+mcopy -i qemu/blockdb-disk.img@@${BLOCKDB_OFF} /tmp/blockdb-config.json ::CONFIG.JSN
+BLOCKDB_FWD="hostfwd=udp::${BLOCKDB_DNS_PORT}-:53,hostfwd=tcp::${BLOCKDB_HTTP_PORT}-:80"
+timeout 180 qemu-system-aarch64 \
+    -M virt,gic-version=2 -cpu cortex-a72 -smp 4 -m 512M \
+    -kernel boot/kernel8.img \
+    -serial file:qemu/blockdb-1.txt \
+    -display none -monitor none -nographic \
+    -netdev user,id=net0,${BLOCKDB_FWD} \
+    -device virtio-net-device,netdev=net0 \
+    -drive file=qemu/blockdb-disk.img,if=none,format=raw,id=hd0,cache=writethrough \
+    -device virtio-blk-device,drive=hd0 \
+    >/tmp/qemu-blockdb-1.txt 2>&1 &
+BLOCKDB_PID=$!
+if python3 - "$BLOCKDB_HTTP_PORT" "$BLOCKDB_DNS_PORT" <<'PY'
+import json, subprocess, sys, time
+http, dns = sys.argv[1:]
+
+def fail(msg):
+    print(msg, file=sys.stderr)
+    sys.exit(1)
+
+def status():
+    try:
+        raw = subprocess.check_output(
+            ["curl", "-sf", "-u", "admin:admin", "--max-time", "3",
+             "http://127.0.0.1:%s/json/status" % http],
+            stderr=subprocess.DEVNULL,
+        )
+        return json.loads(raw)
+    except Exception:
+        return None
+
+def dig(name):
+    try:
+        return subprocess.check_output(
+            ["dig", "@127.0.0.1", "-p", dns, name, "A", "+short", "+time=2", "+tries=1"],
+            text=True, stderr=subprocess.DEVNULL,
+        ).strip()
+    except Exception as exc:
+        return str(exc)
+
+doc = None
+for _ in range(60):
+    doc = status()
+    try:
+        serial = open("qemu/blockdb-1.txt", "rb").read()
+    except OSError:
+        serial = b""
+    if doc and doc.get("block_domains", 0) >= 3 and b"block db saved" in serial:
+        break
+    time.sleep(0.5)
+else:
+    fail("compile %s" % (None if doc is None else doc.get("block_domains")))
+# The empty publish can log a save before this one. Give the real image time to land.
+time.sleep(2)
+if dig("ads.example") != "0.0.0.0" or dig("saved.example") != "0.0.0.0":
+    fail("blocked %s %s" % (dig("ads.example"), dig("saved.example")))
+if dig("www.ads.example") == "0.0.0.0" or dig("ok.example") == "0.0.0.0":
+    fail("exact or allow %s %s" % (dig("www.ads.example"), dig("ok.example")))
+if dig("a.ok.example") == "0.0.0.0" or dig("test.local") != "192.168.1.100":
+    fail("parent or local %s %s" % (dig("a.ok.example"), dig("test.local")))
+print("compiled", doc.get("block_domains"))
+sys.exit(0)
+PY
+then
+    BLOCKDB_OK=1
+fi
+kill "$BLOCKDB_PID" 2>/dev/null || true
+wait "$BLOCKDB_PID" 2>/dev/null || true
+if [ "$BLOCKDB_OK" -eq 1 ] && ! python3 - "$BLOCKDB_OFF" qemu/blockdb-disk.img <<'PY'
+import re, struct, subprocess, sys
+off, img = sys.argv[1:]
+spec = "%s@@%s" % (img, off)
+
+def run(args):
+    return subprocess.check_output(args, text=True, stderr=subprocess.STDOUT)
+
+def fnv(h, data):
+    for byte in data:
+        h ^= byte
+        h = (h * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+def name_hash(name):
+    return fnv(0xCBF29CE484222325, name.encode()) or 1
+
+raw = subprocess.check_output(["mcopy", "-i", spec, "::BLOCK.DB", "-"])
+if len(raw) < 32:
+    sys.exit("short image %s" % len(raw))
+magic, version, flags, count, checksum = struct.unpack_from("<8sIIQQ", raw, 0)
+body = raw[32:]
+if magic != b"BLKDB1\x00\x00" or version != 1 or flags != 0:
+    sys.exit("header %r %s %s" % (magic, version, flags))
+if count != 3 or len(body) != count * 8 or len(raw) != 32 + count * 8:
+    sys.exit("count %s len %s" % (count, len(raw)))
+expect = fnv(0xCBF29CE484222325, struct.pack("<I", version))
+expect = fnv(expect, struct.pack("<I", 0))
+expect = fnv(expect, struct.pack("<Q", count))
+expect = fnv(expect, body)
+if expect != checksum:
+    sys.exit("checksum")
+hashes = list(struct.unpack("<%sQ" % count, body))
+if hashes != sorted(set(hashes)) or hashes[0] == 0:
+    sys.exit("order %s" % hashes)
+for name in ("ads.example", "saved.example", "ok.example"):
+    if name_hash(name) not in hashes:
+        sys.exit("missing %s" % name)
+if name_hash("www.ads.example") in hashes:
+    sys.exit("child stored")
+listing = run(["mdir", "-i", spec])
+removed = []
+for line in listing.splitlines():
+    parts = line.split()
+    if len(parts) < 2:
+        continue
+    if re.fullmatch(r"[0-9A-F]{8}", parts[0]) and parts[1] in ("LST", "NFO"):
+        removed.append("%s.%s" % (parts[0], parts[1]))
+    elif parts[0] == "BLOCK" and parts[1] == "IDX":
+        removed.append("BLOCK.IDX")
+if not removed:
+    sys.exit("no list cache to remove\n%s" % listing)
+for name in removed:
+    subprocess.check_call(["mdel", "-i", spec, "::%s" % name])
+left = run(["mdir", "-i", spec])
+if "LST" in left or "NFO" in left or "BLOCK    IDX" in left or "BLOCK.IDX" in left:
+    sys.exit("cache remains\n%s" % left)
+print("image", count, "hashes", "removed", " ".join(removed))
+PY
+then
+    BLOCKDB_OK=0
+    echo "✗ BLOCK.DB image did not match the compiled table"
+fi
+if [ "$BLOCKDB_OK" -eq 1 ]; then
+    # The list server would rebuild from the download. Boot 2 must use the file.
+    kill "$BLOCKDB_HTTP_PID" 2>/dev/null || true
+    timeout 180 qemu-system-aarch64 \
+        -M virt,gic-version=2 -cpu cortex-a72 -smp 4 -m 512M \
+        -kernel boot/kernel8.img \
+        -serial file:qemu/blockdb-2.txt \
+        -display none -monitor none -nographic \
+        -netdev user,id=net0,${BLOCKDB_FWD} \
+        -device virtio-net-device,netdev=net0 \
+        -drive file=qemu/blockdb-disk.img,if=none,format=raw,id=hd0,cache=writethrough \
+        -device virtio-blk-device,drive=hd0 \
+        >/tmp/qemu-blockdb-2.txt 2>&1 &
+    BLOCKDB_PID=$!
+    if python3 - "$BLOCKDB_HTTP_PORT" "$BLOCKDB_DNS_PORT" <<'PY'
+import json, subprocess, sys, time
+http, dns = sys.argv[1:]
+
+def fail(msg):
+    print(msg, file=sys.stderr)
+    sys.exit(1)
+
+def status():
+    try:
+        raw = subprocess.check_output(
+            ["curl", "-sf", "-u", "admin:admin", "--max-time", "3",
+             "http://127.0.0.1:%s/json/status" % http],
+            stderr=subprocess.DEVNULL,
+        )
+        return json.loads(raw)
+    except Exception:
+        return None
+
+def dig(name):
+    try:
+        return subprocess.check_output(
+            ["dig", "@127.0.0.1", "-p", dns, name, "A", "+short", "+time=2", "+tries=1"],
+            text=True, stderr=subprocess.DEVNULL,
+        ).strip()
+    except Exception as exc:
+        return str(exc)
+
+doc = None
+for _ in range(40):
+    doc = status()
+    try:
+        serial = open("qemu/blockdb-2.txt", "rb").read()
+    except OSError:
+        serial = b""
+    if doc and doc.get("block_domains", 0) >= 3 and b"block db loaded" in serial:
+        break
+    time.sleep(0.5)
+else:
+    try:
+        loaded = open("qemu/blockdb-2.txt", "rb").read().count(b"block db loaded")
+    except OSError:
+        loaded = -1
+    fail("reload %s" % (None if doc is None else {
+        "domains": doc.get("block_domains"),
+        "loaded": loaded,
+    }))
+if b"block fetched" in open("qemu/blockdb-2.txt", "rb").read():
+    fail("rebuilt from a download")
+if dig("ads.example") != "0.0.0.0" or dig("saved.example") != "0.0.0.0":
+    fail("db block %s %s" % (dig("ads.example"), dig("saved.example")))
+if dig("www.ads.example") == "0.0.0.0" or dig("ok.example") == "0.0.0.0":
+    fail("db exact or allow %s %s" % (dig("www.ads.example"), dig("ok.example")))
+if dig("a.ok.example") == "0.0.0.0":
+    fail("db parent %s" % dig("a.ok.example"))
+if dig("test.local") != "192.168.1.100":
+    fail("db local %s" % dig("test.local"))
+print("loaded", doc.get("block_domains"))
+sys.exit(0)
+PY
+    then
+        :
+    else
+        BLOCKDB_OK=0
+    fi
+    kill "$BLOCKDB_PID" 2>/dev/null || true
+    wait "$BLOCKDB_PID" 2>/dev/null || true
+fi
+if [ "$BLOCKDB_OK" -eq 1 ] && ! python3 - "$BLOCKDB_OFF" qemu/blockdb-disk.img <<'PY'
+import subprocess, sys
+off, img = sys.argv[1:]
+spec = "%s@@%s" % (img, off)
+raw = bytearray(subprocess.check_output(["mcopy", "-i", spec, "::BLOCK.DB", "-"]))
+raw[24] ^= 0xFF
+subprocess.run(["mcopy", "-o", "-i", spec, "-", "::BLOCK.DB"], input=bytes(raw), check=True)
+print("checksum flipped")
+PY
+then
+    BLOCKDB_OK=0
+    echo "✗ could not corrupt BLOCK.DB"
+fi
+if [ "$BLOCKDB_OK" -eq 1 ]; then
+    timeout 180 qemu-system-aarch64 \
+        -M virt,gic-version=2 -cpu cortex-a72 -smp 4 -m 512M \
+        -kernel boot/kernel8.img \
+        -serial file:qemu/blockdb-3.txt \
+        -display none -monitor none -nographic \
+        -netdev user,id=net0,${BLOCKDB_FWD} \
+        -device virtio-net-device,netdev=net0 \
+        -drive file=qemu/blockdb-disk.img,if=none,format=raw,id=hd0,cache=writethrough \
+        -device virtio-blk-device,drive=hd0 \
+        >/tmp/qemu-blockdb-3.txt 2>&1 &
+    BLOCKDB_PID=$!
+    if python3 - "$BLOCKDB_HTTP_PORT" "$BLOCKDB_DNS_PORT" <<'PY'
+import json, subprocess, sys, time
+http, dns = sys.argv[1:]
+
+def fail(msg):
+    print(msg, file=sys.stderr)
+    sys.exit(1)
+
+def status():
+    try:
+        raw = subprocess.check_output(
+            ["curl", "-sf", "-u", "admin:admin", "--max-time", "3",
+             "http://127.0.0.1:%s/json/status" % http],
+            stderr=subprocess.DEVNULL,
+        )
+        return json.loads(raw)
+    except Exception:
+        return None
+
+def dig(name):
+    try:
+        return subprocess.check_output(
+            ["dig", "@127.0.0.1", "-p", dns, name, "A", "+short", "+time=2", "+tries=1"],
+            text=True, stderr=subprocess.DEVNULL,
+        ).strip()
+    except Exception as exc:
+        return str(exc)
+
+doc = None
+for _ in range(40):
+    doc = status()
+    try:
+        serial = open("qemu/blockdb-3.txt", "rb").read()
+    except OSError:
+        serial = b""
+    if doc and b"block db rejected" in serial:
+        break
+    time.sleep(0.5)
+else:
+    fail("corrupt boot did not reject")
+if dig("test.local") != "192.168.1.100":
+    fail("dns after corrupt %s" % dig("test.local"))
+if dig("ads.example") == "0.0.0.0" or dig("saved.example") == "0.0.0.0":
+    fail("corrupt published %s %s" % (dig("ads.example"), dig("saved.example")))
+if doc.get("block_domains", 1) != 0:
+    fail("corrupt domains %s" % doc.get("block_domains"))
+print("rejected")
+sys.exit(0)
+PY
+    then
+        :
+    else
+        BLOCKDB_OK=0
+    fi
+    kill "$BLOCKDB_PID" 2>/dev/null || true
+    wait "$BLOCKDB_PID" 2>/dev/null || true
+fi
+fi
+kill "$BLOCKDB_HTTP_PID" 2>/dev/null || true
+wait "$BLOCKDB_HTTP_PID" 2>/dev/null || true
+if [ "$BLOCKDB_OK" -eq 1 ]; then
+    echo "✓ BLOCK.DB saved the compiled table, loaded it at boot, and a bad image stayed unpublished"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    echo "✗ BLOCK.DB save and boot load failed"
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
 fi # selector
