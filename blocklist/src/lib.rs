@@ -13,6 +13,8 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+pub mod compact;
+
 pub const URL_MAX: usize = 8;
 /// Lists named in `BLOCK.JSN`. Status rows stay at [`URL_MAX`].
 /// The same number as `config::BLOCK_LIST_MAX`: a few dozen subscriptions.
