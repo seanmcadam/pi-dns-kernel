@@ -9,7 +9,8 @@
 //! compact instead of being truncated, and the HTTP body limit stays 4096.
 //! `BLOCK.JSN` is a separate document. It is always pretty-printed, up to
 //! [`BLOCK_DOC_MAX`], because a few dozen lists do not fit in 4096 bytes.
-//! Uploading that file over HTTP is a later stage.
+//! The block page restores that file on its own route. Every other HTTP
+//! body stays at [`UPLOAD_MAX`].
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
@@ -103,8 +104,12 @@ pub const BLOCK_SCHEMA_VERSION: u64 = 2;
 pub const BLOCK_LIST_MAX: usize = 64;
 /// Operator note on one list. Empty when the list is migrated.
 pub const BLOCK_NOTE_LEN: usize = 80;
-/// Pretty `BLOCK.JSN` ceiling. A full set of 64 lists, max-length notes,
-/// and a full allow list still fits. The HTTP body stays [`UPLOAD_MAX`].
+/// Pretty `BLOCK.JSN` ceiling. A full set of 64 lists, max-length ASCII
+/// notes, and a full allow list still fits. A note whose characters the
+/// pretty-printer writes as `\uXXXX` can push a compact file over this
+/// ceiling. That save is rejected and the previous file stays. Other HTTP
+/// bodies stay at [`UPLOAD_MAX`]. The block-file route accepts a larger
+/// body so this document can be restored.
 pub const BLOCK_DOC_MAX: usize = 32 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1462,6 +1467,181 @@ pub fn merge_block_urls(
     Ok(out)
 }
 
+/// One `BLOCK.JSN` document. Strings are owned so a page can edit them
+/// and then pretty-print. Key order is the same as [`block_value`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockDoc {
+    pub enabled: bool,
+    pub refresh_secs: u64,
+    pub lists: Vec<MergedList>,
+    pub allow: Vec<String>,
+}
+
+/// A change from the block page. The caller pretty-prints the result and
+/// stores it only when that succeeds.
+pub enum BlockEdit {
+    Settings {
+        enabled: bool,
+        refresh_secs: u64,
+        allow: Vec<String>,
+    },
+    Add {
+        url: String,
+        note: String,
+        enabled: bool,
+    },
+    Remove {
+        url: String,
+    },
+    Note {
+        url: String,
+        note: String,
+    },
+    ListEnabled {
+        url: String,
+        enabled: bool,
+    },
+}
+
+impl BlockDoc {
+    /// Missing file. Off, the default refresh, no lists, and no allow names.
+    pub fn empty() -> Self {
+        Self {
+            enabled: false,
+            refresh_secs: BLOCK_REFRESH_DEFAULT,
+            lists: Vec::new(),
+            allow: Vec::new(),
+        }
+    }
+
+    /// Parse a file that already passed [`check_block_doc`].
+    pub fn from_text(text: &str) -> Result<Self, Error> {
+        if text.len() > BLOCK_DOC_MAX {
+            return Err(Error::new(
+                "$",
+                &alloc::format!("block config exceeds {BLOCK_DOC_MAX} bytes"),
+            ));
+        }
+        let value = parse(text)?;
+        check_block_doc(&value)?;
+        Ok(Self::from_value(&value))
+    }
+
+    fn from_value(value: &Value) -> Self {
+        let enabled = value.get("enabled").and_then(Value::as_u64).unwrap_or(0) != 0;
+        let refresh_secs = value
+            .get("refresh_secs")
+            .and_then(Value::as_u64)
+            .unwrap_or(BLOCK_REFRESH_DEFAULT);
+        let mut lists = Vec::new();
+        if let Some(items) = value.get("lists").and_then(Value::as_array) {
+            for item in items {
+                lists.push(MergedList {
+                    url: item
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    note: item
+                        .get("note")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    enabled: item.get("enabled").and_then(Value::as_u64).unwrap_or(0) != 0,
+                });
+            }
+        }
+        let mut allow = Vec::new();
+        if let Some(items) = value.get("allow").and_then(Value::as_array) {
+            for item in items {
+                allow.push(item.as_str().unwrap_or("").to_string());
+            }
+        }
+        Self {
+            enabled,
+            refresh_secs,
+            lists,
+            allow,
+        }
+    }
+
+    /// Schema check and pretty text. `Err` means the caller must not write.
+    pub fn render(&self) -> Result<String, Error> {
+        let inputs: Vec<BlockListIn> = self
+            .lists
+            .iter()
+            .map(|list| BlockListIn {
+                url: list.url.as_str(),
+                note: list.note.as_str(),
+                enabled: list.enabled,
+            })
+            .collect();
+        let allow: Vec<&str> = self.allow.iter().map(String::as_str).collect();
+        let value = block_value(self.enabled, self.refresh_secs, &inputs, &allow);
+        check_block_doc(&value)?;
+        format_block_document(&value)
+    }
+}
+
+/// Apply one page edit. The input is not changed. A 65th list, a duplicate
+/// URL, a missing URL, or a document that fails [`BlockDoc::render`] is an
+/// error and the caller keeps the previous file.
+pub fn apply_block_edit(doc: &BlockDoc, edit: BlockEdit) -> Result<BlockDoc, Error> {
+    let mut next = doc.clone();
+    match edit {
+        BlockEdit::Settings {
+            enabled,
+            refresh_secs,
+            allow,
+        } => {
+            next.enabled = enabled;
+            next.refresh_secs = refresh_secs;
+            next.allow = allow;
+        }
+        BlockEdit::Add { url, note, enabled } => {
+            if next.lists.iter().any(|list| list.url == url) {
+                return Err(Error::new("lists", "duplicate url"));
+            }
+            if next.lists.len() >= BLOCK_LIST_MAX {
+                return Err(Error::new(
+                    "lists",
+                    &alloc::format!("out of bounds (max {BLOCK_LIST_MAX})"),
+                ));
+            }
+            next.lists.push(MergedList { url, note, enabled });
+        }
+        BlockEdit::Remove { url } => {
+            let before = next.lists.len();
+            next.lists.retain(|list| list.url != url);
+            if next.lists.len() == before {
+                return Err(Error::new("lists", "missing url"));
+            }
+        }
+        BlockEdit::Note { url, note } => {
+            let Some(list) = next.lists.iter_mut().find(|list| list.url == url) else {
+                return Err(Error::new("lists", "missing url"));
+            };
+            list.note = note;
+        }
+        BlockEdit::ListEnabled { url, enabled } => {
+            let Some(list) = next.lists.iter_mut().find(|list| list.url == url) else {
+                return Err(Error::new("lists", "missing url"));
+            };
+            list.enabled = enabled;
+        }
+    }
+    next.render()?;
+    Ok(next)
+}
+
+/// Validate `upload` and store the pretty text. `Err` leaves `stored` as
+/// it was, so a rejected upload does not replace a good document.
+pub fn commit_block_upload(stored: &mut Option<String>, upload: &str) -> Result<(), Error> {
+    let pretty = accept_block(upload)?;
+    *stored = Some(pretty);
+    Ok(())
+}
+
 /// Host or IPv4, with an optional `:port`. The port defaults to 123.
 pub struct NtpHost {
     pub host: String,
@@ -1584,12 +1764,19 @@ pub fn form_value<'a>(body: &'a str, key: &str) -> Option<&'a str> {
 
 /// Percent-decode one form value. `+` is a space. The result must fit in 4096.
 pub fn decode_form_value(raw: &str) -> Result<String, Error> {
+    decode_form_value_max(raw, UPLOAD_MAX)
+}
+
+/// Same as [`decode_form_value`] with an explicit ceiling. The block-file
+/// form uses [`BLOCK_DOC_MAX`] because that document does not fit in 4096.
+pub fn decode_form_value_max(raw: &str, max: usize) -> Result<String, Error> {
     let bytes = raw.as_bytes();
     let mut out = String::new();
     let mut i = 0;
     while i < bytes.len() {
-        if out.len() >= UPLOAD_MAX {
-            return Err(Error::new("$", "upload exceeds 4096 bytes"));
+        if out.len() >= max {
+            let message = alloc::format!("upload exceeds {max} bytes");
+            return Err(Error::new("$", &message));
         }
         match bytes[i] {
             b'+' => {
@@ -1622,6 +1809,18 @@ pub fn csrf_matches(expected: &str, body: &str) -> bool {
     }
 }
 
+/// Raw JSON upload cannot carry a form field. The same token is required
+/// in the `X-CSRF` header. A cross-site form cannot set that header.
+pub fn csrf_header_matches(expected: &str, header: Option<&str>) -> bool {
+    if expected.is_empty() {
+        return false;
+    }
+    match header {
+        Some(got) => got == expected,
+        None => false,
+    }
+}
+
 pub fn reboot_confirmed(body: &str) -> bool {
     matches!(
         form_value(body, "reboot"),
@@ -1630,8 +1829,14 @@ pub fn reboot_confirmed(body: &str) -> bool {
 }
 
 pub fn posted_json(body: &str) -> Result<String, Error> {
+    posted_json_max(body, UPLOAD_MAX)
+}
+
+/// [`posted_json`] with the block-file ceiling. The decoded document, not
+/// the percent-encoded body, has to fit in `max`.
+pub fn posted_json_max(body: &str, max: usize) -> Result<String, Error> {
     let raw = form_value(body, "json").ok_or_else(|| Error::new("json", "missing"))?;
-    decode_form_value(raw)
+    decode_form_value_max(raw, max)
 }
 
 /// What to do with a static-network change that was armed before reboot.
@@ -2579,5 +2784,163 @@ mod tests {
         assert_eq!(err.text(), "lists: out of bounds (max 64)");
         let kept = merge_block_urls(&current, &shown, &shown).unwrap();
         assert_eq!(kept.len(), BLOCK_LIST_MAX);
+    }
+
+    fn add(url: &str, note: &str, enabled: bool) -> BlockEdit {
+        BlockEdit::Add {
+            url: url.to_string(),
+            note: note.to_string(),
+            enabled,
+        }
+    }
+
+    #[test]
+    fn block_page_adds_removes_notes_and_enables() {
+        let mut doc = BlockDoc::empty();
+        doc = apply_block_edit(&doc, add("https://example.com/a.txt", "", true)).unwrap();
+        doc = apply_block_edit(&doc, add("http://10.0.2.2/list.txt", "lan", false)).unwrap();
+        assert_eq!(doc.lists.len(), 2);
+        assert!(!doc.lists[1].enabled);
+        doc = apply_block_edit(
+            &doc,
+            BlockEdit::Note {
+                url: String::from("https://example.com/a.txt"),
+                note: String::from("say \"hi\""),
+            },
+        )
+        .unwrap();
+        doc = apply_block_edit(
+            &doc,
+            BlockEdit::ListEnabled {
+                url: String::from("http://10.0.2.2/list.txt"),
+                enabled: true,
+            },
+        )
+        .unwrap();
+        assert!(doc.lists[1].enabled);
+        assert_eq!(doc.lists[0].note, "say \"hi\"");
+        doc = apply_block_edit(
+            &doc,
+            BlockEdit::Settings {
+                enabled: true,
+                refresh_secs: 7_200,
+                allow: vec![String::from("ads.example")],
+            },
+        )
+        .unwrap();
+        doc = apply_block_edit(
+            &doc,
+            BlockEdit::Remove {
+                url: String::from("https://example.com/a.txt"),
+            },
+        )
+        .unwrap();
+        assert_eq!(doc.lists.len(), 1);
+        assert_eq!(doc.lists[0].url, "http://10.0.2.2/list.txt");
+        let off = apply_block_edit(&doc, add("https://example.com/off.txt", "off", false)).unwrap();
+        let cleared = apply_block_edit(
+            &off,
+            BlockEdit::Remove {
+                url: String::from("https://example.com/off.txt"),
+            },
+        )
+        .unwrap();
+        assert_eq!(cleared.lists.len(), 1);
+        let text = doc.render().unwrap();
+        assert!(text.starts_with("{\n"));
+        assert!(text.contains("\"version\": 2"));
+        assert_eq!(BlockDoc::from_text(&text).unwrap(), doc);
+        let err = apply_block_edit(&doc, add("ftp://example.com/a", "", true)).unwrap_err();
+        assert!(err.text().contains("url"));
+        assert_eq!(doc.lists.len(), 1);
+    }
+
+    #[test]
+    fn block_page_stops_at_64_and_a_disabled_list_can_be_removed() {
+        let mut doc = BlockDoc::empty();
+        let mut index = 0;
+        while index < BLOCK_LIST_MAX {
+            let url = alloc::format!("https://example.com/n{index}.txt");
+            let enabled = index + 1 != BLOCK_LIST_MAX;
+            doc = apply_block_edit(&doc, add(&url, "", enabled)).unwrap();
+            index += 1;
+        }
+        assert!(!doc.lists.last().unwrap().enabled);
+        let before = doc.clone();
+        let err =
+            apply_block_edit(&doc, add("https://example.com/one-more.txt", "", true)).unwrap_err();
+        assert_eq!(err.text(), "lists: out of bounds (max 64)");
+        assert_eq!(doc, before);
+        let last = doc.lists.last().unwrap().url.clone();
+        doc = apply_block_edit(&doc, BlockEdit::Remove { url: last }).unwrap();
+        assert_eq!(doc.lists.len(), BLOCK_LIST_MAX - 1);
+        doc = apply_block_edit(&doc, add("https://example.com/one-more.txt", "new", true)).unwrap();
+        assert_eq!(doc.lists.len(), BLOCK_LIST_MAX);
+        assert_eq!(
+            doc.lists.last().unwrap().url,
+            "https://example.com/one-more.txt"
+        );
+    }
+
+    #[test]
+    fn block_writes_reject_a_missing_csrf_token() {
+        let body = "op=add&url=https%3A%2F%2Fexample.com%2Fa.txt";
+        assert!(!csrf_matches("abcdef", body));
+        assert!(!csrf_matches("abcdef", "op=add&csrf="));
+        assert!(csrf_matches(
+            "abcdef",
+            "csrf=abcdef&op=remove&url=https%3A%2F%2Fexample.com%2Fa.txt"
+        ));
+        assert!(!csrf_header_matches("abcdef", None));
+        assert!(!csrf_header_matches("abcdef", Some("abcdee")));
+        assert!(!csrf_header_matches("", Some("")));
+        assert!(csrf_header_matches("abcdef", Some("abcdef")));
+    }
+
+    #[test]
+    fn block_upload_round_trip_leaves_the_file_when_rejected() {
+        let mut stored = None;
+        let err = commit_block_upload(&mut stored, "not json");
+        assert!(err.is_err());
+        assert!(stored.is_none());
+        let first = apply_block_edit(
+            &BlockDoc::empty(),
+            add("https://example.com/a.txt", "keep", true),
+        )
+        .unwrap()
+        .render()
+        .unwrap();
+        commit_block_upload(&mut stored, &first).unwrap();
+        let kept = stored.clone();
+        assert_eq!(stored.as_deref(), Some(first.as_str()));
+        assert!(commit_block_upload(&mut stored, "{\"version\":1}").is_err());
+        assert_eq!(stored, kept);
+        assert!(commit_block_upload(&mut stored, "not json").is_err());
+        assert_eq!(stored, kept);
+        let again = stored.clone().unwrap();
+        commit_block_upload(&mut stored, &again).unwrap();
+        assert_eq!(stored.as_deref(), Some(again.as_str()));
+        assert_eq!(accept_block(&again).unwrap(), again);
+
+        let mut compact =
+            String::from("{\"version\":2,\"enabled\":1,\"refresh_secs\":86400,\"lists\":[");
+        let note = "é".repeat(BLOCK_NOTE_LEN);
+        let mut index = 0;
+        while index < BLOCK_LIST_MAX {
+            if index != 0 {
+                compact.push(',');
+            }
+            compact.push_str(&alloc::format!(
+                "{{\"url\":\"https://example.com/u{index}.txt\",\"note\":\"{note}\",\"enabled\":1}}"
+            ));
+            index += 1;
+        }
+        compact.push_str("],\"allow\":[]}");
+        assert!(compact.len() <= BLOCK_DOC_MAX, "compact {}", compact.len());
+        let expanded = accept_block(&compact);
+        if expanded.is_err() {
+            assert!(commit_block_upload(&mut stored, &compact).is_err());
+            assert_eq!(stored.as_deref(), Some(again.as_str()));
+        }
     }
 }

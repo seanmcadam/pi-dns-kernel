@@ -1630,6 +1630,65 @@ fn recover_blk_old() -> Option<BlockConfig> {
     Some(block)
 }
 
+/// `Ok(None)` means `BLOCK.JSN` is not on the card. The bytes are the
+/// file as stored, including a document this boot could not parse.
+pub fn read_block_file() -> Result<Option<String>, String> {
+    match crate::fs::file_exists(crate::fs::BLOCK_CONFIG_NAME) {
+        Ok(false) => Ok(None),
+        Ok(true) => match crate::fs::read_text(crate::fs::BLOCK_CONFIG_NAME) {
+            Ok(text) => Ok(Some(text)),
+            Err(err) => Err(alloc::format!("{err}")),
+        },
+        Err(crate::fs::FsError::NotInitialized) => Err(String::from("BLOCK.JSN not checked")),
+        Err(err) => Err(alloc::format!("{err}")),
+    }
+}
+
+/// Validate, pretty-print, and replace `BLOCK.JSN`. Nothing is written
+/// when validation fails, so a bad upload leaves the file and `BLK.OLD`.
+/// `CONFIG.JSN` is not touched. Creating the file when it is missing does
+/// not delete `BLK.OLD`.
+pub fn store_block_text(text: &str) -> Result<(), String> {
+    let pretty = match config::accept_block(text) {
+        Ok(pretty) => pretty,
+        Err(err) => {
+            let message = err.text();
+            if message.contains("exceeds") {
+                log::info!("BLOCK.JSN format failed");
+            } else {
+                log::info!("BLOCK.JSN check failed");
+            }
+            return Err(message);
+        }
+    };
+    let block = match block_from_text(&pretty) {
+        Ok(block) => block,
+        Err(err) => {
+            log::info!("BLOCK.JSN check failed");
+            return Err(err);
+        }
+    };
+    crate::fs::replace_file(crate::fs::BLOCK_CONFIG_NAME, pretty.as_bytes())
+        .map_err(|err| alloc::format!("save failed: {err}"))?;
+    match crate::fs::read_text(crate::fs::BLOCK_CONFIG_NAME) {
+        Ok(got) if got == pretty => {}
+        _ => {
+            log::info!("BLOCK.JSN save verify failed");
+            return Err(String::from("save verify failed"));
+        }
+    }
+    publish_block(block);
+    log::info!("Replaced BLOCK.JSN");
+    Ok(())
+}
+
+fn publish_block(block: BlockConfig) {
+    let mut next = CURRENT.lock().clone().unwrap_or_else(default_config);
+    next.block = block;
+    publish(&next);
+    *CURRENT.lock() = Some(next);
+}
+
 fn save_block_file(config: &Config) {
     let lists: Vec<config::BlockListIn> = config
         .block
