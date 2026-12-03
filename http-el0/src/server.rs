@@ -206,30 +206,44 @@ fn content_length(request: &HttpRequest) -> Option<usize> {
 ///
 /// A raw `BLOCK.JSN` upload is [`config::BLOCK_DOC_MAX`]. The larger
 /// allowance is only for a percent-encoded form, which is what the
-/// paste box submits.
+/// paste box submits. An `adlists.list` paste is the same idea on its
+/// own route: the raw file is [`config::ADLISTS_TEXT_MAX`], and the form
+/// is about three times that.
 fn body_max(request: &HttpRequest, path: &str) -> usize {
     if path == "/firmware/chunk" {
         16 * 1024
     } else if path == "/config/file/block" {
-        let form = request.get_header("Content-Type").is_some_and(|value| {
-            value
-                .to_ascii_lowercase()
-                .contains("application/x-www-form-urlencoded")
-        });
-        if form {
+        if form_body(request) {
             config::BLOCK_DOC_MAX * 3 + 256
         } else {
             config::BLOCK_DOC_MAX
+        }
+    } else if path == "/block/import" {
+        if form_body(request) {
+            config::ADLISTS_TEXT_MAX * 3 + 256
+        } else {
+            config::ADLISTS_TEXT_MAX
         }
     } else {
         4096
     }
 }
 
+fn form_body(request: &HttpRequest) -> bool {
+    request.get_header("Content-Type").is_some_and(|value| {
+        value
+            .to_ascii_lowercase()
+            .contains("application/x-www-form-urlencoded")
+    })
+}
+
 fn oversize_response(path: &str) -> HttpResponse {
     let mut response = HttpResponse::new(400, "Bad Request");
     if path == "/config/file/block" {
         response.set_body(b"block config exceeds 32768 bytes");
+    } else if path == "/block/import" {
+        let message = alloc::format!("adlists: exceeds {} bytes", config::ADLISTS_TEXT_MAX);
+        response.set_body(message.as_bytes());
     } else {
         response.set_body(b"upload exceeds 4096 bytes");
     }
@@ -271,6 +285,7 @@ fn handle(request: &HttpRequest) -> HttpResponse {
         "/log-config" => handle_log_config(request),
         "/dns-config" => handle_dns_config(request),
         "/block" => handle_block(request),
+        "/block/import" => handle_block_import(request),
         "/display" => handle_display(request),
         "/vnc" => handle_vnc(request),
         "/power" => handle_power(request),
@@ -414,10 +429,14 @@ fn handle_block(request: &HttpRequest) -> HttpResponse {
 }
 
 fn block_page() -> HttpResponse {
+    block_page_notice("")
+}
+
+fn block_page_notice(notice: &str) -> HttpResponse {
     let (summary, rows) = block_snapshot();
     let token = csrf_token();
     let loaded = load_block_doc();
-    let html = render_block_page(&summary, &rows, &token, &loaded);
+    let html = render_block_page(&summary, &rows, &token, &loaded, notice);
     html_response(&html)
 }
 
@@ -559,6 +578,7 @@ fn render_block_page(
     rows: &Option<Vec<Listed>>,
     token: &str,
     loaded: &BlockView,
+    notice: &str,
 ) -> String {
     let show_stats = rows.as_ref().is_some_and(|items| !items.is_empty());
     let mut html = String::from(
@@ -569,10 +589,16 @@ fn render_block_page(
     );
     html.push_str(summary);
     html.push_str("<h2>Lists</h2>\n");
+    if !notice.is_empty() {
+        html.push_str("<p>");
+        html.push_str(notice);
+        html.push_str("</p>\n");
+    }
     match loaded {
         BlockView::Absent => html.push_str(
             "<p>File <code>BLOCK.JSN</code> is not on the card. Schema version 2. \
-             Saving a list or the settings below creates the file. CONFIG.JSN is not changed.</p>\n",
+             Saving a list, importing adlists.list, or the settings below creates the file. \
+             CONFIG.JSN is not changed.</p>\n",
         ),
         BlockView::Unreadable => html.push_str(
             "<p>File <code>BLOCK.JSN</code> is on the card but could not be read. \
@@ -589,10 +615,12 @@ fn render_block_page(
         html.push_str(&list_table(doc, rows, show_stats, token));
         html.push_str(&settings_form(doc, token));
         html.push_str(&add_form(token));
+        html.push_str(&import_form(token));
     } else if matches!(loaded, BlockView::Absent) {
         let doc = config::BlockDoc::empty();
         html.push_str(&settings_form(&doc, token));
         html.push_str(&add_form(token));
+        html.push_str(&import_form(token));
     }
     html.push_str(
         "<h2>Save and restore</h2>\n<p><a href=\"/config/file/block\">Download BLOCK.JSN</a></p>\n",
@@ -700,6 +728,32 @@ fn add_form(token: &str) -> String {
     )
 }
 
+fn import_form(token: &str) -> String {
+    format!(
+        "<h2>Import adlists.list</h2>\n\
+         <p>Paste Pi-hole's <code>adlists.list</code>. One URL per line. \
+         Spaces and tabs around a line are removed, and a CR at the end of a line is removed. \
+         A leading UTF-8 BOM is ignored. A blank line is skipped. \
+         A line that then starts with # is a comment and is skipped, \
+         including a list the file has turned off with a hash. \
+         Every other line must be an http or https URL, the same check <code>BLOCK.JSN</code> uses. \
+         A line that fails that check rejects the paste, and <code>BLOCK.JSN</code> is left unchanged. \
+         A URL already stored stays on its row, with the same note and enabled flag. \
+         A URL repeated in the paste is stored once. \
+         A new URL is appended, enabled, with an empty note. \
+         The master enabled flag, refresh_secs, and allow stay as they are. \
+         The file holds at most 64 lists. The paste holds at most {} bytes. \
+         A paste that would pass 64 lists writes nothing.</p>\n\
+         <form method=\"POST\" action=\"/block/import\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{token}\">\
+         <label>adlists.list <textarea name=\"adlists\"></textarea></label>\
+         <button type=\"submit\">Import</button></form>\n\
+         <p>A raw body with <code>Content-Type: text/plain</code> and header \
+         <code>X-CSRF</code> uses the same token.</p>\n",
+        config::ADLISTS_TEXT_MAX
+    )
+}
+
 fn upload_form(token: &str) -> String {
     format!(
         "<form method=\"POST\" action=\"/config/file/block\">\
@@ -742,6 +796,81 @@ fn block_save(request: &HttpRequest) -> HttpResponse {
         return bad_request(&message);
     }
     block_page()
+}
+
+fn handle_block_import(request: &HttpRequest) -> HttpResponse {
+    if !matches!(request.method, HttpMethod::POST) {
+        return HttpResponse::new(405, "Method Not Allowed");
+    }
+    let Ok(body) = core::str::from_utf8(&request.body) else {
+        return bad_request("malformed form");
+    };
+    let token = csrf_token();
+    let text = if import_is_form(request, body) {
+        if !config::csrf_matches(&token, body) {
+            return csrf_rejected();
+        }
+        match config::posted_adlists(body) {
+            Ok(text) => text,
+            Err(err) => return bad_request(&err.text()),
+        }
+    } else if !config::csrf_header_matches(&token, request.get_header("X-CSRF")) {
+        return csrf_rejected();
+    } else {
+        body.to_string()
+    };
+    let doc = match load_block_doc() {
+        BlockView::Unreadable => {
+            return bad_request("BLOCK.JSN could not be read and was left unchanged");
+        }
+        BlockView::Absent => config::BlockDoc::empty(),
+        BlockView::Ready(doc) => doc,
+    };
+    let imported = match config::import_adlists(&doc, &text) {
+        Ok(imported) => imported,
+        Err(err) => return bad_request(&err.text()),
+    };
+    if imported.added > 0 {
+        let pretty = match imported.doc.render() {
+            Ok(text) => text,
+            Err(err) => return bad_request(&err.text()),
+        };
+        if let Err(message) = write_block_text(&pretty) {
+            return bad_request(&message);
+        }
+    }
+    block_page_notice(&import_notice(&imported))
+}
+
+fn import_is_form(request: &HttpRequest, body: &str) -> bool {
+    if form_body(request) {
+        return true;
+    }
+    let kind = request
+        .get_header("Content-Type")
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if kind.contains("text/plain") || kind.contains("application/octet-stream") {
+        return false;
+    }
+    config::form_value(body, "adlists").is_some()
+}
+
+fn import_notice(imported: &config::AdlistImport) -> String {
+    let lists = if imported.added == 1 {
+        "list"
+    } else {
+        "lists"
+    };
+    let lines = if imported.repeated == 1 {
+        "line"
+    } else {
+        "lines"
+    };
+    alloc::format!(
+        "Import added {} {lists}. {} already stored. {} repeated {lines} kept once.",
+        imported.added, imported.already, imported.repeated,
+    )
 }
 
 fn block_edit(body: &str) -> Result<config::BlockEdit, String> {
