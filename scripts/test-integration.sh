@@ -14,7 +14,7 @@ set -e
 #   ./scripts/test-integration.sh --list
 #
 # Selected tests still run in suite order. The virt image is always built.
-# A range cannot cross the gap: the numbers are 1-31 and 52-71.
+# A range cannot cross the gap: the numbers are 1-31 and 52-72.
 #
 # Three guests are shared. The guest is booted when any of its tests is
 # selected, and a test that was not selected does not count.
@@ -33,9 +33,9 @@ set -e
 # lines below are how that skip works. With no arguments they are all
 # entered, so the suite order and the pass/fail counts stay the same.
 
-ALL_TESTS="1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71"
+ALL_TESTS="1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72"
 # The order the bodies below already run in. A selector keeps this order.
-SUITE_ORDER="1 2 18 3 4 5 55 62 56 6 7 8 15 17 22 23 24 25 52 58 59 65 66 29 9 10 30 53 54 57 12 13 16 14 11 19 21 20 26 27 28 31 60 61 63 64 67 68 69 70 71"
+SUITE_ORDER="1 2 18 3 4 5 55 62 56 6 7 8 15 17 22 23 24 25 52 58 59 65 66 29 9 10 30 53 54 57 12 13 16 14 11 19 21 20 26 27 28 31 60 61 63 64 67 68 69 70 71 72"
 TEST_GROUPS="boot dns http telnet sched dhcp fat config hdmi upstream firmware fault pi4 pi5 smp vnc display crash watchdog ntp block load"
 FIRST_GUEST="1 2 3 4 5 6 7 8 15 17 18 19 22 23 24 25 52 55 56 58 59 62 65"
 FIRST_NET="2 3 4 5 6 7 8 15 17 18 22 23 24 25 55 56 58 59 62 65"
@@ -107,7 +107,7 @@ group_tests() {
         crash) echo "60 68" ;;
         watchdog) echo "61" ;;
         ntp) echo "63" ;;
-        block) echo "64 67 69 70 71" ;;
+        block) echo "64 67 69 70 71 72" ;;
         load) echo "20 58 59 65" ;;
         *) return 1 ;;
     esac
@@ -181,6 +181,7 @@ test_title() {
         69) echo "BLOCK.JSN migrates once and then wins" ;;
         70) echo "Missing BLOCK.JSN is visible, and the first list creates it" ;;
         71) echo "BLOCK.DB is saved, loaded at boot, and a bad image is not published" ;;
+        72) echo "Redirected block list, chunked body, failed fetch keeps the cache" ;;
         *) echo "" ; return 1 ;;
     esac
 }
@@ -198,7 +199,7 @@ print_list() {
     echo "  ./scripts/test-integration.sh block"
     echo "  ./scripts/test-integration.sh firmware hdmi"
     echo ""
-    echo "Ranges stay inside 1-31 or 52-71. There is no test 32 through 51."
+    echo "Ranges stay inside 1-31 or 52-72. There is no test 32 through 51."
     echo "The virt image is built either way."
     echo ""
     echo "Shared guests. That boot is kept if any of its tests is selected."
@@ -250,8 +251,8 @@ parse_token() {
         local lo hi n
         lo="${BASH_REMATCH[1]}"
         hi="${BASH_REMATCH[2]}"
-        if [ "$lo" -gt "$hi" ] || [ "$lo" -lt 1 ] || [ "$hi" -gt 71 ]; then
-            echo "bad range ${tok} (tests are 1-31 and 52-71)" >&2
+        if [ "$lo" -gt "$hi" ] || [ "$lo" -lt 1 ] || [ "$hi" -gt 72 ]; then
+            echo "bad range ${tok} (tests are 1-31 and 52-72)" >&2
             exit 2
         fi
         n="$lo"
@@ -369,7 +370,7 @@ if grep -q "DNS Server ready" qemu/boot-output.txt && \
    grep -q "MMU and caches enabled" qemu/boot-output.txt && \
    grep -q "Entered at EL1" qemu/boot-output.txt && \
    grep -q "Running at EL1" qemu/boot-output.txt && \
-   grep -q "version 0.3.36" qemu/boot-output.txt && \
+   grep -q "version 0.3.37" qemu/boot-output.txt && \
    grep -q "boot unknown" qemu/boot-output.txt; then
     echo "✓ Kernel booted successfully"
     TESTS_PASSED=$((TESTS_PASSED + 1))
@@ -483,7 +484,7 @@ echo "Test 5: HTTP GET /status"
 if command -v curl &> /dev/null; then
     if timeout 5 curl -s -u admin:admin http://127.0.0.1:${HTTP_HOST_PORT}/status > qemu/http-status.txt 2>&1; then
         RESULT=$(cat qemu/http-status.txt)
-        if echo "$RESULT" | grep -q '"status":"running"' && echo "$RESULT" | grep -q '"version":"0.3.36"'; then
+        if echo "$RESULT" | grep -q '"status":"running"' && echo "$RESULT" | grep -q '"version":"0.3.37"'; then
             echo "✓ HTTP request successful, server is running"
             TESTS_PASSED=$((TESTS_PASSED + 1))
         else
@@ -660,7 +661,7 @@ if html.lstrip().startswith("{"):
 if forced.get("status") != "running" or plain.get("status") != "running":
     print("json", forced.get("status"), plain.get("status"))
     sys.exit(1)
-if forced.get("version") != plain.get("version") or "0.3.36" not in html:
+if forced.get("version") != plain.get("version") or "0.3.37" not in html:
     print("version", forced.get("version"), plain.get("version"))
     sys.exit(1)
 if "<pre>" not in dns_page or "&quot;upstreams&quot;: [" not in dns_page:
@@ -3093,12 +3094,12 @@ def uptime():
     return json.loads(page)
 
 status, home, _ = req("GET", "/")
-if status != 200 or b'href="/firmware"' not in home or b"0.3.36" not in home:
+if status != 200 or b'href="/firmware"' not in home or b"0.3.37" not in home:
     fail("home missing firmware link %s" % home[:300])
 status, page, _ = req("GET", "/firmware")
 if status != 200 or b"Firmware update" not in page or b"FWTEST.BIN" not in page:
     fail("firmware page %s %s" % (status, page[:300]))
-if b"tryboot flag: no" not in page or b"confirm('Reboot this machine?')" not in page or b"0.3.36" not in page or b"Promote" not in page or b"Rollback" not in page:
+if b"tryboot flag: no" not in page or b"confirm('Reboot this machine?')" not in page or b"0.3.37" not in page or b"Promote" not in page or b"Rollback" not in page:
     fail("firmware page flags %s" % page[:400])
 status, _, _ = req("GET", "/firmware", auth=False)
 if status != 401:
@@ -3114,7 +3115,7 @@ doc = uptime()
 for key in ("version", "fw_staged", "fw_bytes", "fw_backup", "fw_tryboot", "fw_tryboot_hw", "fw_tryboot_file", "fw_temp", "fw_sha256", "fw_result", "fw_phase", "fw_progress", "fw_total", "fw_booted", "fw_boot_sha256", "fw_bak"):
     if key not in doc:
         fail("status missing %s" % key)
-if doc["fw_backup"] != 1 or doc["fw_tryboot_hw"] != 0 or doc["fw_tryboot"] != 0 or doc["fw_tryboot_file"] != 0 or doc["fw_staged"] != 0 or doc["version"] != "0.3.36" or doc["fw_booted"] != "unknown":
+if doc["fw_backup"] != 1 or doc["fw_tryboot_hw"] != 0 or doc["fw_tryboot"] != 0 or doc["fw_tryboot_file"] != 0 or doc["fw_staged"] != 0 or doc["version"] != "0.3.37" or doc["fw_booted"] != "unknown":
     fail("initial firmware status %s" % doc)
 if doc.get("fs_mounted") != 1 or doc.get("sd_state") != "virtio" or doc.get("sd_blocks", 0) < 1 or doc.get("sd_error") != "" or doc.get("sd_mode") != "none" or doc.get("sd_clock_hz") != 0:
     fail("sd status %s" % {k: doc.get(k) for k in ("sd_state", "sd_error", "sd_blocks", "fs_mounted", "sd_mode", "sd_clock_hz")})
@@ -3361,12 +3362,12 @@ while time.time() < deadline:
         serial = open(serial_path, "rb").read()
         if b"power: reboot" not in serial or b"power: psci reset" not in serial:
             fail("firmware reboot did not log the reset")
-        if doc.get("fw_booted") != "unknown" or doc.get("fw_result") == "reboot requested" or doc.get("version") != "0.3.36":
+        if doc.get("fw_booted") != "unknown" or doc.get("fw_result") == "reboot requested" or doc.get("version") != "0.3.37":
             fail("boot report %s" % {k: doc.get(k) for k in ("fw_booted", "fw_result", "version")})
         if doc.get("fw_result") != "normal boot":
             fail("stale reboot result %s" % doc.get("fw_result"))
         serial_now = open(serial_path, "rb").read()
-        if b"version 0.3.36" not in serial_now or b"boot unknown" not in serial_now:
+        if b"version 0.3.37" not in serial_now or b"boot unknown" not in serial_now:
             fail("boot log missing version")
         print("reboot", before, doc["uptime"], "banners", old_n, new_n)
         break
@@ -6449,6 +6450,268 @@ if [ "$BLOCKDB_OK" -eq 1 ]; then
     TESTS_PASSED=$((TESTS_PASSED + 1))
 else
     echo "✗ BLOCK.DB save and boot load failed"
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
+fi # selector
+
+if want 72; then # selector
+echo ""
+echo "Test 72: Redirected block list, chunked body, failed fetch keeps the cache"
+REDIR_A=18098
+REDIR_B=18099
+REDIR_NTP=18102
+REDIR_HTTP=18100
+REDIR_DNS=18101
+rm -f /tmp/redir-a-ready /tmp/redir-b-ready /tmp/redir-ntp-ready /tmp/redir-hits.txt
+python3 - "$REDIR_A" "$REDIR_B" <<'PY' &
+import http.server, sys
+port_a, port_b = sys.argv[1:]
+hits = open("/tmp/redir-hits.txt", "ab", buffering=0)
+
+class A(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        hits.write(("A " + self.path + "\n").encode())
+        if self.path.split("?", 1)[0] == "/go":
+            loc = "http://10.0.2.2:%s/mid" % port_b
+            self.send_response(302)
+            self.send_header("Location", loc)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if self.path.split("?", 1)[0] == "/loop":
+            loc = "http://10.0.2.2:%s/loop" % port_a
+            self.send_response(302)
+            self.send_header("Location", loc)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self.send_response(404)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+    def log_message(self, *_args):
+        return
+
+httpd = http.server.HTTPServer(("0.0.0.0", int(port_a)), A)
+open("/tmp/redir-a-ready", "w").write("ok")
+httpd.serve_forever()
+PY
+REDIR_A_PID=$!
+python3 - "$REDIR_B" <<'PY' &
+import http.server, sys
+port = int(sys.argv[1])
+body = b"0.0.0.0 ads.example\n0.0.0.0 kept.example\nplain.example\n"
+hits = open("/tmp/redir-hits.txt", "ab", buffering=0)
+
+class B(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        hits.write(("B " + path + "\n").encode())
+        if path == "/mid":
+            self.send_response(301)
+            self.send_header("Location", "/final")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if path == "/final":
+            self.send_response(200)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            parts = (body[:10], body[10:])
+            for part in parts:
+                self.wfile.write(b"%x\r\n" % len(part))
+                self.wfile.write(part)
+                self.wfile.write(b"\r\n")
+            self.wfile.write(b"0\r\n\r\n")
+            return
+        self.send_response(404)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+    def log_message(self, *_args):
+        return
+
+httpd = http.server.HTTPServer(("0.0.0.0", port), B)
+open("/tmp/redir-b-ready", "w").write("ok")
+httpd.serve_forever()
+PY
+REDIR_B_PID=$!
+python3 - "$REDIR_NTP" <<'PY' &
+import socket, struct, sys
+port = int(sys.argv[1])
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+sock.bind(("0.0.0.0", port))
+open("/tmp/redir-ntp-ready", "w").write("ok")
+secs = 1800000000 + 2208988800
+while True:
+    data, addr = sock.recvfrom(512)
+    if len(data) < 48 or (data[0] & 7) != 3:
+        continue
+    pkt = bytearray(48)
+    pkt[0] = (4 << 3) | 4
+    pkt[1] = 2
+    pkt[2] = 6
+    pkt[12:16] = bytes([10, 0, 2, 2])
+    raw = struct.pack(">I", secs)
+    pkt[16:20] = raw
+    pkt[24:32] = data[40:48]
+    pkt[32:36] = raw
+    pkt[40:44] = raw
+    sock.sendto(pkt, addr)
+PY
+REDIR_NTP_PID=$!
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    if [ -f /tmp/redir-a-ready ] && [ -f /tmp/redir-b-ready ] && [ -f /tmp/redir-ntp-ready ]; then
+        break
+    fi
+    sleep 0.2
+done
+REDIR_OK=0
+if [ ! -f /tmp/redir-a-ready ] || [ ! -f /tmp/redir-b-ready ] || [ ! -f /tmp/redir-ntp-ready ]; then
+    echo "✗ redirect list ports are busy"
+else
+rm -f qemu/redir-disk.img qemu/redir-serial.txt
+dd if=/dev/zero of=qemu/redir-disk.img bs=1M count=64 status=none
+sfdisk --quiet qemu/redir-disk.img <<'EOF'
+label: dos
+start=2048, type=c
+EOF
+mkfs.vfat -F 32 -n PI4DNS --offset 2048 qemu/redir-disk.img >/dev/null
+REDIR_OFF=$((2048 * 512))
+python3 - "$REDIR_A" <<'PY'
+import sys
+port = sys.argv[1]
+go = "http://10.0.2.2:%s/go" % port
+loop = "http://10.0.2.2:%s/loop" % port
+def fnv(url):
+    h = 0x811C9DC5
+    for byte in url.encode():
+        h ^= byte
+        h = (h * 0x01000193) & 0xFFFFFFFF
+    return "%08X" % h
+old = b"0.0.0.0 old.example\n"
+open("/tmp/redir-old.lst", "wb").write(old)
+open("/tmp/redir-old.nfo", "w").write("v1 %d 1\n" % len(old))
+open("/tmp/redir-names.txt", "w").write("%s %s\n%s %s\n" % (fnv(go), go, fnv(loop), loop))
+open("/tmp/REDIR.IDX", "w").write("%s.LST %s\n%s.LST %s\n" % (fnv(go), go, fnv(loop), loop))
+PY
+GO_NAME=$(awk 'NR==1{print $1}' /tmp/redir-names.txt)
+LOOP_NAME=$(awk 'NR==2{print $1}' /tmp/redir-names.txt)
+cat > /tmp/redir-config.json <<EOF
+{"version":1,"network":{"mode":"dhcp","ip":"10.0.2.15","netmask":"255.255.255.0","gateway":"10.0.2.2","timeout_ms":3000},"dns":{"cache_size":1024,"cache_reap_interval_secs":5,"upstreams":["8.8.8.8","10.0.2.3"],"blocklist":[],"records":[{"name":"test.local","type":"A","value":"192.168.1.100","ttl":300}]},"http":{"port":80,"username":"admin","password":"admin"},"display":{"vnc":0,"vnc_port":5900,"vnc_password":"","hdmi":0},"ntp":{"servers":["10.0.2.2:${REDIR_NTP}"],"interval_secs":30,"serve":0},"block":{"enabled":1,"refresh_secs":3600,"urls":["http://10.0.2.2:${REDIR_A}/go","http://10.0.2.2:${REDIR_A}/loop"],"allow":["plain.example"]}}
+EOF
+mcopy -i qemu/redir-disk.img@@${REDIR_OFF} /tmp/redir-config.json ::CONFIG.JSN
+mcopy -i qemu/redir-disk.img@@${REDIR_OFF} /tmp/REDIR.IDX ::BLOCK.IDX
+mcopy -i qemu/redir-disk.img@@${REDIR_OFF} /tmp/redir-old.lst "::${LOOP_NAME}.LST"
+mcopy -i qemu/redir-disk.img@@${REDIR_OFF} /tmp/redir-old.nfo "::${LOOP_NAME}.NFO"
+REDIR_FWD="hostfwd=udp::${REDIR_DNS}-:53,hostfwd=tcp::${REDIR_HTTP}-:80"
+timeout 180 qemu-system-aarch64 \
+    -M virt,gic-version=2 -cpu cortex-a72 -smp 4 -m 512M \
+    -kernel boot/kernel8.img \
+    -serial file:qemu/redir-serial.txt \
+    -display none -monitor none -nographic \
+    -netdev user,id=net0,${REDIR_FWD} \
+    -device virtio-net-device,netdev=net0 \
+    -drive file=qemu/redir-disk.img,if=none,format=raw,id=hd0,cache=writethrough \
+    -device virtio-blk-device,drive=hd0 \
+    >/tmp/qemu-redir.txt 2>&1 &
+REDIR_PID=$!
+if python3 - "$REDIR_HTTP" "$REDIR_DNS" <<'PY'
+import json, subprocess, sys, time
+http, dns = sys.argv[1:]
+
+def fail(msg):
+    print(msg, file=sys.stderr)
+    sys.exit(1)
+
+def status():
+    try:
+        raw = subprocess.check_output(
+            ["curl", "-sf", "-u", "admin:admin", "--max-time", "3",
+             "http://127.0.0.1:%s/json/status" % http],
+            stderr=subprocess.DEVNULL,
+        )
+        return json.loads(raw)
+    except Exception:
+        return None
+
+def dig(name):
+    try:
+        return subprocess.check_output(
+            ["dig", "@127.0.0.1", "-p", dns, name, "A", "+short", "+time=2", "+tries=1"],
+            text=True, stderr=subprocess.DEVNULL,
+        ).strip()
+    except Exception as exc:
+        return str(exc)
+
+doc = None
+for _ in range(80):
+    doc = status()
+    try:
+        serial = open("qemu/redir-serial.txt", "rb").read()
+    except OSError:
+        serial = b""
+    ads = dig("ads.example")
+    old = dig("old.example")
+    if (doc and doc.get("time_synced") == 1 and doc.get("block_domains", 0) >= 4
+            and ads == "0.0.0.0" and old == "0.0.0.0"
+            and b"block fetched" in serial and b"block fetch failed" in serial):
+        break
+    time.sleep(0.5)
+else:
+    fail("redirect %s ads=%s old=%s" % (
+        None if doc is None else {
+            "synced": doc.get("time_synced"),
+            "domains": doc.get("block_domains"),
+            "urls": doc.get("block_urls"),
+        },
+        dig("ads.example"),
+        dig("old.example"),
+    ))
+if dig("kept.example") != "0.0.0.0":
+    fail("kept %s" % dig("kept.example"))
+if dig("www.ads.example") == "0.0.0.0" or dig("www.old.example") == "0.0.0.0":
+    fail("child %s %s" % (dig("www.ads.example"), dig("www.old.example")))
+if dig("plain.example") == "0.0.0.0" or dig("a.plain.example") == "0.0.0.0":
+    fail("allow %s %s" % (dig("plain.example"), dig("a.plain.example")))
+if dig("test.local") != "192.168.1.100":
+    fail("local %s" % dig("test.local"))
+print("redirected", doc.get("block_domains"))
+sys.exit(0)
+PY
+then
+    REDIR_OK=1
+fi
+kill "$REDIR_PID" 2>/dev/null || true
+wait "$REDIR_PID" 2>/dev/null || true
+if [ "$REDIR_OK" -eq 1 ] && ! python3 - "$REDIR_OFF" qemu/redir-disk.img "$GO_NAME" "$LOOP_NAME" <<'PY'
+import subprocess, sys
+off, img, go, loop = sys.argv[1:]
+spec = "%s@@%s" % (img, off)
+got = subprocess.check_output(["mcopy", "-i", spec, "::%s.LST" % go, "-"])
+old = subprocess.check_output(["mcopy", "-i", spec, "::%s.LST" % loop, "-"])
+want = b"0.0.0.0 ads.example\n0.0.0.0 kept.example\nplain.example\n"
+seed = b"0.0.0.0 old.example\n"
+if got != want:
+    sys.exit("decoded list %r" % got[:80])
+if old != seed:
+    sys.exit("loop cache replaced %r" % old[:80])
+print("files", go, loop)
+PY
+then
+    REDIR_OK=0
+    echo "✗ redirected list file was not the decoded body"
+fi
+fi
+kill "$REDIR_A_PID" "$REDIR_B_PID" "$REDIR_NTP_PID" 2>/dev/null || true
+wait "$REDIR_A_PID" 2>/dev/null || true
+wait "$REDIR_B_PID" 2>/dev/null || true
+wait "$REDIR_NTP_PID" 2>/dev/null || true
+if [ "$REDIR_OK" -eq 1 ]; then
+    echo "✓ Redirected list was decoded, and the failed list kept its cache"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    echo "✗ Redirected block list failed"
+    tail -30 qemu/redir-serial.txt 2>/dev/null || true
+    tail -20 /tmp/redir-hits.txt 2>/dev/null || true
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
 fi # selector

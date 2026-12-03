@@ -1,9 +1,12 @@
 //! HTTPS and HTTP downloads for block lists.
 //!
-//! Certificate time checks run only when the caller passes a synced Unix time.
-//! Plain HTTP is accepted so a lab server and public hosts-format lists that
-//! are still published over HTTP can be used. HTTPS checks the chain against
-//! the baked-in roots, plus TESTCA.DER from the card when that file is present.
+//! One download follows up to five redirects, including a different host, and
+//! will not leave HTTPS for HTTP. The request is HTTP/1.1 so hosts that reject
+//! HTTP/1.0 still answer, and a chunked body is decoded. Certificate time
+//! checks run only when the caller passes a synced Unix time. Plain HTTP is
+//! accepted so a lab server and public hosts-format lists that are still
+//! published over HTTP can be used. HTTPS checks the chain against the
+//! baked-in roots, plus TESTCA.DER from the card when that file is present.
 
 use alloc::boxed::Box;
 use alloc::vec;
@@ -26,6 +29,18 @@ const ISRG1: &[u8] = include_bytes!("../roots/isrgx1.der");
 const ISRG2: &[u8] = include_bytes!("../roots/isrgx2.der");
 const ISRG_YR: &[u8] = include_bytes!("../roots/isrgyr.der");
 const DIGI: &[u8] = include_bytes!("../roots/digicertg2.der");
+const GSIGN: &[u8] = include_bytes!("../roots/globalsign.der");
+const STAR: &[u8] = include_bytes!("../roots/starfieldg2.der");
+const UTRSA: &[u8] = include_bytes!("../roots/usertrustrsa.der");
+const UTECC: &[u8] = include_bytes!("../roots/usertrustecc.der");
+
+/// Issuer of the last certificate selects the anchor. The subjects do not
+/// overlap. ISRG X1 still verifies the cross-signed Let's Encrypt chains
+/// from raw.githubusercontent.com and oisd.nl. GlobalSign Root CA is the
+/// issuer on the Google Trust Services chain v.firebog.net sends. Starfield
+/// G2 is the issuer on the Amazon chain s3.amazonaws.com sends. USERTrust
+/// RSA and ECC are the issuers on gitlab.com and github.com.
+const ROOTS: &[&[u8]] = &[ISRG1, ISRG2, ISRG_YR, DIGI, GSIGN, STAR, UTRSA, UTECC];
 
 static UNIX: AtomicI64 = AtomicI64::new(0);
 static DNS_FD: AtomicI64 = AtomicI64::new(-1);
@@ -85,24 +100,46 @@ impl rand_core::CryptoRng for Rng {}
 
 type Verifier<'a> = CertVerifier<'a, Aes128GcmSha256, SysClock, 6144>;
 
-struct Roots<'a> {
-    a: Box<Verifier<'a>>,
-    b: Box<Verifier<'a>>,
-    c: Box<Verifier<'a>>,
-    yr: Box<Verifier<'a>>,
-    extra: Option<Box<Verifier<'a>>>,
-    winner: u8,
+/// One verifier, built after the chain names its issuer. The unused anchors
+/// stay as bytes instead of each holding a certificate buffer.
+struct Roots {
+    host: [u8; 64],
+    host_len: usize,
+    active: Option<Box<Verifier<'static>>>,
 }
 
-impl TlsVerifier<Aes128GcmSha256> for Roots<'_> {
-    fn set_hostname_verification(&mut self, hostname: &str) -> Result<(), TlsError> {
-        self.a.set_hostname_verification(hostname)?;
-        self.b.set_hostname_verification(hostname)?;
-        self.c.set_hostname_verification(hostname)?;
-        self.yr.set_hostname_verification(hostname)?;
-        if let Some(extra) = self.extra.as_mut() {
-            extra.set_hostname_verification(hostname)?;
+impl Roots {
+    fn new() -> Self {
+        Self {
+            host: [0; 64],
+            host_len: 0,
+            active: None,
         }
+    }
+
+    fn anchor(issuer: &[u8]) -> Option<&'static [u8]> {
+        for root in ROOTS {
+            if blocklist::cert_name(root, true) == Some(issuer) {
+                return Some(*root);
+            }
+        }
+        if EXTRA_LEN.load(Ordering::Relaxed) > 0
+            && blocklist::cert_name(extra_bytes(), true) == Some(issuer)
+        {
+            return Some(extra_bytes());
+        }
+        None
+    }
+}
+
+impl TlsVerifier<Aes128GcmSha256> for Roots {
+    fn set_hostname_verification(&mut self, hostname: &str) -> Result<(), TlsError> {
+        let bytes = hostname.as_bytes();
+        if bytes.len() > self.host.len() {
+            return Err(TlsError::InvalidCertificate);
+        }
+        self.host[..bytes.len()].copy_from_slice(bytes);
+        self.host_len = bytes.len();
         Ok(())
     }
 
@@ -111,54 +148,29 @@ impl TlsVerifier<Aes128GcmSha256> for Roots<'_> {
         transcript: &<Aes128GcmSha256 as TlsCipherSuite>::Hash,
         cert: CertificateRef,
     ) -> Result<(), TlsError> {
-        let Some(der) = last_der(&cert) else {
-            return Err(TlsError::InvalidCertificate);
+        let root = {
+            let Some(der) = last_der(&cert) else {
+                return Err(TlsError::InvalidCertificate);
+            };
+            let Some(issuer) = blocklist::cert_name(der, false) else {
+                return Err(TlsError::InvalidCertificate);
+            };
+            Self::anchor(issuer).ok_or(TlsError::InvalidCertificate)?
         };
-        let issuer = blocklist::cert_name(der, false);
-        let pick = if issuer == blocklist::cert_name(ISRG1, true) {
-            0
-        } else if issuer == blocklist::cert_name(ISRG2, true) {
-            1
-        } else if issuer == blocklist::cert_name(DIGI, true) {
-            2
-        } else if issuer == blocklist::cert_name(ISRG_YR, true) {
-            3
-        } else if self.extra.is_some()
-            && issuer == blocklist::cert_name(extra_bytes(), true)
-        {
-            4
-        } else {
-            return Err(TlsError::InvalidCertificate);
-        };
-        self.winner = pick;
-        match pick {
-            0 => self.a.verify_certificate(transcript, cert),
-            1 => self.b.verify_certificate(transcript, cert),
-            2 => self.c.verify_certificate(transcript, cert),
-            3 => self.yr.verify_certificate(transcript, cert),
-            _ => self
-                .extra
-                .as_mut()
-                .ok_or(TlsError::InvalidCertificate)?
-                .verify_certificate(transcript, cert),
-        }
+        let host = core::str::from_utf8(&self.host[..self.host_len])
+            .map_err(|_| TlsError::InvalidCertificate)?;
+        let mut verifier = Box::new(CertVerifier::new(Certificate::X509(root)));
+        verifier.set_hostname_verification(host)?;
+        verifier.verify_certificate(transcript, cert)?;
+        self.active = Some(verifier);
+        Ok(())
     }
 
-    fn verify_signature(
-        &mut self,
-        verify: CertificateVerifyRef,
-    ) -> Result<(), TlsError> {
-        match self.winner {
-            0 => self.a.verify_signature(verify),
-            1 => self.b.verify_signature(verify),
-            2 => self.c.verify_signature(verify),
-            3 => self.yr.verify_signature(verify),
-            _ => self
-                .extra
-                .as_mut()
-                .ok_or(TlsError::InvalidCertificate)?
-                .verify_signature(verify),
-        }
+    fn verify_signature(&mut self, verify: CertificateVerifyRef) -> Result<(), TlsError> {
+        self.active
+            .as_mut()
+            .ok_or(TlsError::InvalidCertificate)?
+            .verify_signature(verify)
     }
 }
 
@@ -174,12 +186,12 @@ fn extra_bytes() -> &'static [u8] {
     unsafe { core::slice::from_raw_parts(core::ptr::addr_of!(EXTRA).cast(), len) }
 }
 
-struct Provider<'a> {
-    roots: Roots<'a>,
+struct Provider {
+    roots: Roots,
     rng: Rng,
 }
 
-impl CryptoProvider for Provider<'_> {
+impl CryptoProvider for Provider {
     type CipherSuite = Aes128GcmSha256;
     type Signature = DerSignature;
 
@@ -497,64 +509,136 @@ enum Stop {
     Fail,
 }
 
+enum Body {
+    Done,
+    Redirect(alloc::string::String),
+}
+
+/// GitHub's raw redirect carries about 5 KiB of response headers.
+const HEADER_MAX: usize = 8192;
+
 fn http_body(
     mut read: impl FnMut(&mut [u8]) -> Result<usize, Stop>,
     mut emit: impl FnMut(&[u8]) -> Result<(), &'static str>,
-) -> Result<(), &'static str> {
+) -> Result<Body, &'static str> {
     let mut raw = Vec::new();
     let mut buf = [0u8; 1024];
-    let mut header = true;
-    let mut expect: Option<usize> = None;
+    loop {
+        let n = match read(&mut buf) {
+            Ok(0) | Err(Stop::Clean) | Err(Stop::Fail) => return Err("http"),
+            Ok(n) => n,
+        };
+        if raw.len() + n > HEADER_MAX {
+            return Err("http");
+        }
+        raw.extend_from_slice(&buf[..n]);
+        let Some(split) = raw.windows(4).position(|window| window == b"\r\n\r\n") else {
+            continue;
+        };
+        let headers = raw[..split].to_vec();
+        let first = raw[split + 4..].to_vec();
+        return match blocklist::http::status_kind(&headers) {
+            blocklist::http::StatusKind::Redirect => {
+                let loc = blocklist::http::header_value(&headers, "location").ok_or("redirect")?;
+                let text = core::str::from_utf8(loc).map_err(|_| "redirect")?;
+                Ok(Body::Redirect(alloc::string::String::from(text)))
+            }
+            blocklist::http::StatusKind::Other => Err("http"),
+            blocklist::http::StatusKind::Ok => {
+                if blocklist::http::chunked(&headers)? {
+                    read_chunked(&first, &mut read, &mut emit)
+                } else {
+                    read_plain(
+                        &first,
+                        blocklist::content_length(&headers),
+                        &mut read,
+                        &mut emit,
+                    )
+                }
+            }
+        };
+    }
+}
+
+fn read_plain(
+    first: &[u8],
+    expect: Option<usize>,
+    read: &mut impl FnMut(&mut [u8]) -> Result<usize, Stop>,
+    emit: &mut impl FnMut(&[u8]) -> Result<(), &'static str>,
+) -> Result<Body, &'static str> {
     let mut got = 0usize;
+    let mut take = first;
+    if let Some(max) = expect {
+        take = &take[..take.len().min(max)];
+    }
+    if !take.is_empty() {
+        emit(take)?;
+        got = take.len();
+    }
+    let mut buf = [0u8; 1024];
     loop {
         if expect.is_some_and(|max| got >= max) {
-            return Ok(());
+            return Ok(Body::Done);
         }
-        let n = match read(&mut buf) {
-            Ok(0) | Err(Stop::Clean) if header => return Err("http"),
+        match read(&mut buf) {
             Ok(0) | Err(Stop::Clean) => {
                 return if blocklist::body_complete(expect, got, blocklist::ReadEnd::Clean) {
-                    Ok(())
+                    Ok(Body::Done)
                 } else {
                     Err("short")
                 };
             }
-            Ok(n) => n,
-            Err(Stop::Fail) => return Err(if header { "http" } else { "io" }),
-        };
-        if header {
-            if raw.len() + n > 4096 {
-                return Err("http");
+            Ok(n) => {
+                let mut take = n;
+                if let Some(max) = expect {
+                    take = take.min(max.saturating_sub(got));
+                }
+                if take > 0 {
+                    emit(&buf[..take])?;
+                    got += take;
+                }
             }
-            raw.extend_from_slice(&buf[..n]);
-            let Some(head) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
-                continue;
-            };
-            let status = raw.get(..12).ok_or("http")?;
-            if !status.windows(3).any(|w| w == b"200") {
-                return Err("http");
-            }
-            expect = blocklist::content_length(&raw[..head]);
-            let mut body = &raw[head + 4..];
-            if let Some(max) = expect {
-                body = &body[..body.len().min(max)];
-            }
-            if !body.is_empty() {
-                emit(body)?;
-            }
-            got = body.len();
-            header = false;
-        } else {
-            let mut take = n;
-            if let Some(max) = expect {
-                take = take.min(max.saturating_sub(got));
-            }
-            if take > 0 {
-                emit(&buf[..take])?;
-                got += take;
+            Err(Stop::Fail) => return Err("io"),
+        }
+    }
+}
+
+fn read_chunked(
+    first: &[u8],
+    read: &mut impl FnMut(&mut [u8]) -> Result<usize, Stop>,
+    emit: &mut impl FnMut(&[u8]) -> Result<(), &'static str>,
+) -> Result<Body, &'static str> {
+    let mut dec = blocklist::http::Chunked::new();
+    if !first.is_empty() && dec.push(first, &mut *emit)? {
+        return Ok(Body::Done);
+    }
+    let mut buf = [0u8; 1024];
+    loop {
+        match read(&mut buf) {
+            Ok(0) | Err(Stop::Clean) => return Err("short"),
+            Err(Stop::Fail) => return Err("io"),
+            Ok(n) => {
+                if dec.push(&buf[..n], &mut *emit)? {
+                    return Ok(Body::Done);
+                }
             }
         }
     }
+}
+
+fn push_port(out: &mut Vec<u8>, port: u16) {
+    let mut buf = [0u8; 5];
+    let mut n = port;
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&buf[i..]);
 }
 
 fn request_bytes(url: &Url<'_>) -> Result<Vec<u8>, &'static str> {
@@ -566,9 +650,14 @@ fn request_bytes(url: &Url<'_>) -> Result<Vec<u8>, &'static str> {
         req.extend_from_slice(b"/");
         req.extend_from_slice(url.path.as_bytes());
     }
-    req.extend_from_slice(b" HTTP/1.0\r\nHost: ");
+    req.extend_from_slice(b" HTTP/1.1\r\nHost: ");
     req.extend_from_slice(url.host.as_bytes());
-    req.extend_from_slice(b"\r\nConnection: close\r\n\r\n");
+    let usual = if url.https { 443 } else { 80 };
+    if url.port != usual {
+        req.push(b':');
+        push_port(&mut req, url.port);
+    }
+    req.extend_from_slice(b"\r\nUser-Agent: pi-dns\r\nConnection: close\r\n\r\n");
     Ok(req)
 }
 
@@ -576,17 +665,41 @@ pub fn download(
     url: &str,
     unix: i64,
     dns: &[[u8; 4]],
-    emit: impl FnMut(&[u8]) -> Result<(), &'static str>,
+    mut emit: impl FnMut(&[u8]) -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
-    let parsed = parse_url(url)?;
-    if parsed.https && unix <= 0 {
-        return Err("clock");
+    let mut current = alloc::string::String::from(url);
+    let mut https_only = current.starts_with("https://");
+    let mut followed = 0usize;
+    loop {
+        let parsed = parse_url(&current)?;
+        https_only = https_only || parsed.https;
+        if parsed.https && unix <= 0 {
+            return Err("clock");
+        }
+        match fetch_one(&parsed, unix, dns, &mut emit)? {
+            Body::Done => return Ok(()),
+            Body::Redirect(location) => {
+                if followed >= blocklist::http::REDIRECT_MAX {
+                    return Err("redirect");
+                }
+                followed += 1;
+                current = blocklist::http::resolve_redirect(&current, &location, https_only)?;
+            }
+        }
     }
+}
+
+fn fetch_one(
+    parsed: &Url<'_>,
+    unix: i64,
+    dns: &[[u8; 4]],
+    emit: &mut impl FnMut(&[u8]) -> Result<(), &'static str>,
+) -> Result<Body, &'static str> {
     let ip = resolve(parsed.host, dns)?;
     let fd = connect(ip, parsed.port)?;
     let deadline = time_ms().saturating_add(IDLE_MS);
     let mut sock = Sock { fd, deadline };
-    let req = request_bytes(&parsed)?;
+    let req = request_bytes(parsed)?;
     let result = if parsed.https {
         UNIX.store(unix, Ordering::Relaxed);
         load_extra();
@@ -604,25 +717,13 @@ fn https_get(
     host: &str,
     req: &[u8],
     emit: impl FnMut(&[u8]) -> Result<(), &'static str>,
-) -> Result<(), &'static str> {
+) -> Result<Body, &'static str> {
     if host.len() > 63 {
         return Err("host");
     }
     load_extra();
-    let extra = if EXTRA_LEN.load(Ordering::Relaxed) > 0 {
-        Some(Box::new(CertVerifier::new(Certificate::X509(extra_bytes()))))
-    } else {
-        None
-    };
     let mut provider = Box::new(Provider {
-        roots: Roots {
-            a: Box::new(CertVerifier::new(Certificate::X509(ISRG1))),
-            b: Box::new(CertVerifier::new(Certificate::X509(ISRG2))),
-            c: Box::new(CertVerifier::new(Certificate::X509(DIGI))),
-            yr: Box::new(CertVerifier::new(Certificate::X509(ISRG_YR))),
-            extra,
-            winner: 0,
-        },
+        roots: Roots::new(),
         rng: Rng(time_ms() ^ 0x51ed_2701_d4c1),
     });
     let mut read_buf = vec![0u8; 16640];
