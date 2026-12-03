@@ -90,49 +90,73 @@ fn unix_now() -> i64 {
     block(11, 0, 0, 0, 0, 0)
 }
 
+const NLIST: usize = blocklist::LIST_CAP;
+
+struct Entry {
+    url: alloc::string::String,
+    enabled: bool,
+}
+
 struct Cfg {
     enabled: bool,
     epoch: u64,
     refresh: i64,
-    urls: Vec<alloc::string::String>,
+    lists: Vec<Entry>,
     allow: Vec<alloc::string::String>,
 }
 
+/// The kernel text is longer than one 2 KiB buffer once there are dozens of
+/// lists. Read it in slices. A short read is the end, not a silent cut.
 fn load_cfg() -> Cfg {
-    let mut buf = [0u8; 2048];
-    let n = block(5, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0, 0);
-    let text = if n > 0 {
-        core::str::from_utf8(&buf[..n as usize]).unwrap_or("")
-    } else {
-        ""
-    };
-    let mut cfg = Cfg {
-        enabled: false,
-        epoch: 0,
-        refresh: 86400,
-        urls: Vec::new(),
-        allow: Vec::new(),
-    };
-    for line in text.split('\n') {
-        if let Some(rest) = line.strip_prefix("enabled ") {
-            cfg.enabled = rest.trim() == "1";
-        } else if let Some(rest) = line.strip_prefix("epoch ") {
-            cfg.epoch = rest.trim().parse().unwrap_or(0);
-        } else if let Some(rest) = line.strip_prefix("refresh ") {
-            cfg.refresh = rest.trim().parse().unwrap_or(86400);
-        } else if let Some(rest) = line.strip_prefix("url ") {
-            let url = rest.trim();
-            if !url.is_empty() {
-                cfg.urls.push(alloc::string::String::from(url));
-            }
-        } else if let Some(rest) = line.strip_prefix("allow ") {
-            let name = rest.trim();
-            if !name.is_empty() {
-                cfg.allow.push(alloc::string::String::from(name));
-            }
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 1024];
+    let mut off = 0u64;
+    loop {
+        let n = block(5, buf.as_mut_ptr() as u64, buf.len() as u64, off, 0, 0);
+        if n <= 0 {
+            break;
+        }
+        let n = n as usize;
+        if n > buf.len() {
+            break;
+        }
+        raw.extend_from_slice(&buf[..n]);
+        off = off.saturating_add(n as u64);
+        if n < buf.len() || raw.len() >= blocklist::HANDOFF_MAX {
+            break;
         }
     }
-    cfg
+    let text = core::str::from_utf8(&raw).unwrap_or("");
+    let parsed = blocklist::decode_handoff(text);
+    let mut lists = Vec::new();
+    for list in parsed.lists {
+        if lists.len() >= NLIST {
+            break;
+        }
+        lists.push(Entry {
+            url: list.url,
+            enabled: list.enabled,
+        });
+    }
+    Cfg {
+        enabled: parsed.enabled,
+        epoch: parsed.epoch,
+        refresh: parsed.refresh,
+        lists,
+        allow: parsed.allow,
+    }
+}
+
+fn active_changed(left: &Cfg, right: &Cfg) -> bool {
+    let mut a = left.lists.iter().filter(|list| list.enabled);
+    let mut b = right.lists.iter().filter(|list| list.enabled);
+    loop {
+        match (a.next(), b.next()) {
+            (None, None) => return false,
+            (Some(left), Some(right)) if left.url == right.url => {}
+            _ => return true,
+        }
+    }
 }
 
 fn note(index: u8, name: &str, url: &str, err: &str, entries: u32, mtime: i64, next: i64) {
@@ -309,14 +333,11 @@ fn index_lines() -> Vec<(alloc::string::String, alloc::string::String)> {
     out
 }
 
-fn publish(cfg: &Cfg) -> Option<[u32; 8]> {
+fn publish(cfg: &Cfg) -> Option<[u32; NLIST]> {
     let latest = load_cfg();
-    let cfg = if latest.epoch != cfg.epoch || latest.enabled != cfg.enabled || latest.urls != cfg.urls
-    {
-        &latest
-    } else {
-        cfg
-    };
+    let use_latest =
+        latest.epoch != cfg.epoch || latest.enabled != cfg.enabled || active_changed(&latest, cfg);
+    let cfg = if use_latest { &latest } else { cfg };
     // Each call zeros a slice and returns. Yielding between slices lets the
     // owner poll the NIC, so DNS keeps answering while the table is rebuilt.
     let mut misses = 0;
@@ -337,10 +358,16 @@ fn publish(cfg: &Cfg) -> Option<[u32; 8]> {
             }
         }
     }
-    let mut counts = [0u32; 8];
-    if cfg.enabled && !cfg.urls.is_empty() {
+    let mut counts = [0u32; NLIST];
+    let mut active = 0usize;
+    if cfg.enabled {
         let cached = index_lines();
-        for (i, url) in cfg.urls.iter().enumerate().take(8) {
+        for (i, list) in cfg.lists.iter().enumerate() {
+            if i >= NLIST || !list.enabled {
+                continue;
+            }
+            active += 1;
+            let url = list.url.as_str();
             let name = list_name(url);
             // The index only records that a download was attempted. A file
             // without a matching sidecar is a truncated or pre-0.1.90 cache.
@@ -358,17 +385,21 @@ fn publish(cfg: &Cfg) -> Option<[u32; 8]> {
     if block(2, 0, 0, 0, 0, 0) < 0 {
         return None;
     }
-    let tail = if cfg.enabled { cfg.urls.len() as u64 } else { 0 };
+    let shown = active.min(blocklist::URL_MAX) as u64;
+    let tail = if cfg.enabled { shown } else { 0 };
     let _ = block(14, tail, 0, 0, 0, 0);
     Some(counts)
 }
 
 fn write_index(cfg: &Cfg) {
     let mut body = alloc::string::String::new();
-    for url in &cfg.urls {
-        body.push_str(&list_name(url));
+    for list in &cfg.lists {
+        if !list.enabled {
+            continue;
+        }
+        body.push_str(&list_name(&list.url));
         body.push(' ');
-        body.push_str(url);
+        body.push_str(&list.url);
         body.push('\n');
     }
     let bytes = body.as_bytes();
@@ -505,20 +536,20 @@ pub extern "C" fn rust_main() -> ! {
     let _ = block(13, 1, 0, 0, 0, 0);
     let mut cfg = load_cfg();
     let mut applied: Option<u64> = None;
-    let mut counts = [0u32; 8];
+    let mut counts = [0u32; NLIST];
     if let Some(next) = publish(&cfg) {
         counts = next;
         applied = Some(cfg.epoch);
         let _ = block(13, 2, 0, 0, 0, 0);
     }
-    let mut errors = [""; 8];
-    let mut next = [0i64; 8];
-    let mut hold = [0u64; 8];
+    let mut errors = [""; NLIST];
+    let mut next = [0i64; NLIST];
+    let mut hold = [0u64; NLIST];
     // Directory time and the sidecar are read once. The steady loop then
     // sleeps, so a DNS query is not queued behind a FAT stat.
-    let mut seen = [false; 8];
-    let mut fresh = [false; 8];
-    let mut stamp = [0i64; 8];
+    let mut seen = [false; NLIST];
+    let mut fresh = [false; NLIST];
+    let mut stamp = [0i64; NLIST];
     // A download that could not commit the table has to be published on a
     // later pass. The config epoch does not change for that case.
     let mut pending = false;
@@ -536,25 +567,27 @@ pub extern "C" fn rust_main() -> ! {
             applied,
             loaded.epoch,
             loaded.enabled != cfg.enabled,
-            loaded.urls != cfg.urls,
+            active_changed(&loaded, &cfg),
         ) {
             let _ = block(13, 1, 0, 0, 0, 0);
+            // The index is what `publish` loads from. Write it first so a
+            // list that was disabled and then enabled is eligible again.
+            if active_changed(&loaded, &cfg) || loaded.enabled != cfg.enabled {
+                write_index(&loaded);
+            }
             if let Some(published) = publish(&loaded) {
-                if loaded.urls != cfg.urls || loaded.enabled != cfg.enabled {
-                    write_index(&loaded);
-                }
                 cfg = loaded;
                 applied = Some(cfg.epoch);
                 counts = published;
                 let _ = block(13, 2, 0, 0, 0, 0);
-                errors = [""; 8];
-                next = [0; 8];
-                seen = [false; 8];
-                fresh = [false; 8];
-                stamp = [0; 8];
+                errors = [""; NLIST];
+                next = [0; NLIST];
+                seen = [false; NLIST];
+                fresh = [false; NLIST];
+                stamp = [0; NLIST];
                 // The 60s hold belongs to the previous URL. A new list should
                 // download on this pass, not after that timer.
-                hold = [0; 8];
+                hold = [0; NLIST];
                 pending = false;
             }
         }
@@ -562,7 +595,11 @@ pub extern "C" fn rust_main() -> ! {
             let mut servers = [[0u8; 4]; 16];
             let servers_n = resolvers(&mut servers);
             let mut changed = false;
-            for (i, url) in cfg.urls.iter().enumerate().take(8) {
+            for (i, list) in cfg.lists.iter().enumerate() {
+                if i >= NLIST || !list.enabled {
+                    continue;
+                }
+                let url = list.url.as_str();
                 let name = list_name(url);
                 if !seen[i] {
                     stamp[i] = file_mtime(&name);
@@ -622,7 +659,15 @@ pub extern "C" fn rust_main() -> ! {
             }
         }
         if cfg.enabled {
-            for (i, url) in cfg.urls.iter().enumerate().take(8) {
+            let mut slot = 0usize;
+            for (i, list) in cfg.lists.iter().enumerate() {
+                if i >= NLIST || !list.enabled {
+                    continue;
+                }
+                if slot >= blocklist::URL_MAX {
+                    break;
+                }
+                let url = list.url.as_str();
                 let name = list_name(url);
                 let mtime = stamp[i];
                 let due = if mtime > 0 {
@@ -632,9 +677,10 @@ pub extern "C" fn rust_main() -> ! {
                 } else {
                     0
                 };
-                note(i as u8, &name, url, errors[i], counts[i], mtime, due);
+                note(slot as u8, &name, url, errors[i], counts[i], mtime, due);
+                slot += 1;
             }
-            let _ = block(14, cfg.urls.len() as u64, 0, 0, 0, 0);
+            let _ = block(14, slot as u64, 0, 0, 0, 0);
         } else {
             let _ = block(14, 0, 0, 0, 0, 0);
         }

@@ -22,11 +22,32 @@ pub struct Config {
 }
 
 #[derive(Debug, Clone)]
+pub struct BlockList {
+    pub url: String,
+    pub note: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct BlockConfig {
     pub enabled: bool,
     pub refresh_secs: u64,
-    pub urls: Vec<String>,
+    pub lists: Vec<BlockList>,
     pub allow: Vec<String>,
+}
+
+impl BlockConfig {
+    fn active_urls(&self) -> Vec<&str> {
+        self.lists
+            .iter()
+            .filter(|list| list.enabled)
+            .map(|list| list.url.as_str())
+            .collect()
+    }
+
+    fn every_url(&self) -> Vec<&str> {
+        self.lists.iter().map(|list| list.url.as_str()).collect()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -164,15 +185,22 @@ fn publish(config: &Config) {
     let previous = CURRENT.lock().clone();
     crate::block_tab::set_allow(&config.block.allow);
     if let Some(old) = previous.as_ref() {
-        let urls_changed = old.block.urls != config.block.urls;
+        let old_active = old.block.active_urls();
+        let new_active = config.block.active_urls();
+        let urls_changed = old_active != new_active;
         let enabled_changed = old.block.enabled != config.block.enabled;
         if urls_changed || enabled_changed {
             BLOCK_EPOCH.fetch_add(1, Ordering::Release);
             // `CURRENT` is not held. Deleting the cache takes `FS`.
-            retire_block_caches(&old.block.urls, config.block.enabled, &config.block.urls);
-            if blocklist::must_unload(config.block.enabled, config.block.urls.len())
+            // Disabled lists stay on disk. Turning the feature off drops
+            // every file, which is what `retire_url` does when `enabled`
+            // is false.
+            let old_urls = old.block.every_url();
+            let new_urls = config.block.every_url();
+            retire_block_caches(&old_urls, config.block.enabled, &new_urls, new_active.len());
+            if blocklist::must_unload(config.block.enabled, new_active.len())
                 && old.block.enabled
-                && !old.block.urls.is_empty()
+                && !old_active.is_empty()
             {
                 crate::block_tab::unload();
             }
@@ -196,9 +224,9 @@ fn publish(config: &Config) {
 
 static NTP_SERVE: AtomicBool = AtomicBool::new(true);
 static NTP_TOKEN: AtomicU64 = AtomicU64::new(0);
-/// Bumped when the block URL list or enabled flag changes. The blocker
-/// publishes until it has applied this value. An allow-list edit does not
-/// bump it.
+/// Bumped when the set of enabled block URLs or the master switch changes.
+/// The blocker publishes until it has applied this value. An allow-list
+/// edit does not bump it, and neither does a note.
 static BLOCK_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 pub fn ntp_serve() -> bool {
@@ -498,9 +526,14 @@ pub fn store_config_file(which: u8, text: &str) -> Result<bool, String> {
     match which {
         0 => {
             config::check(&value, config::main_fields()).map_err(|err| err.text())?;
-            let next = config_from_value(&value)?;
-            let stored = config::format_document(&value).map_err(|err| err.text())?;
             let previous = CURRENT.lock().clone();
+            let mut next = config_from_value(&value)?;
+            if value.get("block").is_some() {
+                if let Some(prev) = previous.as_ref() {
+                    keep_list_notes(&mut next.block, &prev.block);
+                }
+            }
+            let stored = config::format_document(&value).map_err(|err| err.text())?;
             let restart = previous
                 .as_ref()
                 .map(|old| needs_restart(old, &next))
@@ -520,6 +553,11 @@ pub fn store_config_file(which: u8, text: &str) -> Result<bool, String> {
             let old = previous.unwrap_or_else(default_config);
             queue_display(&old, &next);
             log::info!("Replaced CONFIG.JSN");
+            // The form still posts `block.urls`. BLOCK.JSN is what the next
+            // boot reads, so the save writes that file from the applied
+            // lists. A boot does not copy CONFIG.JSN over an existing
+            // BLOCK.JSN.
+            save_block_file(&next);
             Ok(restart)
         }
         1 => {
@@ -1057,32 +1095,29 @@ pub fn write_http_info(out: &mut [u8]) -> Option<usize> {
     push_slice(out, used, b"\n")
 }
 
-/// Delete list files that are no longer configured. An empty URL list and
-/// a disabled block section both drop every file the previous config had,
-/// including the index, so the next boot does not reload them.
-fn retire_block_caches(
-    old_urls: &[alloc::string::String],
-    enabled: bool,
-    new_urls: &[alloc::string::String],
-) {
-    let mut kept = [""; blocklist::URL_MAX];
+/// Delete list files that are no longer configured. An empty active set
+/// and a disabled block section both drop the index, so the next boot
+/// does not reload it. A list that is still named but disabled keeps its
+/// file. Turning the feature off drops every file.
+fn retire_block_caches(old_urls: &[&str], enabled: bool, new_urls: &[&str], active_len: usize) {
+    let mut kept = [""; blocklist::LIST_CAP];
     let mut kept_n = 0;
     if enabled {
         for url in new_urls {
             if kept_n >= kept.len() {
                 break;
             }
-            kept[kept_n] = url.as_str();
+            kept[kept_n] = *url;
             kept_n += 1;
         }
     }
     let kept = &kept[..kept_n];
     for url in old_urls {
-        if !blocklist::retire_url(enabled, kept, url) {
+        if !blocklist::retire_url(enabled, kept, *url) {
             continue;
         }
-        let list = blocklist::list_file(url);
-        let meta = blocklist::meta_file(url);
+        let list = blocklist::list_file(*url);
+        let meta = blocklist::meta_file(*url);
         if let Ok(name) = core::str::from_utf8(&list) {
             let _ = crate::fs::delete_file(name);
         }
@@ -1090,35 +1125,32 @@ fn retire_block_caches(
             let _ = crate::fs::delete_file(name);
         }
     }
-    if blocklist::must_unload(enabled, new_urls.len()) {
+    if blocklist::must_unload(enabled, active_len) {
         let _ = crate::fs::delete_file(blocklist::INDEX_NAME);
     }
 }
 
-pub fn block_text() -> Result<alloc::string::String, alloc::string::String> {
+pub fn block_text() -> Result<String, String> {
     let config = CURRENT.lock().clone().unwrap_or_else(default_config);
-    let mut out = alloc::string::String::new();
-    out.push_str(if config.block.enabled {
-        "enabled 1\n"
-    } else {
-        "enabled 0\n"
-    });
-    out.push_str(&alloc::format!(
-        "epoch {}\n",
-        BLOCK_EPOCH.load(Ordering::Acquire)
-    ));
-    out.push_str(&alloc::format!("refresh {}\n", config.block.refresh_secs));
-    for url in &config.block.urls {
-        out.push_str("url ");
-        out.push_str(url);
-        out.push('\n');
-    }
-    for name in &config.block.allow {
-        out.push_str("allow ");
-        out.push_str(name);
-        out.push('\n');
-    }
-    Ok(out)
+    let lists: Vec<(&str, bool)> = config
+        .block
+        .lists
+        .iter()
+        .map(|list| (list.url.as_str(), list.enabled))
+        .collect();
+    let allow: Vec<&str> = config
+        .block
+        .allow
+        .iter()
+        .map(|name| name.as_str())
+        .collect();
+    Ok(blocklist::encode_handoff(
+        config.block.enabled,
+        BLOCK_EPOCH.load(Ordering::Acquire),
+        config.block.refresh_secs,
+        &lists,
+        &allow,
+    ))
 }
 
 pub fn write_blocklist(out: &mut [u8]) -> Option<usize> {
@@ -1282,7 +1314,7 @@ fn default_block() -> BlockConfig {
     BlockConfig {
         enabled: false,
         refresh_secs: config::BLOCK_REFRESH_DEFAULT,
-        urls: Vec::new(),
+        lists: Vec::new(),
         allow: Vec::new(),
     }
 }
@@ -1323,7 +1355,7 @@ fn load_main() -> Config {
         match config_from_text(&text) {
             Ok(config) => {
                 log::info!("Loaded config from filesystem");
-                return config;
+                return finish_block(config, Some(&text));
             }
             Err(err) => log::info!("CONFIG.JSN unreadable ({err})"),
         }
@@ -1335,13 +1367,13 @@ fn load_main() -> Config {
                 }
             }
             log::info!("Loaded config from filesystem");
-            return config;
+            return finish_block(config, None);
         }
     } else if let Ok(text) = crate::fs::read_text("CFG.OLD") {
         if let Ok(config) = config_from_text(&text) {
             let _ = crate::fs::rename_file("CFG.OLD", crate::fs::CONFIG_NAME);
             log::info!("Loaded config from filesystem");
-            return config;
+            return finish_block(config, Some(&text));
         }
     }
     let config = default_config();
@@ -1349,7 +1381,159 @@ fn load_main() -> Config {
         Ok(()) => log::info!("Wrote default CONFIG.JSN"),
         Err(_) => log::info!("Using default config"),
     }
+    finish_block(config, None)
+}
+
+/// `BLOCK.JSN` wins once it exists. A missing file is created from
+/// `CONFIG.JSN`'s `block` object, and that object is left in place.
+fn finish_block(mut config: Config, config_text: Option<&str>) -> Config {
+    match crate::fs::file_exists(crate::fs::BLOCK_CONFIG_NAME) {
+        Ok(true) => match crate::fs::read_text(crate::fs::BLOCK_CONFIG_NAME) {
+            Ok(text) => match block_from_text(&text) {
+                Ok(block) => {
+                    config.block = block;
+                    log::info!("Loaded BLOCK.JSN");
+                }
+                Err(_) => log::info!("BLOCK.JSN unreadable"),
+            },
+            Err(_) => log::info!("BLOCK.JSN unreadable"),
+        },
+        Ok(false) => {
+            if let Some(text) = config_text {
+                if text_has_block(text) {
+                    migrate_block_file(text);
+                }
+            }
+        }
+        Err(_) => log::info!("BLOCK.JSN not checked"),
+    }
     config
+}
+
+fn text_has_block(text: &str) -> bool {
+    config::parse(text)
+        .ok()
+        .is_some_and(|value| value.get("block").is_some())
+}
+
+fn migrate_block_file(text: &str) {
+    let Ok(value) = config::parse(text) else {
+        log::info!("BLOCK.JSN migration failed");
+        return;
+    };
+    let Some(migrated) = config::migrate_block_section(&value) else {
+        return;
+    };
+    let Ok(pretty) = migrated else {
+        log::info!("BLOCK.JSN migration failed");
+        return;
+    };
+    match crate::fs::replace_file(crate::fs::BLOCK_CONFIG_NAME, pretty.as_bytes()) {
+        Ok(()) => log::info!("Migrated CONFIG.JSN block to BLOCK.JSN"),
+        Err(_) => log::info!("BLOCK.JSN migration failed"),
+    }
+}
+
+fn block_from_text(text: &str) -> Result<BlockConfig, String> {
+    let value = config::parse(text).map_err(|err| err.text())?;
+    config::check_block_doc(&value).map_err(|err| err.text())?;
+    let enabled = value.get("enabled").and_then(Value::as_u64).unwrap_or(0) != 0;
+    let refresh_secs = value
+        .get("refresh_secs")
+        .and_then(Value::as_u64)
+        .unwrap_or(config::BLOCK_REFRESH_DEFAULT);
+    let mut lists = Vec::new();
+    if let Some(items) = value.get("lists").and_then(Value::as_array) {
+        for item in items {
+            let url = item.get("url").and_then(Value::as_str).unwrap_or("");
+            let note = item.get("note").and_then(Value::as_str).unwrap_or("");
+            let on = item.get("enabled").and_then(Value::as_u64).unwrap_or(0) != 0;
+            lists.push(BlockList {
+                url: url.to_string(),
+                note: note.to_string(),
+                enabled: on,
+            });
+        }
+    }
+    let names: Vec<&str> = lists.iter().map(|list| list.url.as_str()).collect();
+    if filename_collision(&names) {
+        return Err(String::from("lists: filename collision"));
+    }
+    let mut allow = Vec::new();
+    if let Some(items) = value.get("allow").and_then(Value::as_array) {
+        for item in items {
+            allow.push(item.as_str().unwrap_or("").to_string());
+        }
+    }
+    Ok(BlockConfig {
+        enabled,
+        refresh_secs,
+        lists,
+        allow,
+    })
+}
+
+fn filename_collision(urls: &[&str]) -> bool {
+    if urls.len() < 2 {
+        return false;
+    }
+    let mut index = 0;
+    while index < urls.len() {
+        let name = blocklist::list_file(urls[index]);
+        let mut other = index + 1;
+        while other < urls.len() {
+            if blocklist::list_file(urls[other]) == name {
+                return true;
+            }
+            other += 1;
+        }
+        index += 1;
+    }
+    false
+}
+
+/// The old form has no per-list flag. A URL that was already stored keeps
+/// its note and its enabled bit. A new URL starts enabled with an empty note.
+fn keep_list_notes(next: &mut BlockConfig, previous: &BlockConfig) {
+    for list in &mut next.lists {
+        let Some(old) = previous.lists.iter().find(|old| old.url == list.url) else {
+            continue;
+        };
+        list.note.clone_from(&old.note);
+        list.enabled = old.enabled;
+    }
+}
+
+fn save_block_file(config: &Config) {
+    let lists: Vec<config::BlockListIn> = config
+        .block
+        .lists
+        .iter()
+        .map(|list| config::BlockListIn {
+            url: list.url.as_str(),
+            note: list.note.as_str(),
+            enabled: list.enabled,
+        })
+        .collect();
+    let allow: Vec<&str> = config
+        .block
+        .allow
+        .iter()
+        .map(|name| name.as_str())
+        .collect();
+    let value = config::block_value(
+        config.block.enabled,
+        config.block.refresh_secs,
+        &lists,
+        &allow,
+    );
+    let Ok(pretty) = config::format_block_document(&value) else {
+        log::info!("BLOCK.JSN format failed");
+        return;
+    };
+    if crate::fs::replace_file(crate::fs::BLOCK_CONFIG_NAME, pretty.as_bytes()).is_err() {
+        log::info!("BLOCK.JSN save failed");
+    }
 }
 
 fn write_default_log() -> Result<(), String> {
@@ -1633,7 +1817,7 @@ fn config_from_value(value: &Value) -> Result<Config, String> {
                 .get("refresh_secs")
                 .and_then(Value::as_u64)
                 .unwrap_or(config::BLOCK_REFRESH_DEFAULT);
-            let mut urls = Vec::new();
+            let mut lists = Vec::new();
             if let Some(items) = block.get("urls").and_then(Value::as_array) {
                 for (index, item) in items.iter().enumerate() {
                     let text = item.as_str().unwrap_or("");
@@ -1642,22 +1826,16 @@ fn config_from_value(value: &Value) -> Result<Config, String> {
                             "block.urls[{index}]: expected http or https url"
                         ));
                     }
-                    urls.push(text.to_string());
+                    lists.push(BlockList {
+                        url: text.to_string(),
+                        note: String::new(),
+                        enabled: true,
+                    });
                 }
             }
-            if urls.len() > 1 {
-                let mut index = 0;
-                while index < urls.len() {
-                    let name = blocklist::list_file(&urls[index]);
-                    let mut other = index + 1;
-                    while other < urls.len() {
-                        if blocklist::list_file(&urls[other]) == name {
-                            return Err(String::from("block.urls: filename collision"));
-                        }
-                        other += 1;
-                    }
-                    index += 1;
-                }
+            let names: Vec<&str> = lists.iter().map(|list| list.url.as_str()).collect();
+            if filename_collision(&names) {
+                return Err(String::from("block.urls: filename collision"));
             }
             let mut allow = Vec::new();
             if let Some(items) = block.get("allow").and_then(Value::as_array) {
@@ -1672,7 +1850,7 @@ fn config_from_value(value: &Value) -> Result<Config, String> {
             BlockConfig {
                 enabled,
                 refresh_secs,
-                urls,
+                lists,
                 allow,
             }
         }
@@ -2051,13 +2229,18 @@ fn config_value(config: &Config) -> Value {
         ]),
     ));
     if config.block.enabled
-        || !config.block.urls.is_empty()
+        || !config.block.lists.is_empty()
         || !config.block.allow.is_empty()
         || config.block.refresh_secs != config::BLOCK_REFRESH_DEFAULT
     {
+        // The backup kernel reads this key and rejects more than eight
+        // URLs. Notes and disabled lists stay in BLOCK.JSN.
         let mut urls = Vec::new();
-        for url in &config.block.urls {
-            urls.push(Value::String(url.clone()));
+        for list in &config.block.lists {
+            if !list.enabled || urls.len() >= config::BLOCK_URL_MAX {
+                continue;
+            }
+            urls.push(Value::String(list.url.clone()));
         }
         let mut allow = Vec::new();
         for name in &config.block.allow {

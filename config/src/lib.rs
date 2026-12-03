@@ -4,9 +4,12 @@
 //! accepted only when it is well formed, every required field is present, each
 //! value has the right type and lies inside its bounds, and no key is unknown.
 //! Callers apply cross-field rules, such as the log-file budget, after this
-//! check and before anything is written. A saved file is pretty-printed when
-//! that text still fits in [`UPLOAD_MAX`]. A larger pretty form is stored
-//! compact instead of being truncated, and the input limit stays 4096.
+//! check and before anything is written. A saved `CONFIG.JSN` is pretty-printed
+//! when that text still fits in [`UPLOAD_MAX`]. A larger pretty form is stored
+//! compact instead of being truncated, and the HTTP body limit stays 4096.
+//! `BLOCK.JSN` is a separate document. It is always pretty-printed, up to
+//! [`BLOCK_DOC_MAX`], because a few dozen lists do not fit in 4096 bytes.
+//! Uploading that file over HTTP is a later stage.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
@@ -81,6 +84,10 @@ pub const NTP_DEFAULT_SERVERS: &[&str] = &["0.pool.ntp.org", "1.pool.ntp.org", "
 /// Downloaded block lists. Missing `block` means off, no URLs, a 24 hour
 /// refresh, and an empty allow list. `dns.blocklist` is still the small
 /// exact-name list and is unrelated.
+///
+/// `CONFIG.JSN`'s `block.urls` stays at [`BLOCK_URL_MAX`]. The backup kernel
+/// still boots that file and rejects a longer array. `BLOCK.JSN` holds the
+/// lists the blocker actually uses.
 pub const BLOCK_URL_MAX: usize = 8;
 pub const BLOCK_URL_LEN: usize = 160;
 pub const BLOCK_ALLOW_MAX: usize = 32;
@@ -88,6 +95,17 @@ pub const BLOCK_ALLOW_LEN: usize = 253;
 pub const BLOCK_REFRESH_MIN: u64 = 3_600;
 pub const BLOCK_REFRESH_MAX: u64 = 604_800;
 pub const BLOCK_REFRESH_DEFAULT: u64 = 86_400;
+/// `BLOCK.JSN` schema. Separate from [`SCHEMA_VERSION`], which stays 1.
+pub const BLOCK_SCHEMA_VERSION: u64 = 2;
+/// Lists in `BLOCK.JSN`. Sixty-four is eight times the old URL cap: enough
+/// for a few dozen subscriptions. The millions of names stay in the
+/// downloaded files, not in this document. Same number as `blocklist::LIST_CAP`.
+pub const BLOCK_LIST_MAX: usize = 64;
+/// Operator note on one list. Empty when the list is migrated.
+pub const BLOCK_NOTE_LEN: usize = 80;
+/// Pretty `BLOCK.JSN` ceiling. A full set of 64 lists, max-length notes,
+/// and a full allow list still fits. The HTTP body stays [`UPLOAD_MAX`].
+pub const BLOCK_DOC_MAX: usize = 32 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error {
@@ -193,7 +211,8 @@ pub fn parse(text: &str) -> Result<Value, Error> {
 /// Otherwise emit a compact document if that fits. The `Err` path means
 /// neither form fits, so the caller must leave the previous file untouched.
 /// Strings are escaped without dropping characters. Object key order and
-/// array order are kept.
+/// array order are kept. `BLOCK.JSN` uses [`format_block_document`] instead,
+/// which does not fall back to the compact form.
 pub fn format_document(value: &Value) -> Result<String, Error> {
     let mut buf = DocBuf::new();
     write_value(&mut buf, value, 0, true);
@@ -213,6 +232,67 @@ pub fn format_document(value: &Value) -> Result<String, Error> {
     Err(match buf.fail {
         Fail::Value => Error::new("$", "formatted config cannot preserve a value"),
         Fail::Size | Fail::None => Error::new("$", "formatted config exceeds 4096 bytes"),
+    })
+}
+
+/// One list inside `BLOCK.JSN`. The strings are borrowed from the caller.
+pub struct BlockListIn<'a> {
+    pub url: &'a str,
+    pub note: &'a str,
+    pub enabled: bool,
+}
+
+/// `BLOCK.JSN` object. Key order is version, enabled, refresh, lists, allow.
+/// Each list is url, note, enabled. `enabled` is 0 or 1, matching the rest
+/// of the config files.
+pub fn block_value(
+    enabled: bool,
+    refresh_secs: u64,
+    lists: &[BlockListIn<'_>],
+    allow: &[&str],
+) -> Value {
+    let mut lists_out = Vec::new();
+    for list in lists {
+        lists_out.push(Value::Object(alloc::vec![
+            (String::from("url"), Value::String(list.url.to_string())),
+            (String::from("note"), Value::String(list.note.to_string())),
+            (
+                String::from("enabled"),
+                Value::Number(u64::from(list.enabled)),
+            ),
+        ]));
+    }
+    let mut allow_out = Vec::new();
+    for name in allow {
+        allow_out.push(Value::String((*name).to_string()));
+    }
+    Value::Object(alloc::vec![
+        (String::from("version"), Value::Number(BLOCK_SCHEMA_VERSION)),
+        (String::from("enabled"), Value::Number(u64::from(enabled))),
+        (String::from("refresh_secs"), Value::Number(refresh_secs)),
+        (String::from("lists"), Value::Array(lists_out)),
+        (String::from("allow"), Value::Array(allow_out)),
+    ])
+}
+
+/// Always pretty-print. A document that does not fit in [`BLOCK_DOC_MAX`]
+/// is an error. There is no compact fallback: that fallback exists so a
+/// `CONFIG.JSN` upload can stay inside the 4096-byte HTTP body.
+pub fn format_block_document(value: &Value) -> Result<String, Error> {
+    let mut buf = DocBuf::with_limit(BLOCK_DOC_MAX);
+    write_value(&mut buf, value, 0, true);
+    if buf.fail == Fail::None {
+        buf.push_str("\n");
+    }
+    if buf.fail == Fail::None {
+        return Ok(buf.out);
+    }
+    Err(match buf.fail {
+        Fail::Value => Error::new("$", "formatted block config cannot preserve a value"),
+        Fail::Size | Fail::None => Error::new(
+            "$",
+            &alloc::format!("formatted block config exceeds {BLOCK_DOC_MAX} bytes"),
+        ),
     })
 }
 
@@ -547,6 +627,75 @@ const BLOCK_FIELDS: &[Field] = &[
                 min: 8,
                 max: BLOCK_URL_LEN,
             },
+        },
+    },
+    Field {
+        name: "allow",
+        required: true,
+        kind: FieldKind::Array {
+            min: 0,
+            max: BLOCK_ALLOW_MAX,
+            of: ArrayOf::Str {
+                min: 1,
+                max: BLOCK_ALLOW_LEN,
+            },
+        },
+    },
+];
+
+const BLOCK_LIST_FIELDS: &[Field] = &[
+    Field {
+        name: "url",
+        required: true,
+        kind: FieldKind::Str {
+            min: 8,
+            max: BLOCK_URL_LEN,
+        },
+    },
+    Field {
+        name: "note",
+        required: true,
+        kind: FieldKind::Str {
+            min: 0,
+            max: BLOCK_NOTE_LEN,
+        },
+    },
+    Field {
+        name: "enabled",
+        required: true,
+        kind: FieldKind::U64 { min: 0, max: 1 },
+    },
+];
+
+const BLOCK_DOC_FIELDS: &[Field] = &[
+    Field {
+        name: "version",
+        required: true,
+        kind: FieldKind::U64 {
+            min: BLOCK_SCHEMA_VERSION,
+            max: BLOCK_SCHEMA_VERSION,
+        },
+    },
+    Field {
+        name: "enabled",
+        required: true,
+        kind: FieldKind::U64 { min: 0, max: 1 },
+    },
+    Field {
+        name: "refresh_secs",
+        required: true,
+        kind: FieldKind::U64 {
+            min: BLOCK_REFRESH_MIN,
+            max: BLOCK_REFRESH_MAX,
+        },
+    },
+    Field {
+        name: "lists",
+        required: true,
+        kind: FieldKind::Array {
+            min: 0,
+            max: BLOCK_LIST_MAX,
+            of: ArrayOf::Object(BLOCK_LIST_FIELDS),
         },
     },
     Field {
@@ -1162,6 +1311,97 @@ pub fn check_block(value: &Value) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+/// `BLOCK.JSN`: version 2, the master switch, the refresh, `lists`, and
+/// `allow`. List URLs use the same rules as `block.urls`. Notes may contain
+/// quotes, backslashes, and other characters the pretty-printer can escape.
+pub fn check_block_doc(value: &Value) -> Result<(), Error> {
+    check(value, BLOCK_DOC_FIELDS)?;
+    if let Some(items) = value.get("lists").and_then(Value::as_array) {
+        let mut seen = Vec::new();
+        for (index, item) in items.iter().enumerate() {
+            let url = item.get("url").and_then(Value::as_str).unwrap_or("");
+            if !check_block_url(url) {
+                return Err(Error::new(
+                    &alloc::format!("lists[{index}].url"),
+                    "expected http or https url",
+                ));
+            }
+            if seen.contains(&url) {
+                return Err(Error::new(
+                    &alloc::format!("lists[{index}].url"),
+                    "duplicate url",
+                ));
+            }
+            seen.push(url);
+            let note = item.get("note").and_then(Value::as_str).unwrap_or("");
+            if note.chars().any(|ch| (ch as u32) > 0xffff) {
+                return Err(Error::new(
+                    &alloc::format!("lists[{index}].note"),
+                    "unsupported character",
+                ));
+            }
+        }
+    }
+    if let Some(items) = value.get("allow").and_then(Value::as_array) {
+        for (index, item) in items.iter().enumerate() {
+            let text = item.as_str().unwrap_or("");
+            if !host_ok(text) {
+                return Err(Error::new(
+                    &alloc::format!("allow[{index}]"),
+                    "expected hostname",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Parse, check, and pretty-print a `BLOCK.JSN` document.
+pub fn accept_block(text: &str) -> Result<String, Error> {
+    if text.len() > BLOCK_DOC_MAX {
+        return Err(Error::new(
+            "$",
+            &alloc::format!("block config exceeds {BLOCK_DOC_MAX} bytes"),
+        ));
+    }
+    let value = parse(text)?;
+    check_block_doc(&value)?;
+    format_block_document(&value)
+}
+
+/// Build pretty `BLOCK.JSN` text from a `CONFIG.JSN` value.
+///
+/// `None` means the main document has no `block` key. Each legacy URL
+/// becomes a list with an empty note and `enabled` 1. The input is not
+/// modified. `CONFIG.JSN` keeps its `urls` key so the backup kernel, which
+/// rejects unknown or removed keys, can still read it.
+pub fn migrate_block_section(main: &Value) -> Option<Result<String, Error>> {
+    let block = main.get("block")?;
+    let enabled = block.get("enabled").and_then(Value::as_u64).unwrap_or(0) != 0;
+    let refresh = block
+        .get("refresh_secs")
+        .and_then(Value::as_u64)
+        .unwrap_or(BLOCK_REFRESH_DEFAULT);
+    let mut lists = Vec::new();
+    if let Some(items) = block.get("urls").and_then(Value::as_array) {
+        for item in items {
+            lists.push(BlockListIn {
+                url: item.as_str().unwrap_or(""),
+                note: "",
+                enabled: true,
+            });
+        }
+    }
+    let mut allow = Vec::new();
+    if let Some(items) = block.get("allow").and_then(Value::as_array) {
+        for item in items {
+            allow.push(item.as_str().unwrap_or(""));
+        }
+    }
+    let value = block_value(enabled, refresh, &lists, &allow);
+    Some(check_block_doc(&value).and_then(|_| format_block_document(&value)))
 }
 
 /// Host or IPv4, with an optional `:port`. The port defaults to 123.
@@ -1949,5 +2189,241 @@ mod tests {
         let bad = sample_config("").replace(r#""hdmi":0}"#, r#""hdmi":0,"hdmi_warm_native":"1"}"#);
         let err = check(&parse(&bad).unwrap(), main_fields()).unwrap_err();
         assert!(err.text().contains("hdmi_warm_native"));
+    }
+
+    fn block_main(urls: &[&str], allow: &[&str]) -> Value {
+        let mut main = parse(&sample_config("")).unwrap();
+        let url_values = urls
+            .iter()
+            .map(|url| Value::String((*url).to_string()))
+            .collect();
+        let allow_values = allow
+            .iter()
+            .map(|name| Value::String((*name).to_string()))
+            .collect();
+        if let Value::Object(items) = &mut main {
+            items.push((
+                String::from("block"),
+                Value::Object(vec![
+                    (String::from("enabled"), Value::Number(1)),
+                    (String::from("refresh_secs"), Value::Number(86_400)),
+                    (String::from("urls"), Value::Array(url_values)),
+                    (String::from("allow"), Value::Array(allow_values)),
+                ]),
+            ));
+        }
+        main
+    }
+
+    #[test]
+    fn block_section_migrates_to_v2_and_keeps_the_old_keys() {
+        let main = block_main(
+            &["https://example.com/hosts.txt", "https://example.com/b.txt"],
+            &["ads.example"],
+        );
+        let snapshot = main.clone();
+        let migrated = migrate_block_section(&main).unwrap().unwrap();
+        assert_eq!(main, snapshot);
+        let legacy = format_document(&main).unwrap();
+        assert!(accept_main(&legacy).is_ok());
+        assert!(legacy.contains("\"urls\""));
+        assert!(!legacy.contains("\"lists\""));
+        assert!(migrated.starts_with("{\n"));
+        assert!(migrated.contains("\"version\": 2"));
+        assert!(migrated.contains("\"note\": \"\""));
+        assert!(migrated.contains("\"lists\""));
+        assert!(!migrated.contains("\"urls\""));
+        let doc = parse(&migrated).unwrap();
+        let lists = doc.get("lists").and_then(Value::as_array).unwrap();
+        assert_eq!(lists.len(), 2);
+        for list in lists {
+            assert_eq!(list.get("note").and_then(Value::as_str), Some(""));
+            assert_eq!(list.get("enabled").and_then(Value::as_u64), Some(1));
+        }
+        assert_eq!(
+            doc.get("allow").and_then(Value::as_array).unwrap()[0].as_str(),
+            Some("ads.example")
+        );
+        assert_eq!(accept_block(&migrated).unwrap(), migrated);
+        assert!(migrate_block_section(&parse(&sample_config("")).unwrap()).is_none());
+    }
+
+    #[test]
+    fn block_notes_round_trip_with_escapes() {
+        let note = "say \"hi\" \\ path\n\té";
+        let value = block_value(
+            true,
+            BLOCK_REFRESH_DEFAULT,
+            &[BlockListIn {
+                url: "https://example.com/hosts.txt",
+                note,
+                enabled: false,
+            }],
+            &["ok.example"],
+        );
+        let text = format_block_document(&value).unwrap();
+        assert!(text.contains("\\\""));
+        assert!(text.contains("\\\\"));
+        assert!(text.contains("\\n"));
+        assert!(text.contains("\\t"));
+        assert!(text.contains("\\u00e9"));
+        assert_eq!(accept_block(&text).unwrap(), text);
+        let parsed = parse(&text).unwrap();
+        let got = parsed.get("lists").and_then(Value::as_array).unwrap()[0]
+            .get("note")
+            .and_then(Value::as_str)
+            .unwrap();
+        assert_eq!(got, note);
+        assert_eq!(got.len(), note.len());
+        assert_eq!(
+            parsed.get("lists").and_then(Value::as_array).unwrap()[0]
+                .get("enabled")
+                .and_then(Value::as_u64),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn block_doc_limits_and_pretty_form_past_the_http_body() {
+        assert!(accept_block(
+            r#"{"version":1,"enabled":1,"refresh_secs":86400,"lists":[],"allow":[]}"#
+        )
+        .is_err());
+        assert!(accept_block(
+            r#"{"version":2,"enabled":1,"refresh_secs":86400,"lists":[],"allow":[],"extra":1}"#
+        )
+        .unwrap_err()
+        .message
+        .contains("unknown"));
+        let too_long = "n".repeat(BLOCK_NOTE_LEN + 1);
+        let note_value = block_value(
+            true,
+            BLOCK_REFRESH_DEFAULT,
+            &[BlockListIn {
+                url: "https://example.com/a",
+                note: &too_long,
+                enabled: true,
+            }],
+            &[],
+        );
+        assert!(check_block_doc(&note_value)
+            .unwrap_err()
+            .text()
+            .contains("note"));
+        let bad_url = block_value(
+            true,
+            BLOCK_REFRESH_DEFAULT,
+            &[BlockListIn {
+                url: "ftp://example.com/a",
+                note: "",
+                enabled: true,
+            }],
+            &[],
+        );
+        assert!(check_block_doc(&bad_url)
+            .unwrap_err()
+            .message
+            .contains("url"));
+        let dup_urls = [
+            String::from("https://example.com/a"),
+            String::from("https://example.com/a"),
+        ];
+        let dup = block_value(
+            true,
+            BLOCK_REFRESH_DEFAULT,
+            &[
+                BlockListIn {
+                    url: &dup_urls[0],
+                    note: "",
+                    enabled: true,
+                },
+                BlockListIn {
+                    url: &dup_urls[1],
+                    note: "",
+                    enabled: true,
+                },
+            ],
+            &[],
+        );
+        assert!(check_block_doc(&dup)
+            .unwrap_err()
+            .message
+            .contains("duplicate"));
+        let extra: Vec<String> = (0..=BLOCK_LIST_MAX)
+            .map(|index| alloc::format!("https://example.com/{index}"))
+            .collect();
+        let extra_in: Vec<BlockListIn> = extra
+            .iter()
+            .map(|url| BlockListIn {
+                url,
+                note: "",
+                enabled: true,
+            })
+            .collect();
+        assert!(
+            check_block_doc(&block_value(true, BLOCK_REFRESH_DEFAULT, &extra_in, &[])).is_err()
+        );
+        let high = "\u{10000}";
+        let high_value = block_value(
+            true,
+            BLOCK_REFRESH_DEFAULT,
+            &[BlockListIn {
+                url: "https://example.com/a",
+                note: high,
+                enabled: true,
+            }],
+            &[],
+        );
+        assert!(check_block_doc(&high_value)
+            .unwrap_err()
+            .message
+            .contains("character"));
+
+        let owned: Vec<(String, String)> = (0..BLOCK_LIST_MAX)
+            .map(|index| {
+                let mut url = alloc::format!("https://example.com/{index}/");
+                while url.len() < BLOCK_URL_LEN {
+                    url.push('a');
+                }
+                url.truncate(BLOCK_URL_LEN);
+                (url, "n".repeat(BLOCK_NOTE_LEN))
+            })
+            .collect();
+        let inputs: Vec<BlockListIn> = owned
+            .iter()
+            .map(|(url, note)| BlockListIn {
+                url,
+                note,
+                enabled: true,
+            })
+            .collect();
+        let full =
+            format_block_document(&block_value(true, BLOCK_REFRESH_DEFAULT, &inputs, &[])).unwrap();
+        assert!(full.len() > UPLOAD_MAX, "len {}", full.len());
+        assert!(full.len() > 10 * 1024, "len {}", full.len());
+        assert!(full.len() <= 20 * 1024, "len {}", full.len());
+        assert!(full.len() <= BLOCK_DOC_MAX, "len {}", full.len());
+        assert!(full.lines().count() > 10);
+        assert_eq!(accept_block(&full).unwrap(), full);
+
+        let mut labels = Vec::new();
+        labels.push("a".repeat(63));
+        labels.push("a".repeat(63));
+        labels.push("a".repeat(63));
+        labels.push("a".repeat(61));
+        let host = labels.join(".");
+        assert_eq!(host.len(), 253);
+        let allow: Vec<&str> = (0..BLOCK_ALLOW_MAX).map(|_| host.as_str()).collect();
+        let with_allow =
+            format_block_document(&block_value(true, BLOCK_REFRESH_DEFAULT, &inputs, &allow))
+                .unwrap();
+        assert!(with_allow.len() > full.len());
+        assert!(
+            with_allow.len() <= BLOCK_DOC_MAX,
+            "len {}",
+            with_allow.len()
+        );
+        assert!(with_allow.contains('\n'));
+        assert_eq!(accept_block(&with_allow).unwrap(), with_allow);
     }
 }
