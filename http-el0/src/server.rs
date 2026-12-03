@@ -6,7 +6,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
-use http_server::{parse_basic_auth, HttpMethod, HttpRequest, HttpResponse, ParseError};
+use http_server::{parse_basic_auth, HttpMethod, HttpRequest, HttpResponse};
 
 #[path = "firmware.rs"]
 mod firmware;
@@ -101,22 +101,89 @@ fn handoff(conn: u32) -> bool {
     false
 }
 
+/// Headers stay inside this until `Authorization` has been checked.
+/// A caller that is not logged in cannot make a worker hold a large body.
+const HEADER_LIMIT: usize = 4096;
+
 fn serve(conn: i64) {
     let mut buf: Vec<u8> = Vec::new();
-    loop {
-        // Firmware chunks are 16 KiB. Restoring BLOCK.JSN needs more.
-        // Every other body stays at 4096. `ready` enforces that once the
-        // path is known.
-        if buf.len() >= recv_limit(&buf) {
-            send_response(conn, &oversize_response(&buf));
+    let header_len = loop {
+        if let Some(mark) = header_mark(&buf) {
+            break mark + 4;
+        }
+        if buf.len() >= HEADER_LIMIT {
+            send_response(conn, &HttpResponse::new(400, "Bad Request"));
             return;
         }
+        let room = HEADER_LIMIT - buf.len();
         let mut tmp = [0u8; 512];
+        let take = room.min(tmp.len());
+        let n = recv_some(conn, &mut tmp[..take]);
+        if n <= 0 {
+            return;
+        }
+        buf.extend_from_slice(&tmp[..n as usize]);
+    };
+    // Parse the header block only. The body is not copied yet.
+    let Ok(mut request) = HttpRequest::parse(&buf[..header_len]) else {
+        send_response(conn, &HttpResponse::new(400, "Bad Request"));
+        return;
+    };
+    if !check_auth(&request) {
+        send_response(conn, &HttpResponse::unauthorized());
+        return;
+    }
+    let (path, _) = http_server::split_target(&request.path);
+    let max = body_max(&request, path);
+    let already = buf.len().saturating_sub(header_len);
+    let body = if let Some(length) = content_length(&request) {
+        if length > max {
+            send_response(conn, &oversize_response(path));
+            return;
+        }
+        // One buffer, sized from Content-Length. No geometric doubling
+        // and no second copy of the body inside the parser.
+        let mut body = Vec::new();
+        body.reserve_exact(length);
+        let take = already.min(length);
+        body.extend_from_slice(&buf[header_len..header_len + take]);
+        drop(buf);
+        while body.len() < length {
+            let mut tmp = [0u8; 512];
+            let room = (length - body.len()).min(tmp.len());
+            let n = recv_some(conn, &mut tmp[..room]);
+            if n <= 0 {
+                return;
+            }
+            body.extend_from_slice(&tmp[..n as usize]);
+        }
+        body
+    } else {
+        buf[header_len..].to_vec()
+    };
+    request.body = body;
+    if let Some(name) = log_download(&request) {
+        send_log_file(conn, name);
+        return;
+    }
+    let response = handle(&request);
+    send_response(conn, &response);
+}
+
+fn header_mark(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|mark| mark == b"\r\n\r\n")
+}
+
+fn recv_some(conn: i64, dst: &mut [u8]) -> i64 {
+    if dst.is_empty() {
+        return 0;
+    }
+    loop {
         let n = sys(
             TCP_RECV,
             conn as u64,
-            tmp.as_mut_ptr() as u64,
-            tmp.len() as u64,
+            dst.as_mut_ptr() as u64,
+            dst.len() as u64,
             0,
             0,
             0,
@@ -125,61 +192,7 @@ fn serve(conn: i64) {
             yield_now();
             continue;
         }
-        if n <= 0 {
-            return;
-        }
-        buf.extend_from_slice(&tmp[..n as usize]);
-        match ready(&buf) {
-            Ready::Wait => continue,
-            Ready::Bad => {
-                send_response(conn, &HttpResponse::new(400, "Bad Request"));
-                return;
-            }
-            Ready::Oversize => {
-                send_response(conn, &oversize_response(&buf));
-                return;
-            }
-            Ready::Request(request) => {
-                if let Some(name) = log_download(&request) {
-                    if !check_auth(&request) {
-                        send_response(conn, &HttpResponse::unauthorized());
-                        return;
-                    }
-                    send_log_file(conn, name);
-                    return;
-                }
-                let response = handle(&request);
-                send_response(conn, &response);
-                return;
-            }
-        }
-    }
-}
-
-enum Ready {
-    Wait,
-    Bad,
-    Oversize,
-    Request(HttpRequest),
-}
-
-fn ready(buf: &[u8]) -> Ready {
-    match HttpRequest::parse(buf) {
-        Err(ParseError::Incomplete) => Ready::Wait,
-        Err(_) => Ready::Bad,
-        Ok(request) => {
-            if let Some(length) = content_length(&request) {
-                let (path, _) = http_server::split_target(&request.path);
-                let max = body_max(path);
-                if length > max || request.body.len() > max {
-                    return Ready::Oversize;
-                }
-                if request.body.len() < length {
-                    return Ready::Wait;
-                }
-            }
-            Ready::Request(request)
-        }
+        return n;
     }
 }
 
@@ -189,40 +202,33 @@ fn content_length(request: &HttpRequest) -> Option<usize> {
         .and_then(|value| value.parse().ok())
 }
 
-fn body_max(path: &str) -> usize {
+/// Body ceiling after the caller is logged in.
+///
+/// A raw `BLOCK.JSN` upload is [`config::BLOCK_DOC_MAX`]. The larger
+/// allowance is only for a percent-encoded form, which is what the
+/// paste box submits.
+fn body_max(request: &HttpRequest, path: &str) -> usize {
     if path == "/firmware/chunk" {
         16 * 1024
     } else if path == "/config/file/block" {
-        // A pasted document is percent-encoded. The decoded file still
-        // has to fit in BLOCK_DOC_MAX; `accept_block` checks that.
-        config::BLOCK_DOC_MAX * 3 + 256
+        let form = request.get_header("Content-Type").is_some_and(|value| {
+            value
+                .to_ascii_lowercase()
+                .contains("application/x-www-form-urlencoded")
+        });
+        if form {
+            config::BLOCK_DOC_MAX * 3 + 256
+        } else {
+            config::BLOCK_DOC_MAX
+        }
     } else {
         4096
     }
 }
 
-fn header_path(buf: &[u8]) -> Option<&str> {
-    let pos = buf.windows(4).position(|mark| mark == b"\r\n\r\n")?;
-    let header = core::str::from_utf8(&buf[..pos]).ok()?;
-    let target = header.lines().next()?.split_whitespace().nth(1)?;
-    Some(target.split('?').next().unwrap_or(target))
-}
-
-fn recv_limit(buf: &[u8]) -> usize {
-    let Some(path) = header_path(buf) else {
-        return 8 * 1024;
-    };
-    let headers = buf
-        .windows(4)
-        .position(|mark| mark == b"\r\n\r\n")
-        .unwrap_or(0)
-        + 4;
-    headers + body_max(path)
-}
-
-fn oversize_response(buf: &[u8]) -> HttpResponse {
+fn oversize_response(path: &str) -> HttpResponse {
     let mut response = HttpResponse::new(400, "Bad Request");
-    if header_path(buf) == Some("/config/file/block") {
+    if path == "/config/file/block" {
         response.set_body(b"block config exceeds 32768 bytes");
     } else {
         response.set_body(b"upload exceeds 4096 bytes");

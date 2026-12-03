@@ -5054,6 +5054,65 @@ else
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
 
+# A logged-out client must not make the HTTP task hold a large body.
+# About 40 KiB is past the old 4096-byte cap and under the JSON ceiling.
+if python3 - "$HTTP_HOST_PORT" <<'PY'
+import base64, socket, sys, threading, urllib.request
+port = int(sys.argv[1])
+body = b"{" + b"x" * 40958 + b"}"
+assert len(body) == 40 * 1024
+header = (
+    "POST /config/file/block HTTP/1.1\r\n"
+    "Host: 127.0.0.1\r\n"
+    "Content-Type: application/json\r\n"
+    "Content-Length: %d\r\n"
+    "Connection: close\r\n\r\n" % len(body)
+).encode()
+sock = socket.create_connection(("127.0.0.1", port), 5)
+sock.settimeout(5)
+got = []
+
+def read_reply():
+    try:
+        while True:
+            chunk = sock.recv(512)
+            if not chunk:
+                break
+            got.append(chunk)
+            if b"\r\n" in b"".join(got):
+                break
+    except OSError:
+        pass
+
+reader = threading.Thread(target=read_reply)
+reader.start()
+try:
+    sock.sendall(header + body)
+except OSError:
+    pass
+reader.join(5)
+data = b"".join(got)
+line = data.split(b"\r\n", 1)[0]
+sock.close()
+if line != b"HTTP/1.1 401 Unauthorized":
+    print("unauth large", line, data[:80])
+    sys.exit(1)
+req = urllib.request.Request("http://127.0.0.1:%d/json/status" % port)
+token = base64.b64encode(b"admin:admin").decode()
+req.add_header("Authorization", "Basic " + token)
+got = urllib.request.urlopen(req, timeout=10).read()
+if b'"status"' not in got:
+    print("still serving", got[:120])
+    sys.exit(1)
+PY
+then
+    echo "✓ unauthenticated 40 KiB BLOCK.JSN upload is 401 and the server still answers"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    echo "✗ unauthenticated large BLOCK.JSN upload was buffered or the server stalled"
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
+
 kill $BLOCK_UI_PID 2>/dev/null || true
 wait $BLOCK_UI_PID 2>/dev/null || true
 
@@ -5584,6 +5643,7 @@ curl -s -u admin:admin --max-time 10 "http://127.0.0.1:${HTTP_HOST_PORT}/config/
 curl -s -u admin:admin --max-time 10 "http://127.0.0.1:${HTTP_HOST_PORT}/config/file/block" > /tmp/blockmiss-block.json 2>/dev/null || true
 kill $BLOCKMISS_PID 2>/dev/null || true
 wait $BLOCKMISS_PID 2>/dev/null || true
+rm -f /tmp/blockmiss-old-out.txt
 mcopy -i qemu/blockmiss-disk.img@@${BLOCKMISS_OFF} ::BLK.OLD /tmp/blockmiss-old-out.txt 2>/dev/null || true
 if [ "$BLOCKMISS_OK" -eq 1 ] && python3 - <<'PY'
 import json, pathlib, sys
