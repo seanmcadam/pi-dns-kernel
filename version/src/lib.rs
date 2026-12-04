@@ -1,19 +1,21 @@
 //! Release string for this tree.
 //!
-//! Major stays 0 and minor is 4. The patch number is the pull request that
-//! introduced the build (`0.4.<pr>`). Bump it in this file when opening a
-//! pull request. The kernel banner, the telnet log, `/status`, and the
+//! Major stays 0 and minor is 4. The patch equals the pull request number
+//! within the current minor (`0.4.<pr>`). Bump it in this file when opening
+//! a pull request. When the minor or major is next changed, the displayed
+//! patch starts at 0 and then increases by one for each later pull request
+//! in that line. The kernel banner, the telnet log, `/status`, and the
 //! firmware page all read [`VERSION`].
 
 #![cfg_attr(not(test), no_std)]
 
 macro_rules! release {
     () => {
-        "0.4.39"
+        "0.4.40"
     };
 }
 
-/// `0.4.<pull request>`. Bump the literal in `release` when opening a PR.
+/// `0.4.<pull request>` within the current minor. Bump the literal in `release` when opening a PR.
 pub const VERSION: &str = release!();
 
 /// One boot line. The UART, HDMI console, and telnet preface print this.
@@ -43,11 +45,11 @@ mod tests {
 
     #[test]
     fn release_names_the_pull_request() {
-        assert_eq!(VERSION, "0.4.39");
-        assert_eq!(VERSION_LINE, "version 0.4.39");
+        assert_eq!(VERSION, "0.4.40");
+        assert_eq!(VERSION_LINE, "version 0.4.40");
         assert!(VERSION.starts_with("0.4."));
         let patch: u32 = VERSION[4..].parse().expect("patch");
-        assert_eq!(patch, 39);
+        assert_eq!(patch, 40);
         assert!(BOOT_ID_STR.ends_with(VERSION));
         assert!(BOOT_ID.starts_with(BOOT_ID_STR.as_bytes()));
         assert_eq!(BOOT_ID[BOOT_ID_STR.len()], 0);

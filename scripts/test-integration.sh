@@ -370,7 +370,7 @@ if grep -q "DNS Server ready" qemu/boot-output.txt && \
    grep -q "MMU and caches enabled" qemu/boot-output.txt && \
    grep -q "Entered at EL1" qemu/boot-output.txt && \
    grep -q "Running at EL1" qemu/boot-output.txt && \
-   grep -q "version 0.4.39" qemu/boot-output.txt && \
+   grep -q "version 0.4.40" qemu/boot-output.txt && \
    grep -q "boot unknown" qemu/boot-output.txt; then
     echo "✓ Kernel booted successfully"
     TESTS_PASSED=$((TESTS_PASSED + 1))
@@ -484,7 +484,7 @@ echo "Test 5: HTTP GET /status"
 if command -v curl &> /dev/null; then
     if timeout 5 curl -s -u admin:admin http://127.0.0.1:${HTTP_HOST_PORT}/status > qemu/http-status.txt 2>&1; then
         RESULT=$(cat qemu/http-status.txt)
-        if echo "$RESULT" | grep -q '"status":"running"' && echo "$RESULT" | grep -q '"version":"0.4.39"'; then
+        if echo "$RESULT" | grep -q '"status":"running"' && echo "$RESULT" | grep -q '"version":"0.4.40"'; then
             echo "✓ HTTP request successful, server is running"
             TESTS_PASSED=$((TESTS_PASSED + 1))
         else
@@ -525,7 +525,7 @@ need = (
     "board", "board_revision", "board_source",
     "time_synced", "utc", "last_sync", "ntp_server", "offset_ms", "stratum",
     "heap_used", "heap_peak", "heap_size",
-    "block_state", "block_domains", "block_queries", "block_used", "block_size", "block_urls",
+    "block_state", "block_stage", "block_percent", "block_domains", "block_queries", "block_used", "block_size", "block_urls",
 )
 counts = ("nic_irqs", "rx_packets", "tx_packets", "net_busy_ms", "net_idle_ms")
 extra = (
@@ -603,6 +603,21 @@ for doc in (a, b):
     if doc["block_state"] not in ("up", "down", "loading") or not isinstance(doc["block_urls"], list):
         print("block", doc["block_state"], doc.get("block_urls"))
         sys.exit(1)
+    stages = ("read", "heapify", "extract", "dedup", "sealed")
+    if doc["block_stage"] not in ("",) + stages:
+        print("block stage", doc["block_stage"])
+        sys.exit(1)
+    pct = doc["block_percent"]
+    if not isinstance(pct, int) or isinstance(pct, bool) or pct < 0 or pct > 100:
+        print("block percent", pct)
+        sys.exit(1)
+    if doc["block_state"] == "loading":
+        if doc["block_stage"] not in stages:
+            print("loading stage", doc["block_state"], doc["block_stage"], pct)
+            sys.exit(1)
+    elif doc["block_stage"] != "" or pct != 0:
+        print("stale stage", doc["block_state"], doc["block_stage"], pct)
+        sys.exit(1)
     for key in ("block_domains", "block_queries", "block_used", "block_size"):
         if not isinstance(doc[key], int) or isinstance(doc[key], bool) or doc[key] < 0:
             print("block", key, doc[key])
@@ -655,13 +670,16 @@ if 'text("upstreams"' in html or "[object Object]" in html:
 if "JSON.stringify(d, null, 2)" not in html or '<pre id="status_json">' not in html:
     print("status json is not indented")
     sys.exit(1)
+if "block_stage" not in html or "block_percent" not in html or 'state === "loading"' not in html:
+    print("status page missing block progress")
+    sys.exit(1)
 if html.lstrip().startswith("{"):
     print("html was json")
     sys.exit(1)
 if forced.get("status") != "running" or plain.get("status") != "running":
     print("json", forced.get("status"), plain.get("status"))
     sys.exit(1)
-if forced.get("version") != plain.get("version") or "0.4.39" not in html:
+if forced.get("version") != plain.get("version") or "0.4.40" not in html:
     print("version", forced.get("version"), plain.get("version"))
     sys.exit(1)
 if "<pre>" not in dns_page or "&quot;upstreams&quot;: [" not in dns_page:
@@ -3094,12 +3112,12 @@ def uptime():
     return json.loads(page)
 
 status, home, _ = req("GET", "/")
-if status != 200 or b'href="/firmware"' not in home or b"0.4.39" not in home:
+if status != 200 or b'href="/firmware"' not in home or b"0.4.40" not in home:
     fail("home missing firmware link %s" % home[:300])
 status, page, _ = req("GET", "/firmware")
 if status != 200 or b"Firmware update" not in page or b"FWTEST.BIN" not in page:
     fail("firmware page %s %s" % (status, page[:300]))
-if b"tryboot flag: no" not in page or b"confirm('Reboot this machine?')" not in page or b"0.4.39" not in page or b"Promote" not in page or b"Rollback" not in page:
+if b"tryboot flag: no" not in page or b"confirm('Reboot this machine?')" not in page or b"0.4.40" not in page or b"Promote" not in page or b"Rollback" not in page:
     fail("firmware page flags %s" % page[:400])
 status, _, _ = req("GET", "/firmware", auth=False)
 if status != 401:
@@ -3115,7 +3133,7 @@ doc = uptime()
 for key in ("version", "fw_staged", "fw_bytes", "fw_backup", "fw_tryboot", "fw_tryboot_hw", "fw_tryboot_file", "fw_temp", "fw_sha256", "fw_result", "fw_phase", "fw_progress", "fw_total", "fw_booted", "fw_boot_sha256", "fw_bak"):
     if key not in doc:
         fail("status missing %s" % key)
-if doc["fw_backup"] != 1 or doc["fw_tryboot_hw"] != 0 or doc["fw_tryboot"] != 0 or doc["fw_tryboot_file"] != 0 or doc["fw_staged"] != 0 or doc["version"] != "0.4.39" or doc["fw_booted"] != "unknown":
+if doc["fw_backup"] != 1 or doc["fw_tryboot_hw"] != 0 or doc["fw_tryboot"] != 0 or doc["fw_tryboot_file"] != 0 or doc["fw_staged"] != 0 or doc["version"] != "0.4.40" or doc["fw_booted"] != "unknown":
     fail("initial firmware status %s" % doc)
 if doc.get("fs_mounted") != 1 or doc.get("sd_state") != "virtio" or doc.get("sd_blocks", 0) < 1 or doc.get("sd_error") != "" or doc.get("sd_mode") != "none" or doc.get("sd_clock_hz") != 0:
     fail("sd status %s" % {k: doc.get(k) for k in ("sd_state", "sd_error", "sd_blocks", "fs_mounted", "sd_mode", "sd_clock_hz")})
@@ -3362,12 +3380,12 @@ while time.time() < deadline:
         serial = open(serial_path, "rb").read()
         if b"power: reboot" not in serial or b"power: psci reset" not in serial:
             fail("firmware reboot did not log the reset")
-        if doc.get("fw_booted") != "unknown" or doc.get("fw_result") == "reboot requested" or doc.get("version") != "0.4.39":
+        if doc.get("fw_booted") != "unknown" or doc.get("fw_result") == "reboot requested" or doc.get("version") != "0.4.40":
             fail("boot report %s" % {k: doc.get(k) for k in ("fw_booted", "fw_result", "version")})
         if doc.get("fw_result") != "normal boot":
             fail("stale reboot result %s" % doc.get("fw_result"))
         serial_now = open(serial_path, "rb").read()
-        if b"version 0.4.39" not in serial_now or b"boot unknown" not in serial_now:
+        if b"version 0.4.40" not in serial_now or b"boot unknown" not in serial_now:
             fail("boot log missing version")
         print("reboot", before, doc["uptime"], "banners", old_n, new_n)
         break
@@ -5234,6 +5252,38 @@ if echo "$BLOCK_PAGE" | grep -q "DNS Blocking" && echo "$BLOCK_PAGE" | grep -q "
         TESTS_PASSED=$((TESTS_PASSED + 1))
     else
         echo "✗ /block missing state field"
+        TESTS_FAILED=$((TESTS_FAILED + 1))
+    fi
+
+    if python3 -c '
+import re, sys
+page = sys.stdin.read()
+match = re.search(r"State:</b> ([^<]+)", page)
+if not match:
+    sys.exit(1)
+label = match.group(1).strip()
+if label in ("up", "down"):
+    sys.exit(0)
+parts = label.split()
+stages = {"read", "heapify", "extract", "dedup", "sealed"}
+if len(parts) != 3 or parts[0] != "loading" or parts[1] not in stages or not parts[2].endswith("%"):
+    sys.exit(1)
+pct = parts[2][:-1]
+sys.exit(0 if pct.isdigit() and 0 <= int(pct) <= 100 else 1)
+' <<<"$BLOCK_PAGE"; then
+        echo "✓ /block names a rebuild stage only while loading"
+        TESTS_PASSED=$((TESTS_PASSED + 1))
+    else
+        echo "✗ /block state label: $(printf '%s' "$BLOCK_PAGE" | grep -o 'State:</b> [^<]*' | head -1)"
+        TESTS_FAILED=$((TESTS_FAILED + 1))
+    fi
+
+    BLOCK_DOC=$(curl -s -u admin:admin --max-time 10 "http://127.0.0.1:${HTTP_HOST_PORT}/blocklist" 2>/dev/null || echo "")
+    if printf '%s' "$BLOCK_DOC" | grep -q '"block_state"' && printf '%s' "$BLOCK_DOC" | grep -q '"block_stage"' && printf '%s' "$BLOCK_DOC" | grep -q '"block_percent"'; then
+        echo "✓ /blocklist publishes stage and percent"
+        TESTS_PASSED=$((TESTS_PASSED + 1))
+    else
+        echo "✗ /blocklist missing rebuild progress: $BLOCK_DOC"
         TESTS_FAILED=$((TESTS_FAILED + 1))
     fi
     

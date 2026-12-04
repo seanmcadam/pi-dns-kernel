@@ -702,6 +702,96 @@ pub fn live_contains(region: &[u8], hash: u64) -> bool {
     fail_open(before, after, hit)
 }
 
+/// No rebuild is in progress. Status clears this when the state is not loading.
+pub const STAGE_NONE: u8 = 0;
+/// Names are being copied from complete cache files into the inactive half.
+pub const STAGE_READ: u8 = 1;
+/// Heap construction. The seal cursor counts down from half the names.
+pub const STAGE_HEAPIFY: u8 = 2;
+/// Heap extraction. The seal cursor counts down toward 1.
+pub const STAGE_EXTRACT: u8 = 3;
+/// Duplicate removal. The seal cursor walks forward through the names.
+pub const STAGE_DEDUP: u8 = 4;
+/// The inactive half is sorted and deduplicated. Publish follows.
+pub const STAGE_SEALED: u8 = 5;
+
+/// Stable spelling of a [`STAGE_NONE`] code or a rebuild stage.
+///
+/// Empty when `stage` is not one of those stages. The status document and
+/// the block page use these words as-is.
+pub fn rebuild_stage_name(stage: u8) -> &'static str {
+    match stage {
+        STAGE_READ => "read",
+        STAGE_HEAPIFY => "heapify",
+        STAGE_EXTRACT => "extract",
+        STAGE_DEDUP => "dedup",
+        STAGE_SEALED => "sealed",
+        _ => "",
+    }
+}
+
+/// Percent of the current stage on an open half, plus the stage code.
+///
+/// `expected` is the sidecar entry total for the read stage. Each stage has
+/// its own denominator: reading the card and sorting memory do not share
+/// one percentage. The result is an integer 0..=100. A half that is not
+/// open reports [`STAGE_NONE`], so a published generation is not described
+/// as a new read.
+///
+/// Read is names appended divided by `expected` (0 when `expected` is 0).
+/// Heapify is steps from `n/2` down to the cursor, over `n/2`. Extract is
+/// steps from `n` down to the cursor, over `n - 1`. Dedup is steps from 1
+/// up to the cursor, over `n - 1`. Sealed is 100.
+pub fn live_rebuild_progress(half: &[u8], expected: u64) -> (u8, u8) {
+    let gen = live_generation(half);
+    if gen == 0 || gen.is_multiple_of(2) {
+        return (STAGE_NONE, 0);
+    }
+    let aux = load_u64(half, 24);
+    let phase = phase_of(aux);
+    let cursor = cursor_of(aux);
+    let stored = load_u64(half, 16);
+    match phase {
+        PHASE_APPEND => (STAGE_READ, stage_percent(stored, expected)),
+        PHASE_HEAPIFY => {
+            let Ok(n) = u32::try_from(stored) else {
+                return (STAGE_NONE, 0);
+            };
+            let start = n / 2;
+            let done = u64::from(start.saturating_sub(cursor));
+            (STAGE_HEAPIFY, stage_percent(done, u64::from(start)))
+        }
+        PHASE_EXTRACT => {
+            let Ok(n) = u32::try_from(stored) else {
+                return (STAGE_NONE, 0);
+            };
+            let done = u64::from(n.saturating_sub(cursor));
+            let total = u64::from(n.saturating_sub(1));
+            (STAGE_EXTRACT, stage_percent(done, total))
+        }
+        PHASE_DEDUP => {
+            let n = (stored >> 32) as u32;
+            let done = u64::from(cursor.saturating_sub(1));
+            let total = u64::from(n.saturating_sub(1));
+            (STAGE_DEDUP, stage_percent(done, total))
+        }
+        PHASE_SEALED => (STAGE_SEALED, 100),
+        _ => (STAGE_NONE, 0),
+    }
+}
+
+fn stage_percent(done: u64, total: u64) -> u8 {
+    if total == 0 {
+        return 0;
+    }
+    let pct = done.saturating_mul(100) / total;
+    if pct > 100 {
+        100
+    } else {
+        pct as u8
+    }
+}
+
 /// Distinct names in the published half. Zero when that half is unpublished.
 pub fn live_count(region: &[u8]) -> u64 {
     let active = load_active(region);
@@ -1787,5 +1877,112 @@ example.com
         let left_end = left.0 + left.1;
         let right_end = right.0 + right.1;
         left_end <= right.0 || right_end <= left.0
+    }
+
+    #[test]
+    fn rebuild_stage_names_are_stable() {
+        assert_eq!(rebuild_stage_name(STAGE_NONE), "");
+        assert_eq!(rebuild_stage_name(STAGE_READ), "read");
+        assert_eq!(rebuild_stage_name(STAGE_HEAPIFY), "heapify");
+        assert_eq!(rebuild_stage_name(STAGE_EXTRACT), "extract");
+        assert_eq!(rebuild_stage_name(STAGE_DEDUP), "dedup");
+        assert_eq!(rebuild_stage_name(STAGE_SEALED), "sealed");
+        assert_eq!(rebuild_stage_name(9), "");
+        assert_eq!(STAGE_READ, 1);
+        assert_eq!(STAGE_HEAPIFY, 2);
+        assert_eq!(STAGE_EXTRACT, 3);
+        assert_eq!(STAGE_DEDUP, 4);
+        assert_eq!(STAGE_SEALED, 5);
+    }
+
+    #[test]
+    fn rebuild_progress_follows_one_seal_step() {
+        let bytes = LIVE_HEAD + (HALF_HEAD + 8 * ENTRY_BYTES) * 2;
+        let (mut buf, offset) = aligned(bytes);
+        let region = &mut buf[offset..offset + bytes];
+        let index = live_inactive(region);
+        let half = live_half_mut(region, index).unwrap();
+        assert!(live_open(half));
+        assert_eq!(live_rebuild_progress(half, 4), (STAGE_READ, 0));
+        assert!(live_append(half, 10));
+        assert_eq!(live_rebuild_progress(half, 4), (STAGE_READ, 25));
+        assert!(live_append(half, 20));
+        assert_eq!(live_rebuild_progress(half, 4), (STAGE_READ, 50));
+        assert!(live_append(half, 30));
+        assert!(live_append(half, 40));
+        assert_eq!(live_rebuild_progress(half, 4), (STAGE_READ, 100));
+        assert_eq!(live_rebuild_progress(half, 0), (STAGE_READ, 0));
+        assert_eq!(live_rebuild_progress(half, 3), (STAGE_READ, 100));
+
+        // Four names: heapify starts at 2, extract walks 4 down to 1, dedup
+        // walks 1 up to 4. One seal op is one cursor step.
+        assert!(!live_seal(half, 1));
+        assert_eq!(live_rebuild_progress(half, 4), (STAGE_HEAPIFY, 50));
+        assert!(!live_seal(half, 1));
+        assert_eq!(live_rebuild_progress(half, 4), (STAGE_EXTRACT, 0));
+        assert!(!live_seal(half, 1));
+        assert_eq!(live_rebuild_progress(half, 4), (STAGE_EXTRACT, 33));
+        assert!(!live_seal(half, 1));
+        assert_eq!(live_rebuild_progress(half, 4), (STAGE_EXTRACT, 66));
+        assert!(!live_seal(half, 1));
+        assert_eq!(live_rebuild_progress(half, 4), (STAGE_DEDUP, 0));
+        assert!(!live_seal(half, 1));
+        assert_eq!(live_rebuild_progress(half, 4), (STAGE_DEDUP, 33));
+        assert!(!live_seal(half, 1));
+        assert_eq!(live_rebuild_progress(half, 4), (STAGE_DEDUP, 66));
+        assert!(live_seal(half, 1));
+        assert_eq!(live_rebuild_progress(half, 4), (STAGE_SEALED, 100));
+        live_publish(half);
+        assert_eq!(live_rebuild_progress(half, 4), (STAGE_NONE, 0));
+    }
+
+    #[test]
+    fn rebuild_progress_does_not_go_backwards_inside_a_stage() {
+        for names in [0usize, 1, 2, 3, 17] {
+            let slots = names.max(1) + 4;
+            let bytes = LIVE_HEAD + (HALF_HEAD + slots * ENTRY_BYTES) * 2;
+            let (mut buf, offset) = aligned(bytes);
+            let region = &mut buf[offset..offset + bytes];
+            let index = live_inactive(region);
+            let half = live_half_mut(region, index).unwrap();
+            assert!(live_open(half));
+            let mut i = 0;
+            while i < names {
+                let hash = if i % 5 == 0 { 7 } else { (i as u64) + 1 };
+                assert!(live_append(half, hash));
+                i += 1;
+            }
+            let expected = names as u64;
+            let (stage, pct) = live_rebuild_progress(half, expected);
+            assert_eq!(stage, STAGE_READ);
+            if names == 0 {
+                assert_eq!(pct, 0);
+            } else {
+                assert_eq!(pct, 100);
+            }
+            let mut last_stage = stage;
+            let mut last_pct = pct;
+            let mut guard = 0;
+            loop {
+                let done = live_seal(half, 2);
+                let (stage, pct) = live_rebuild_progress(half, expected);
+                assert!(pct <= 100);
+                assert!(stage >= last_stage);
+                if stage == last_stage {
+                    assert!(pct >= last_pct);
+                }
+                last_stage = stage;
+                last_pct = pct;
+                if done {
+                    assert_eq!(stage, STAGE_SEALED);
+                    assert_eq!(pct, 100);
+                    break;
+                }
+                guard += 1;
+                assert!(guard < 100_000, "seal did not finish");
+            }
+            live_publish(half);
+            assert_eq!(live_rebuild_progress(half, expected), (STAGE_NONE, 0));
+        }
     }
 }

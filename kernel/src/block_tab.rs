@@ -5,7 +5,7 @@
 //! If the blocker is not running, or that half is unpublished, the answer
 //! is "not blocked" and DNS keeps going.
 
-use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU64, AtomicU8, Ordering};
 
 use blocklist::{self, URL_MAX};
 use spin::Mutex;
@@ -26,6 +26,11 @@ static DROP_TICK: AtomicU64 = AtomicU64::new(0);
 static SCRUB_TICK: AtomicU64 = AtomicU64::new(0);
 static BLOCKED: AtomicU64 = AtomicU64::new(0);
 static STATE: AtomicU8 = AtomicU8::new(0);
+/// Sidecar entry total for the read stage. Zero until the blocker sums it.
+static EXPECT: AtomicU64 = AtomicU64::new(0);
+/// Stage code in the low byte, percent in the high byte. One store so a
+/// status read cannot pair a new stage with the previous percent.
+static PROGRESS: AtomicU16 = AtomicU16::new(0);
 static ALLOW_N: AtomicU8 = AtomicU8::new(0);
 static ALLOW: Mutex<[[u8; ALLOW_LEN]; 32]> = Mutex::new([[0; ALLOW_LEN]; 32]);
 static ALLOW_L: Mutex<[u8; 32]> = Mutex::new([0; 32]);
@@ -167,11 +172,11 @@ pub fn call(op: u64, args: [u64; 5]) -> i64 {
         10 => mtime(args[0], args[1]),
         11 => unix_now(),
         12 => read_ca(args[0], args[1]),
-        13 => {
-            let state = args[0] as u8;
-            if state <= 2 {
-                STATE.store(state, Ordering::Relaxed);
-            }
+        13 => set_state(args[0] as u8),
+        17 => {
+            // The read denominator. A later insert or seal step samples it.
+            EXPECT.store(args[0], Ordering::Relaxed);
+            refresh_open_progress();
             0
         }
         14 => clear_rows(args[0]),
@@ -209,10 +214,65 @@ fn begin() -> i64 {
         return -5;
     };
     if blocklist::compact::live_open(half) {
+        note_progress(half);
         0
     } else {
         -5
     }
+}
+
+/// `1` loading, `2` up, `0` down. Anything else is ignored.
+///
+/// Entering loading starts the label at read 0%. Leaving loading drops the
+/// stage so a finished rebuild does not keep the last in-progress sample.
+fn set_state(state: u8) -> i64 {
+    if state > 2 {
+        return 0;
+    }
+    STATE.store(state, Ordering::Relaxed);
+    EXPECT.store(0, Ordering::Relaxed);
+    if state == 1 {
+        store_progress(blocklist::compact::STAGE_READ, 0);
+    } else {
+        store_progress(blocklist::compact::STAGE_NONE, 0);
+    }
+    0
+}
+
+fn store_progress(stage: u8, percent: u8) {
+    let word = u16::from(stage) | (u16::from(percent) << 8);
+    PROGRESS.store(word, Ordering::Relaxed);
+}
+
+fn load_progress() -> (u8, u8) {
+    let word = PROGRESS.load(Ordering::Relaxed);
+    ((word & 0xff) as u8, (word >> 8) as u8)
+}
+
+fn note_progress(half: &[u8]) {
+    let (stage, percent) =
+        blocklist::compact::live_rebuild_progress(half, EXPECT.load(Ordering::Relaxed));
+    store_progress(stage, percent);
+}
+
+/// Recompute from the open half. A published half is left alone so the
+/// sealed sample stored before the flip stays until the state leaves loading.
+fn refresh_open_progress() {
+    let Some(_guard) = LOCK.try_lock() else {
+        return;
+    };
+    let Some(mem) = region() else {
+        return;
+    };
+    let idx = SCRUB_HALF.load(Ordering::Relaxed);
+    let Some(half) = blocklist::compact::live_half(mem, idx) else {
+        return;
+    };
+    let gen = blocklist::compact::live_generation(half);
+    if gen == 0 || gen.is_multiple_of(2) {
+        return;
+    }
+    note_progress(half);
 }
 
 fn insert(hash: u64) -> i64 {
@@ -227,6 +287,7 @@ fn insert(hash: u64) -> i64 {
         return -5;
     };
     if blocklist::compact::live_append(half, hash) {
+        note_progress(half);
         1
     } else {
         0
@@ -253,12 +314,18 @@ fn commit() -> i64 {
     // 1 means the sort is still running. The caller yields so the owner
     // can poll DNS. Lookups keep reading the other half.
     if !sealed {
+        if let Some(half) = blocklist::compact::live_half(mem, idx) {
+            note_progress(half);
+        }
         return 1;
     }
     let publish = {
         let Some(half) = blocklist::compact::live_half_mut(mem, idx) else {
             return -5;
         };
+        // Sample while the generation is still odd. Publishing makes it
+        // even, and that would look like a half that is not open.
+        note_progress(half);
         let gen = blocklist::compact::live_generation(half);
         if gen != 0 && !gen.is_multiple_of(2) {
             blocklist::compact::live_publish(half);
@@ -309,7 +376,18 @@ fn fill_stats(out: &mut [u8]) -> usize {
     } else {
         0
     };
+    // Byte 0 is down, loading, or up. Bytes 1 and 2 are the rebuild stage
+    // code and that stage's percent. They stay 0 unless a rebuild is in
+    // progress, so a finished rebuild does not keep the last sample.
     out[0] = state;
+    if state == 1 {
+        let (stage, percent) = load_progress();
+        out[1] = stage;
+        out[2] = percent.min(100);
+    } else {
+        out[1] = 0;
+        out[2] = 0;
+    }
     let (domains, size) = if let Some(mem) = region() {
         (blocklist::compact::live_count(mem), mem.len() as u64)
     } else {

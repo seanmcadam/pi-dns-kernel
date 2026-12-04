@@ -240,24 +240,30 @@ fn meta_name(url: &str) -> alloc::string::String {
     alloc::string::String::from(core::str::from_utf8(&raw).unwrap_or("BAD.NFO"))
 }
 
-/// The list file matches a version-1 sidecar. A short file from an older
-/// build has no sidecar and is not loaded.
-fn cache_complete(url: &str) -> bool {
+/// Entries in a complete sidecar, when the list file matches it. A short
+/// file from an older build has no sidecar and is not loaded.
+fn cache_entries(url: &str) -> Option<u32> {
     let list = list_name(url);
     let len = file_len(&list);
     if len <= 0 {
-        return false;
+        return None;
     }
     let meta = meta_name(url);
     let mut buf = [0u8; 64];
     let n = file_read(&meta, 0, &mut buf);
     if n <= 0 {
-        return false;
+        return None;
     }
-    blocklist::cache_is_complete(
-        blocklist::decode_cache_meta(&buf[..n as usize]),
-        len as u32,
-    )
+    let decoded = blocklist::decode_cache_meta(&buf[..n as usize])?;
+    if blocklist::cache_is_complete(Some(decoded), len as u32) {
+        Some(decoded.entries)
+    } else {
+        None
+    }
+}
+
+fn cache_complete(url: &str) -> bool {
+    cache_entries(url).is_some()
 }
 
 fn write_meta(url: &str, version: u32, bytes: u32, entries: u32) {
@@ -362,8 +368,13 @@ fn publish(cfg: &Cfg) -> Option<[u32; NLIST]> {
     let mut counts = [0u32; NLIST];
     let mut active = 0usize;
     let mut ready = 0usize;
+    // Read once. The same answer decides whether this pass loads files and
+    // whether it returns before commit.
+    let boot_image = block(16, 0, 0, 0, 0, 0) == 1;
     if cfg.enabled {
         let cached = index_lines();
+        let mut expect = 0u64;
+        let mut load = [false; NLIST];
         for (i, list) in cfg.lists.iter().enumerate() {
             if i >= NLIST || !list.enabled {
                 continue;
@@ -373,9 +384,27 @@ fn publish(cfg: &Cfg) -> Option<[u32; NLIST]> {
             let name = list_name(url);
             // The index only records that a download was attempted. A file
             // without a matching sidecar is a truncated or pre-0.1.90 cache.
-            if cached.iter().any(|(file, _)| file == &name) && cache_complete(url) {
-                ready += 1;
-                match load_file(&name) {
+            if cached.iter().any(|(file, _)| file == &name) {
+                if let Some(entries) = cache_entries(url) {
+                    ready += 1;
+                    expect = expect.saturating_add(u64::from(entries));
+                    load[i] = true;
+                }
+            }
+            // The owner polls the NIC between lists. A sidecar is small, but
+            // a full set of them is not one disk read.
+            let _ = sys(YIELD, 0, 0, 0, 0, 0, 0);
+        }
+        // Denominator for the read stage, before the first name is inserted.
+        let _ = block(17, expect, 0, 0, 0, 0);
+        // BLOCK.DB is already the published half. Inserting nothing and then
+        // committing would drop those names until a list cache is complete.
+        if active == 0 || ready > 0 || !boot_image {
+            for (i, list) in cfg.lists.iter().enumerate() {
+                if i >= NLIST || !load[i] {
+                    continue;
+                }
+                match load_file(&list_name(&list.url)) {
                     Ok(n) => counts[i] = n,
                     // A short read must not be reported as a full list. The
                     // generation is still committed below so lookups are not
@@ -385,9 +414,7 @@ fn publish(cfg: &Cfg) -> Option<[u32; NLIST]> {
             }
         }
     }
-    // BLOCK.DB is already the published half. Committing this empty pass
-    // would drop those names until a list cache is complete.
-    if active > 0 && ready == 0 && block(16, 0, 0, 0, 0, 0) == 1 {
+    if active > 0 && ready == 0 && boot_image {
         let shown = active.min(blocklist::URL_MAX) as u64;
         let _ = block(14, shown, 0, 0, 0, 0);
         return Some(counts);
