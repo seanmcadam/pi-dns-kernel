@@ -526,12 +526,18 @@ fn block_snapshot() -> (String, Option<Vec<Listed>>) {
         2 => "up",
         _ => "down",
     };
+    let (stage, percent) = block_progress(&buf);
+    let state_line = if stage.is_empty() {
+        String::from(state_text)
+    } else {
+        format!("{state_text} {stage} {percent}%")
+    };
     let domains = u64::from_le_bytes(buf[8..16].try_into().unwrap_or([0; 8]));
     let blocked = u64::from_le_bytes(buf[16..24].try_into().unwrap_or([0; 8]));
     let used = u64::from_le_bytes(buf[24..32].try_into().unwrap_or([0; 8]));
     let size = u64::from_le_bytes(buf[32..40].try_into().unwrap_or([0; 8]));
     let summary = format!(
-        "<p><b>State:</b> {state_text}</p>\n\
+        "<p><b>State:</b> {state_line}</p>\n\
          <p><b>Blocked domains:</b> {domains}</p>\n\
          <p><b>Block hits:</b> {blocked}</p>\n\
          <p><b>Memory used:</b> {used} of {size} bytes</p>\n"
@@ -1727,7 +1733,15 @@ function fill(d) {{
   text("utc", d.time_synced ? d.utc : "not synced");
   text("ntp", (d.ntp_server || "") + " stratum " + d.stratum + " offset " + d.offset_ms + " last " + (d.last_sync || ""));
   text("heap", d.heap_used + " / " + d.heap_peak + " / " + d.heap_size);
-  var lines = (d.block_state || "down") + " domains " + d.block_domains + " blocked " + d.block_queries + " mem " + d.block_used + "/" + d.block_size;
+  var state = d.block_state || "down";
+  if (state === "loading" && d.block_stage) {{
+    var pct = d.block_percent;
+    if (typeof pct !== "number") {{
+      pct = 0;
+    }}
+    state = state + " " + d.block_stage + " " + pct + "%";
+  }}
+  var lines = state + " domains " + d.block_domains + " blocked " + d.block_queries + " mem " + d.block_used + "/" + d.block_size;
   var urls = d.block_urls || [];
   for (var i = 0; i < urls.length; i++) {{
     var u = urls[i];
@@ -1795,7 +1809,7 @@ fn json_escape(bytes: &[u8]) -> String {
 fn block_fields() -> String {
     let Some(buf) = block_stats() else {
         return String::from(
-            r#""block_state":"down","block_domains":0,"block_queries":0,"block_used":0,"block_size":0,"block_urls":[]"#,
+            r#""block_state":"down","block_stage":"","block_percent":0,"block_domains":0,"block_queries":0,"block_used":0,"block_size":0,"block_urls":[]"#,
         );
     };
     block_json(&buf, true)
@@ -1805,12 +1819,40 @@ fn blocklist_json() -> HttpResponse {
     let body = match block_stats() {
         Some(buf) => block_json(&buf, false),
         None => String::from(
-            r#"{"block_state":"down","block_domains":0,"block_queries":0,"block_used":0,"block_size":0,"block_urls":[]}"#,
+            r#"{"block_state":"down","block_stage":"","block_percent":0,"block_domains":0,"block_queries":0,"block_used":0,"block_size":0,"block_urls":[]}"#,
         ),
     };
     let mut response = HttpResponse::ok(&body);
     response.add_header("Content-Type", "application/json");
     response
+}
+
+/// Codes match `blocklist::compact`. Reported words: 1 reading cached lists,
+/// 2 preparing to sort, 3 sorting, 4 removing duplicates, 5 finishing.
+/// Any other code is not a stage.
+fn block_stage_name(code: u8) -> &'static str {
+    match code {
+        1 => "reading cached lists",
+        2 => "preparing to sort",
+        3 => "sorting",
+        4 => "removing duplicates",
+        5 => "finishing",
+        _ => "",
+    }
+}
+
+/// Stage name and percent while `buf[0]` is loading. Both are empty once
+/// the rebuild has finished, even if the stage bytes were not cleared.
+fn block_progress(buf: &[u8]) -> (&'static str, u8) {
+    if buf.first().copied().unwrap_or(0) != 1 {
+        return ("", 0);
+    }
+    let name = block_stage_name(buf.get(1).copied().unwrap_or(0));
+    if name.is_empty() {
+        return ("", 0);
+    }
+    let percent = buf.get(2).copied().unwrap_or(0).min(100);
+    (name, percent)
 }
 
 fn block_json(buf: &[u8], fragment: bool) -> String {
@@ -1819,6 +1861,7 @@ fn block_json(buf: &[u8], fragment: bool) -> String {
         2 => "up",
         _ => "down",
     };
+    let (stage, percent) = block_progress(buf);
     let domains = u64::from_le_bytes(buf[8..16].try_into().unwrap_or([0; 8]));
     let queries = u64::from_le_bytes(buf[16..24].try_into().unwrap_or([0; 8]));
     let used = u64::from_le_bytes(buf[24..32].try_into().unwrap_or([0; 8]));
@@ -1858,8 +1901,8 @@ fn block_json(buf: &[u8], fragment: bool) -> String {
     }
     urls.push(']');
     let body = format!(
-        r#""block_state":"{}","block_domains":{},"block_queries":{},"block_used":{},"block_size":{},"block_urls":{}"#,
-        state, domains, queries, used, size, urls
+        r#""block_state":"{}","block_stage":"{}","block_percent":{},"block_domains":{},"block_queries":{},"block_used":{},"block_size":{},"block_urls":{}"#,
+        state, stage, percent, domains, queries, used, size, urls
     );
     if fragment {
         body
@@ -2995,6 +3038,7 @@ fn exit(code: u64) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::format;
 
     #[test]
     fn test_block_state_mapping_down() {
@@ -3002,6 +3046,8 @@ mod tests {
         let buf = [0u8; 48];
         let json = block_json(&buf, true);
         assert!(json.contains(r#""block_state":"down""#));
+        assert!(json.contains(r#""block_stage":"""#));
+        assert!(json.contains(r#""block_percent":0"#));
     }
 
     #[test]
@@ -3009,17 +3055,27 @@ mod tests {
         // State 1 should map to "loading"
         let mut buf = [0u8; 48];
         buf[0] = 1;
+        buf[1] = 1;
+        buf[2] = 40;
         let json = block_json(&buf, true);
         assert!(json.contains(r#""block_state":"loading""#));
+        assert!(json.contains(r#""block_stage":"reading cached lists""#));
+        assert!(json.contains(r#""block_percent":40"#));
     }
 
     #[test]
     fn test_block_state_mapping_up() {
-        // State 2 should map to "up" (not "busy")
+        // State 2 should map to "up" (not "busy"), and a leftover stage
+        // sample must not stay in the document.
         let mut buf = [0u8; 48];
         buf[0] = 2;
+        buf[1] = 2;
+        buf[2] = 37;
         let json = block_json(&buf, true);
         assert!(json.contains(r#""block_state":"up""#));
+        assert!(json.contains(r#""block_stage":"""#));
+        assert!(json.contains(r#""block_percent":0"#));
+        assert!(!json.contains("preparing to sort"));
     }
 
     #[test]
@@ -3027,7 +3083,45 @@ mod tests {
         // State 3+ should map to "down"
         let mut buf = [0u8; 48];
         buf[0] = 3;
+        buf[1] = 4;
+        buf[2] = 10;
         let json = block_json(&buf, true);
         assert!(json.contains(r#""block_state":"down""#));
+        assert!(json.contains(r#""block_stage":"""#));
+        assert!(json.contains(r#""block_percent":0"#));
+    }
+
+    #[test]
+    fn test_block_stage_names() {
+        let mut buf = [0u8; 48];
+        buf[0] = 1;
+        let names = [
+            "",
+            "reading cached lists",
+            "preparing to sort",
+            "sorting",
+            "removing duplicates",
+            "finishing",
+        ];
+        let mut code = 0u8;
+        while (code as usize) < names.len() {
+            buf[1] = code;
+            buf[2] = 15;
+            let json = block_json(&buf, false);
+            if code == 0 {
+                assert!(json.contains(r#""block_stage":"""#));
+                assert!(json.contains(r#""block_percent":0"#));
+            } else {
+                let needle = format!(r#""block_stage":"{}""#, names[code as usize]);
+                assert!(json.contains(&needle));
+                assert!(json.contains(r#""block_percent":15"#));
+            }
+            code += 1;
+        }
+        buf[2] = 250;
+        buf[1] = 3;
+        let json = block_json(&buf, true);
+        assert!(json.contains(r#""block_stage":"sorting""#));
+        assert!(json.contains(r#""block_percent":100"#));
     }
 }
