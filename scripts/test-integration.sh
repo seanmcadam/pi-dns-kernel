@@ -603,7 +603,13 @@ for doc in (a, b):
     if doc["block_state"] not in ("up", "down", "loading") or not isinstance(doc["block_urls"], list):
         print("block", doc["block_state"], doc.get("block_urls"))
         sys.exit(1)
-    stages = ("read", "heapify", "extract", "dedup", "sealed")
+    stages = (
+        "reading cached lists",
+        "preparing to sort",
+        "sorting",
+        "removing duplicates",
+        "finishing",
+    )
     if doc["block_stage"] not in ("",) + stages:
         print("block stage", doc["block_stage"])
         sys.exit(1)
@@ -5264,12 +5270,25 @@ if not match:
 label = match.group(1).strip()
 if label in ("up", "down"):
     sys.exit(0)
-parts = label.split()
-stages = {"read", "heapify", "extract", "dedup", "sealed"}
-if len(parts) != 3 or parts[0] != "loading" or parts[1] not in stages or not parts[2].endswith("%"):
+prefix = "loading "
+if not label.startswith(prefix):
     sys.exit(1)
-pct = parts[2][:-1]
-sys.exit(0 if pct.isdigit() and 0 <= int(pct) <= 100 else 1)
+rest = label[len(prefix):]
+gap = rest.rfind(" ")
+if gap <= 0 or not rest.endswith("%"):
+    sys.exit(1)
+stage = rest[:gap]
+pct = rest[gap + 1:-1]
+stages = {
+    "reading cached lists",
+    "preparing to sort",
+    "sorting",
+    "removing duplicates",
+    "finishing",
+}
+if stage not in stages or not pct.isdigit():
+    sys.exit(1)
+sys.exit(0 if 0 <= int(pct) <= 100 else 1)
 ' <<<"$BLOCK_PAGE"; then
         echo "✓ /block names a rebuild stage only while loading"
         TESTS_PASSED=$((TESTS_PASSED + 1))

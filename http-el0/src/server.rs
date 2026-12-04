@@ -1827,15 +1827,16 @@ fn blocklist_json() -> HttpResponse {
     response
 }
 
-/// Codes match `blocklist::compact`: 1 read, 2 heapify, 3 extract, 4 dedup,
-/// 5 sealed. Any other code is not a stage.
+/// Codes match `blocklist::compact`. Reported words: 1 reading cached lists,
+/// 2 preparing to sort, 3 sorting, 4 removing duplicates, 5 finishing.
+/// Any other code is not a stage.
 fn block_stage_name(code: u8) -> &'static str {
     match code {
-        1 => "read",
-        2 => "heapify",
-        3 => "extract",
-        4 => "dedup",
-        5 => "sealed",
+        1 => "reading cached lists",
+        2 => "preparing to sort",
+        3 => "sorting",
+        4 => "removing duplicates",
+        5 => "finishing",
         _ => "",
     }
 }
@@ -3058,7 +3059,7 @@ mod tests {
         buf[2] = 40;
         let json = block_json(&buf, true);
         assert!(json.contains(r#""block_state":"loading""#));
-        assert!(json.contains(r#""block_stage":"read""#));
+        assert!(json.contains(r#""block_stage":"reading cached lists""#));
         assert!(json.contains(r#""block_percent":40"#));
     }
 
@@ -3074,7 +3075,7 @@ mod tests {
         assert!(json.contains(r#""block_state":"up""#));
         assert!(json.contains(r#""block_stage":"""#));
         assert!(json.contains(r#""block_percent":0"#));
-        assert!(!json.contains("heapify"));
+        assert!(!json.contains("preparing to sort"));
     }
 
     #[test]
@@ -3094,7 +3095,14 @@ mod tests {
     fn test_block_stage_names() {
         let mut buf = [0u8; 48];
         buf[0] = 1;
-        let names = ["", "read", "heapify", "extract", "dedup", "sealed"];
+        let names = [
+            "",
+            "reading cached lists",
+            "preparing to sort",
+            "sorting",
+            "removing duplicates",
+            "finishing",
+        ];
         let mut code = 0u8;
         while (code as usize) < names.len() {
             buf[1] = code;
@@ -3113,7 +3121,7 @@ mod tests {
         buf[2] = 250;
         buf[1] = 3;
         let json = block_json(&buf, true);
-        assert!(json.contains(r#""block_stage":"extract""#));
+        assert!(json.contains(r#""block_stage":"sorting""#));
         assert!(json.contains(r#""block_percent":100"#));
     }
 }

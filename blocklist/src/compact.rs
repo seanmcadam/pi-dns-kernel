@@ -721,11 +721,11 @@ pub const STAGE_SEALED: u8 = 5;
 /// the block page use these words as-is.
 pub fn rebuild_stage_name(stage: u8) -> &'static str {
     match stage {
-        STAGE_READ => "read",
-        STAGE_HEAPIFY => "heapify",
-        STAGE_EXTRACT => "extract",
-        STAGE_DEDUP => "dedup",
-        STAGE_SEALED => "sealed",
+        STAGE_READ => "reading cached lists",
+        STAGE_HEAPIFY => "preparing to sort",
+        STAGE_EXTRACT => "sorting",
+        STAGE_DEDUP => "removing duplicates",
+        STAGE_SEALED => "finishing",
         _ => "",
     }
 }
@@ -1882,11 +1882,11 @@ example.com
     #[test]
     fn rebuild_stage_names_are_stable() {
         assert_eq!(rebuild_stage_name(STAGE_NONE), "");
-        assert_eq!(rebuild_stage_name(STAGE_READ), "read");
-        assert_eq!(rebuild_stage_name(STAGE_HEAPIFY), "heapify");
-        assert_eq!(rebuild_stage_name(STAGE_EXTRACT), "extract");
-        assert_eq!(rebuild_stage_name(STAGE_DEDUP), "dedup");
-        assert_eq!(rebuild_stage_name(STAGE_SEALED), "sealed");
+        assert_eq!(rebuild_stage_name(STAGE_READ), "reading cached lists");
+        assert_eq!(rebuild_stage_name(STAGE_HEAPIFY), "preparing to sort");
+        assert_eq!(rebuild_stage_name(STAGE_EXTRACT), "sorting");
+        assert_eq!(rebuild_stage_name(STAGE_DEDUP), "removing duplicates");
+        assert_eq!(rebuild_stage_name(STAGE_SEALED), "finishing");
         assert_eq!(rebuild_stage_name(9), "");
         assert_eq!(STAGE_READ, 1);
         assert_eq!(STAGE_HEAPIFY, 2);
