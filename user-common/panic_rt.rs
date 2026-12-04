@@ -3,8 +3,8 @@
 //! This is its own crate so the formatter is not part of the HTTP (or DNS)
 //! codegen unit. Putting `core::fmt` in those programs changes how the
 //! worker functions are outlined and drops one of four simultaneous
-//! connections. The panic handler in each program calls `report_panic`
-//! and then exits or spins exactly as it did before.
+//! connections. The panic handler in each program calls [`stop`], which
+//! logs the line and then spins, exits, or yields exactly as that task did.
 //!
 //! Syscall 30 writes the UART and the recent buffer. Syscall 28 queues an
 //! info record and returns immediately when the queue is full. Neither
@@ -39,6 +39,41 @@ pub fn report_panic(who: &[u8], info: &core::panic::PanicInfo) {
     let mut line_buf = [0u8; 80];
     let n = format_panic_line(&mut line_buf, who, file, line, &msg[..msg_len]);
     note_text(&line_buf[..n]);
+}
+
+/// What the handler does after the panic line is logged.
+///
+/// The three shapes are the ones already in the EL0 tasks. DNS, HTTP, and
+/// the boot test spin. Log and telnet call `exit(1)` and then spin. VNC and
+/// HDMI call `exit(1)` and then yield. Syscall 3 is exit and syscall 1 is
+/// yield, the same numbers as `user-common/syscall.rs`. `panic_svc` is the
+/// same `svc #0` as `sys`.
+pub enum Stop {
+    Spin,
+    Exit,
+    ExitYield,
+}
+
+/// Syscall 3 is exit. Syscall 1 is yield. Same numbers as `syscall.rs`.
+const EXIT: u64 = 3;
+const YIELD: u64 = 1;
+
+/// Log `who` and stop the way that task already stops.
+pub fn stop(who: &[u8], info: &core::panic::PanicInfo, how: Stop) -> ! {
+    report_panic(who, info);
+    match how {
+        Stop::Spin => loop {},
+        Stop::Exit => {
+            let _ = panic_svc(EXIT, 1, 0);
+            loop {}
+        }
+        Stop::ExitYield => {
+            let _ = panic_svc(EXIT, 1, 0);
+            loop {
+                let _ = panic_svc(YIELD, 0, 0);
+            }
+        }
+    }
 }
 
 pub fn note_text(text: &[u8]) {

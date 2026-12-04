@@ -311,6 +311,5 @@ fn exit_now(code: u64) -> ! {
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    panic_rt::report_panic(b"vnc", info);
-    exit_now(1);
+    panic_rt::stop(b"vnc", info, panic_rt::Stop::ExitYield);
 }

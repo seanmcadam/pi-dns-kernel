@@ -74,7 +74,7 @@ fn main() {
 fn build_user(out_dir: &Path, manifest_dir: &Path) {
     let user_dir = manifest_dir.join("../user-test");
     let src = user_dir.join("src/main.rs");
-    let link = user_dir.join("link.ld");
+    let link = manifest_dir.join("../user-common/link.ld");
     println!("cargo:rerun-if-changed={}", src.display());
     println!(
         "cargo:rerun-if-changed={}",

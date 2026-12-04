@@ -12,7 +12,7 @@ mod syscall {
     include!("../../user-common/syscall.rs");
 }
 
-use syscall::{sys, CLOCK_PREFIX, EXIT, FILE_WRITE, LOG_DRAIN, LOG_EMIT, LOG_PUBLISH, LOG_RELOAD};
+use syscall::{sys, CLOCK_PREFIX, FILE_WRITE, LOG_DRAIN, LOG_EMIT, LOG_PUBLISH, LOG_RELOAD};
 
 const PERSIST: u8 = 1;
 
@@ -118,7 +118,5 @@ fn yield_now() {
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    panic_rt::report_panic(b"log", info);
-    let _ = sys(EXIT, 1, 0, 0, 0, 0, 0);
-    loop {}
+    panic_rt::stop(b"log", info, panic_rt::Stop::Exit);
 }

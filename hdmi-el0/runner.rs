@@ -1,12 +1,12 @@
 // Shared HDMI state machine. Each board file sets BOARD and includes this.
+// Syscall numbers and the `svc #0` wrapper are `user-common/syscall.rs`.
 
-const YIELD: u64 = 1;
-const EXIT: u64 = 3;
-const LOG_RECENT: u64 = 31;
-const DEBUG_STATUS: u64 = 42;
-const TIMER_TICKS: u64 = 51;
-const TIMER_FREQ: u64 = 52;
-const DISPLAY_IO: u64 = 55;
+mod syscall {
+    #![allow(dead_code)]
+    include!("../user-common/syscall.rs");
+}
+
+use syscall::{sys, yield_now, DEBUG_STATUS, DISPLAY_IO, LOG_RECENT, TIMER_FREQ, TIMER_TICKS};
 
 const SET_PHYSICAL: u32 = 0x0004_8003;
 const SET_VIRTUAL: u32 = 0x0004_8004;
@@ -242,32 +242,7 @@ fn pause(ms: u64) {
     }
 }
 
-fn sys(num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
-    let ret: u64;
-    unsafe {
-        core::arch::asm!(
-            "svc #0",
-            in("x8") num,
-            inout("x0") a0 => ret,
-            in("x1") a1,
-            in("x2") a2,
-            in("x3") a3,
-            in("x4") a4,
-            in("x5") a5,
-        );
-    }
-    ret as i64
-}
-
-fn yield_now() {
-    let _ = sys(YIELD, 0, 0, 0, 0, 0, 0);
-}
-
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    panic_rt::report_panic(b"hdmi", info);
-    let _ = sys(EXIT, 1, 0, 0, 0, 0, 0);
-    loop {
-        yield_now();
-    }
+    panic_rt::stop(b"hdmi", info, panic_rt::Stop::ExitYield);
 }
