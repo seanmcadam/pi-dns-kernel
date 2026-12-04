@@ -46,6 +46,5 @@ pub extern "C" fn rust_main() -> ! {
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    panic_rt::report_panic(b"http", info);
-    loop {}
+    panic_rt::stop(b"http", info, panic_rt::Stop::Spin);
 }

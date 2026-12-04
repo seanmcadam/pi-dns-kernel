@@ -95,6 +95,5 @@ fn exit(code: u64) -> ! {
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    panic_rt::report_panic(b"boot", info);
-    loop {}
+    panic_rt::stop(b"boot", info, panic_rt::Stop::Spin);
 }
