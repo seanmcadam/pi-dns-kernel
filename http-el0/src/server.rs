@@ -28,11 +28,13 @@ static WAITING: [AtomicU32; HTTP_WORKERS] = [
 use crate::syscall::{
     sys, AUTH, BLOCK, BLOCK_ABSENT, BOARD, BOOT, CACHE_ENTRIES, CACHE_PLANT, CLOCK, CONFIG_ADD,
     CONFIG_READ, CONFIG_RECORDS, CONFIG_REMOVE, CONFIG_SET_CACHE, CONFIG_WRITE, CRASH, CSRF,
-    DEBUG_CRASH, DEBUG_SPIN, DEBUG_STATUS, DISPLAY_IO, DISPLAY_SET, EAGAIN, EXIT, FAULT_GUARD,
-    FAULT_TEXT, HDMI_CONSOLE, HEAP, HTTP_HOLD, HTTP_INFO, LOG_FILE, LOG_FILL, LOG_RECENT,
-    LOG_RELOAD, NET_ARM, NET_COUNTERS, NET_EXTRA, POWER, SD_STATUS, TCP_ACCEPT, TCP_LISTEN,
-    TCP_RECV, TCP_SEND, TICK_HZ, UPSTREAM_HEALTH, UPTIME_SECS, VCLOG_READ, VNC_CTRL, YIELD,
+    DEBUG_STATUS, DISPLAY_IO, DISPLAY_SET, EAGAIN, EXIT, HDMI_CONSOLE, HEAP, HTTP_HOLD, HTTP_INFO,
+    LOG_FILE, LOG_FILL, LOG_RECENT, LOG_RELOAD, NET_ARM, NET_COUNTERS, NET_EXTRA, POWER, SD_STATUS,
+    TCP_ACCEPT, TCP_LISTEN, TCP_RECV, TCP_SEND, TICK_HZ, UPSTREAM_HEALTH, UPTIME_SECS, VCLOG_READ,
+    VNC_CTRL, YIELD,
 };
+#[cfg(lab_halt)]
+use crate::syscall::{DEBUG_CRASH, DEBUG_SPIN, FAULT_GUARD, FAULT_TEXT};
 
 pub fn run() -> ! {
     let listen = sys(TCP_LISTEN, 80, 0, 0, 0, 0, 0);
@@ -296,23 +298,27 @@ fn handle(request: &HttpRequest) -> HttpResponse {
         "/debug/hold-close" => handle_hold_close(request),
         "/debug/cache-plant" => handle_cache_plant(request),
         "/debug" => handle_debug(),
-        "/debug/spin" => handle_spin(),
+        #[cfg(lab_halt)]
+        "/debug/spin" => handle_spin(request),
+        #[cfg(lab_halt)]
         "/debug/crash/dns" => handle_crash(request, 0, 0),
+        #[cfg(lab_halt)]
         "/debug/crash/http" => handle_crash(request, 1, 0),
+        #[cfg(lab_halt)]
         "/debug/crash/spin" => handle_crash(request, 2, 0),
+        #[cfg(lab_halt)]
         "/debug/crash/log" => handle_crash(request, 3, 0),
+        #[cfg(lab_halt)]
         "/debug/crash/telnet" => handle_crash(request, 4, 0),
+        #[cfg(lab_halt)]
         "/debug/crash/block" => handle_crash(request, 7, 0),
         "/blocklist" => blocklist_json(),
+        #[cfg(lab_halt)]
         "/debug/crash/telnet-worker" => handle_crash(request, 4, 1),
-        "/debug/fault/guard" => {
-            let _ = sys(FAULT_GUARD, 0, 0, 0, 0, 0, 0);
-            loop {}
-        }
-        "/debug/fault/text" => {
-            let _ = sys(FAULT_TEXT, 0, 0, 0, 0, 0, 0);
-            loop {}
-        }
+        #[cfg(lab_halt)]
+        "/debug/fault/guard" => handle_fault(request, FAULT_GUARD),
+        #[cfg(lab_halt)]
+        "/debug/fault/text" => handle_fault(request, FAULT_TEXT),
         "/debug/crash" => handle_debug_crash(request),
         "/debug/boot" => handle_debug_boot(request),
         "/crash/last" => handle_crash_body(2),
@@ -873,11 +879,7 @@ fn import_is_form(request: &HttpRequest, body: &str) -> bool {
 }
 
 fn import_notice(imported: &config::AdlistImport) -> String {
-    let lists = if imported.added == 1 {
-        "list"
-    } else {
-        "lists"
-    };
+    let lists = if imported.added == 1 { "list" } else { "lists" };
     let lines = if imported.repeated == 1 {
         "line"
     } else {
@@ -885,7 +887,9 @@ fn import_notice(imported: &config::AdlistImport) -> String {
     };
     alloc::format!(
         "Import added {} {lists}. {} already stored. {} repeated {lines} kept once.",
-        imported.added, imported.already, imported.repeated,
+        imported.added,
+        imported.already,
+        imported.repeated,
     )
 }
 
@@ -1588,7 +1592,33 @@ fn boot_fields() -> String {
     )
 }
 
-fn handle_spin() -> HttpResponse {
+/// POST plus the same form csrf check as the other `/debug/*` writes.
+#[cfg(lab_halt)]
+fn lab_halt_gate(request: &HttpRequest) -> Result<(), HttpResponse> {
+    if request.method != HttpMethod::POST {
+        return Err(HttpResponse::new(405, "Method Not Allowed"));
+    }
+    let body = core::str::from_utf8(&request.body).unwrap_or("");
+    if let Some(response) = csrf_form_denied(body) {
+        return Err(response);
+    }
+    Ok(())
+}
+
+#[cfg(lab_halt)]
+fn handle_fault(request: &HttpRequest, call: u64) -> HttpResponse {
+    if let Err(response) = lab_halt_gate(request) {
+        return response;
+    }
+    let _ = sys(call, 0, 0, 0, 0, 0, 0);
+    loop {}
+}
+
+#[cfg(lab_halt)]
+fn handle_spin(request: &HttpRequest) -> HttpResponse {
+    if let Err(response) = lab_halt_gate(request) {
+        return response;
+    }
     let _ = sys(DEBUG_SPIN, 0, 0, 0, 0, 0, 0);
     HttpResponse::ok("spinning\n")
 }
@@ -1616,14 +1646,12 @@ fn handle_debug() -> HttpResponse {
     response
 }
 
+#[cfg(lab_halt)]
 fn handle_crash(request: &HttpRequest, slot: u64, worker: u64) -> HttpResponse {
-    if request.method != HttpMethod::POST {
-        return HttpResponse::new(405, "Method Not Allowed");
-    }
-    let body = core::str::from_utf8(&request.body).unwrap_or("");
-    if let Some(response) = csrf_form_denied(body) {
+    if let Err(response) = lab_halt_gate(request) {
         return response;
     }
+    let body = core::str::from_utf8(&request.body).unwrap_or("");
     if form_value(body, "confirm") != Some("crash") {
         return bad_request("confirm=crash required\n");
     }

@@ -6,6 +6,8 @@ cd "$(dirname "$0")/.."
 # `./scripts/build.sh` and `./scripts/build.sh --features dhcp-default`
 # build the QEMU virt image. `./scripts/build.sh pi4` builds the Pi 4 image.
 # `./scripts/build.sh pi5` builds the Pi 5 image.
+# `PI_DNS_LAB=1` compiles the fault, service-crash, and spin HTTP routes
+# for tests. Those routes are absent unless that variable is `1`.
 BOARD=virt
 if [ "${1:-}" = "virt" ] || [ "${1:-}" = "pi4" ] || [ "${1:-}" = "pi5" ]; then
     BOARD="$1"

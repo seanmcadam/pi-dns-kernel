@@ -326,6 +326,8 @@ pub fn tick() {
     }
 }
 
+/// Lab build only. Arm a data abort in one service.
+#[cfg(lab_halt)]
 pub fn arm(slot: usize, worker: bool) -> i64 {
     if slot >= SLOTS {
         return -4;

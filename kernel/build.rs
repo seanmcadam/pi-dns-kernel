@@ -3,7 +3,20 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+fn lab_halt() -> bool {
+    env::var("PI_DNS_LAB").ok().as_deref() == Some("1")
+}
+
 fn main() {
+    // `PI_DNS_LAB=1` keeps the fault, service-crash, and spin routes for
+    // the integration suite. A normal build does not set it, so those
+    // routes and the syscalls that only serve them are left out.
+    println!("cargo:rerun-if-env-changed=PI_DNS_LAB");
+    println!("cargo:rustc-check-cfg=cfg(lab_halt)");
+    if lab_halt() {
+        println!("cargo:rustc-cfg=lab_halt");
+    }
+
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
 
@@ -389,6 +402,10 @@ fn link_el0(
     cmd.arg(out_dir);
     for item in externs {
         cmd.arg("--extern").arg(item);
+    }
+    cmd.arg("--check-cfg").arg("cfg(lab_halt)");
+    if lab_halt() {
+        cmd.args(["--cfg", "lab_halt"]);
     }
     let status = cmd
         .arg("-o")

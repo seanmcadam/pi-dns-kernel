@@ -64,6 +64,7 @@ const LOG_PUBLISH: u64 = 39;
 const LOG_FOLLOW: u64 = 40;
 const LOG_WAKE: u64 = 41;
 const DEBUG_STATUS: u64 = 42;
+#[cfg(lab_halt)]
 const DEBUG_CRASH: u64 = 43;
 const LOG_RELOAD: u64 = 45;
 const CONFIG_READ: u64 = 46;
@@ -524,6 +525,7 @@ fn syscall() -> u64 {
             ctx.x[0] = crate::supervisor::status(a0, a1) as u64;
             RESUME
         }
+        #[cfg(lab_halt)]
         DEBUG_CRASH => {
             ctx.x[0] = crate::supervisor::arm(a0 as usize, a1 != 0) as u64;
             RESUME
@@ -1350,8 +1352,9 @@ pub fn poll_spin() {
     }
 }
 
-/// Arm the EL0 program that branches to itself. The caller is in a syscall,
-/// so this only publishes the task. The poll loop runs it.
+/// Lab build only. Arm the EL0 program that branches to itself. The caller
+/// is in a syscall, so this only publishes the task. The poll loop runs it.
+#[cfg(lab_halt)]
 pub fn arm_spinner() -> i64 {
     if unsafe { SPIN_LIVE } {
         return 0;
@@ -1652,6 +1655,7 @@ pub fn slot_busy(slot: usize) -> bool {
     }
 }
 
+#[cfg(lab_halt)]
 pub fn inject_main(slot: usize, delay_ms: u64) -> i64 {
     if slot >= TASK_SLOTS {
         return -4;
@@ -1665,6 +1669,7 @@ pub fn inject_main(slot: usize, delay_ms: u64) -> i64 {
     0
 }
 
+#[cfg(lab_halt)]
 pub fn inject_worker(slot: usize) -> i64 {
     plant_fault(slot);
     let _guard = SCHED.lock();

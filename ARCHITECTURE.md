@@ -80,11 +80,12 @@ Syscall numbers are in `x8`, arguments in `x0`–`x5`, and the result in `x0`. A
 | 18 | `auth` |
 | 19–20 | `config_add`, `config_remove` |
 | 21–22 | `uptime_secs`, `cache_entries` |
-| 23–24 | `fault_guard`, `fault_text`. Do not return |
-| 25–27 | `http_info`, `tick_hz`, `debug_spin` |
+| 23–24 | `fault_guard`, `fault_text`. Lab build only. Do not return. Release returns `-1` |
+| 25–26 | `http_info`, `tick_hz` |
+| 27 | `debug_spin`. Lab build only. Release returns `-1` |
 | 28–33 | log post, drain, emit, recent, file read, file write |
 | 34–38 | `thread_create`, `thread_exit`, `thread_join`, `futex_wait`, `futex_wake` |
-| 39–44 | log publish and follow, supervisor status, crash, `thread_try_join` |
+| 39–44 | log publish and follow, supervisor status, lab-only service crash, `thread_try_join` |
 | 45–50 | log reload, config read and write, log fill, cache set, cache reap |
 | 51–54 | timer ticks and frequency, cache stats, cache plant |
 | 55 | `display_io`. HDMI mailbox and framebuffer, plus VNC settings |
@@ -237,8 +238,8 @@ Eight names, eight types, and eight sources are counted in the resolver. A new k
 | `/config/file/config`, `/config/file/log` | Download `CONFIG.JSN` and `LOG.JSN` |
 | `POST /power`, `POST /vnc` | Queue shutdown, reboot, or the VNC process |
 | `GET /debug` | Supervisor, cache, top-N |
-| `GET /debug/fault/guard`, `/debug/fault/text` | Deliberate faults |
-| `GET /debug/crash/...` | Arm a data abort in one service |
+| `POST /debug/fault/guard`, `/debug/fault/text` | Lab build only. Deliberate faults. Absent from the release image |
+| `POST /debug/crash/...`, `POST /debug/spin` | Lab build only. Arm a data abort in one service, or the spinner. Absent from the release image |
 | `/firmware` | Upload, tryboot, promote, rollback |
 
 ### Firmware update
