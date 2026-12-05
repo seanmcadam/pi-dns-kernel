@@ -6543,6 +6543,14 @@ req.add_header("X-CSRF", file_csrf())
 opener.open(req, timeout=10).read()
 PY
     fi
+    # The refusal is logged after the save returns. The UART line can land
+    # a moment later, so wait for it before the guest is stopped.
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        if grep -q "BLOCK.JSN unreadable, left in place" qemu/blockcfg-b.txt 2>/dev/null; then
+            break
+        fi
+        sleep 0.3
+    done
     kill $BLOCKCFG_PID 2>/dev/null || true
     wait $BLOCKCFG_PID 2>/dev/null || true
     rm -f /tmp/blockcfg-block-after.json /tmp/blockcfg-garbage-out.json
