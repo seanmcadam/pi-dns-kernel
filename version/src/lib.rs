@@ -1,9 +1,10 @@
 //! Release string for this tree.
 //!
-//! Major stays 0. Minor 5 started at patch 0. Each later pull request in
-//! this line adds one to the patch. Bump the literal in `release` when
-//! opening a pull request. The kernel banner, the telnet log, `/status`,
-//! and the firmware page all read [`VERSION`].
+//! Major stays 0 and minor is 5. When the minor or major changes, the
+//! displayed patch starts at 0 and then increases by one for each later
+//! pull request in that line (`0.5.<n>`). Bump it in this file when opening
+//! a pull request. The kernel banner, the telnet log, `/status`, and the
+//! firmware page all read [`VERSION`].
 
 #![cfg_attr(not(test), no_std)]
 
@@ -13,7 +14,7 @@ macro_rules! release {
     };
 }
 
-/// `0.5.<n>` within the current minor. Bump the literal in `release` when opening a PR.
+/// `0.5.<n>` within the current minor. The patch starts at 0 and increases by one for each later pull request. Bump the literal in `release` when opening a PR.
 pub const VERSION: &str = release!();
 
 /// One boot line. The UART, HDMI console, and telnet preface print this.

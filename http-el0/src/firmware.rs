@@ -143,7 +143,8 @@ The test file is <code>FWTEST.BIN</code>. The staged kernel is <code>{name}</cod
 <p id=\"prog\">progress idle</p>\
 <p><a href=\"/firmware/status\">Firmware status JSON</a></p>"
     );
-    html.push_str(PAGE);
+    let token = super::csrf_token();
+    html.push_str(&PAGE.replace("CSRF_VALUE", &token));
     html.push_str(&format!(
         "<script>if (\"{phase}\" === \"verifying\" || \"{phase}\" === \"staging\" || \"{phase}\" === \"receiving\" || \"{phase}\" === \"copying\") {{ pollVerify(); }}</script>"
     ));
@@ -152,6 +153,7 @@ The test file is <code>FWTEST.BIN</code>. The staged kernel is <code>{name}</cod
 }
 
 const PAGE: &str = r#"
+<p>Each form sends the token in a hidden csrf field. A raw chunk or config post sends that same token in the X-CSRF header.</p>
 <h2>Test file</h2>
 <p>FWTEST.BIN is not a boot file. Choose a file, upload it, then read it back.</p>
 <input id="testfile" type="file">
@@ -176,17 +178,20 @@ const PAGE: &str = r#"
 <button type="button" onclick="sendConfig('json','1','json')">Commit JSON</button>
 </p>
 <form method="POST" action="/firmware/config">
+<input type="hidden" name="csrf" value="CSRF_VALUE">
 <input type="hidden" name="preset" value="1">
 <input type="hidden" name="commit" value="1">
 <button type="submit">Write the recommended tryboot.txt</button>
 </form>
 <h2>Reboot</h2>
 <form method="POST" action="/firmware/reboot" onsubmit="return confirm('Reboot this machine?');">
+<input type="hidden" name="csrf" value="CSRF_VALUE">
 <label><input type="checkbox" name="confirm" value="reboot" required> Confirm reboot</label>
 <input type="hidden" name="tryboot" value="0">
 <button type="submit">Reboot</button>
 </form>
 <form method="POST" action="/firmware/reboot" onsubmit="return confirm('Reboot this machine into tryboot.txt?');">
+<input type="hidden" name="csrf" value="CSRF_VALUE">
 <label><input type="checkbox" name="confirm" value="reboot" required> Confirm tryboot reboot</label>
 <input type="hidden" name="tryboot" value="1">
 <button type="submit">Tryboot reboot</button>
@@ -194,11 +199,13 @@ const PAGE: &str = r#"
 <h2>Promote and rollback</h2>
 <p>Promote copies the live kernel to KERNEL8.BAK, then installs the staged kernel as the live file. It runs only after a tryboot boot, unless force is checked. Rollback restores KERNEL8.BAK.</p>
 <form method="POST" action="/firmware/promote" onsubmit="return confirm('Promote the staged kernel?');">
+<input type="hidden" name="csrf" value="CSRF_VALUE">
 <label><input type="checkbox" name="confirm" value="promote" required> Confirm promote</label>
 <label><input type="checkbox" name="force" value="1"> Force</label>
 <button type="submit">Promote</button>
 </form>
 <form method="POST" action="/firmware/rollback" onsubmit="return confirm('Roll back to KERNEL8.BAK?');">
+<input type="hidden" name="csrf" value="CSRF_VALUE">
 <label><input type="checkbox" name="confirm" value="rollback" required> Confirm rollback</label>
 <button type="submit">Rollback</button>
 </form>
@@ -224,7 +231,7 @@ function sendChunks(kind, buf, off, tries) {
   var piece = buf.subarray(off, Math.min(off + step, buf.length));
   var final = (off + piece.length === buf.length) ? "1" : "0";
   setOut("upload " + off + "/" + buf.length);
-  fetch("/firmware/chunk", {method:"POST", headers:{"Content-Type":"application/octet-stream", "X-Fw-Kind":kind, "X-Fw-Offset":String(off), "X-Fw-Total":String(buf.length), "X-Fw-Final":final}, body: piece})
+  fetch("/firmware/chunk", {method:"POST", headers:{"Content-Type":"application/octet-stream", "X-CSRF":"CSRF_VALUE", "X-Fw-Kind":kind, "X-Fw-Offset":String(off), "X-Fw-Total":String(buf.length), "X-Fw-Final":final}, body: piece})
     .then(function(res) { return res.text().then(function(text) { return {ok: res.ok, text: text}; }); })
     .then(function(ans) {
       if (!ans.ok) {
@@ -280,7 +287,7 @@ function readFrom(off, parts) {
 }
 function sendConfig(kind, commit, id) {
   var text = document.getElementById(id).value;
-  fetch("/firmware/config", {method:"POST", headers:{"X-Fw-Kind":kind, "X-Fw-Commit":commit, "Content-Type":"text/plain"}, body: text})
+  fetch("/firmware/config", {method:"POST", headers:{"X-CSRF":"CSRF_VALUE", "X-Fw-Kind":kind, "X-Fw-Commit":commit, "Content-Type":"text/plain"}, body: text})
     .then(function(res) { return res.text(); })
     .then(function(text) { setOut(text); });
 }
@@ -302,9 +309,15 @@ fn chunk(request: &HttpRequest) -> HttpResponse {
         .get_header("Content-Type")
         .is_some_and(|value| value.eq_ignore_ascii_case("application/octet-stream"))
     {
+        if let Some(response) = super::csrf_header_denied(request) {
+            return response;
+        }
         return chunk_raw(request);
     }
     let body = core::str::from_utf8(&request.body).unwrap_or("");
+    if let Some(response) = super::csrf_form_denied(body) {
+        return response;
+    }
     let kind = match super::form_value(body, "kind") {
         Some("test") => 1,
         Some("kernel") => 2,
@@ -427,12 +440,19 @@ fn config(request: &HttpRequest) -> HttpResponse {
     if request.method != HttpMethod::POST {
         return method_not();
     }
-    if let Some(kind) = request.get_header("X-Fw-Kind") {
+    if request.get_header("X-Fw-Kind").is_some() {
+        if let Some(response) = super::csrf_header_denied(request) {
+            return response;
+        }
+        let kind = request.get_header("X-Fw-Kind").unwrap_or("");
         let commit = request.get_header("X-Fw-Commit").unwrap_or("0");
         let text = core::str::from_utf8(&request.body).unwrap_or("");
         return apply_config(kind, commit, text);
     }
     let body = core::str::from_utf8(&request.body).unwrap_or("");
+    if let Some(response) = super::csrf_form_denied(body) {
+        return response;
+    }
     if super::form_value(body, "preset") == Some("1") {
         let commit: u64 = if super::form_value(body, "commit") == Some("1") {
             1
@@ -501,6 +521,9 @@ fn reboot(request: &HttpRequest) -> HttpResponse {
         return method_not();
     }
     let body = core::str::from_utf8(&request.body).unwrap_or("");
+    if let Some(response) = super::csrf_form_denied(body) {
+        return response;
+    }
     if super::form_value(body, "confirm") != Some("reboot") {
         return super::bad_request("Confirmation required");
     }
@@ -562,6 +585,9 @@ fn promote(request: &HttpRequest) -> HttpResponse {
         return method_not();
     }
     let body = core::str::from_utf8(&request.body).unwrap_or("");
+    if let Some(response) = super::csrf_form_denied(body) {
+        return response;
+    }
     if super::form_value(body, "confirm") != Some("promote") {
         return super::bad_request("Confirmation required");
     }
@@ -592,6 +618,9 @@ fn rollback(request: &HttpRequest) -> HttpResponse {
         return method_not();
     }
     let body = core::str::from_utf8(&request.body).unwrap_or("");
+    if let Some(response) = super::csrf_form_denied(body) {
+        return response;
+    }
     if super::form_value(body, "confirm") != Some("rollback") {
         return super::bad_request("Confirmation required");
     }
