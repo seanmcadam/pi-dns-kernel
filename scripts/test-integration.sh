@@ -1564,8 +1564,11 @@ for n in range(3):
     if wait_running("dns", before, 8) is None or not dns_up(8):
         fail("dns did not return after crash %d\n%s" % (n + 1, page()))
 print("dns returned")
+# A finished HTTP socket stays Kind::Closing until the peer is done, and
+# the idle budget is 5 seconds. The sample window has to outlast that,
+# or the socket that served the crash POST is counted as a leak.
 matched = None
-end = time.time() + 5
+end = time.time() + 12
 while time.time() < end:
     text = page()
     if not text or not dns_up(1):
@@ -5942,7 +5945,20 @@ BLOCKCFG_OFF=$((2048 * 512))
 cat > /tmp/blockcfg-config.json <<'EOF'
 {"version":1,"network":{"mode":"dhcp","ip":"10.0.2.15","netmask":"255.255.255.0","gateway":"10.0.2.2","timeout_ms":3000},"dns":{"cache_size":1024,"cache_reap_interval_secs":5,"upstreams":["8.8.8.8"],"blocklist":[],"records":[]},"http":{"port":80,"username":"admin","password":"admin"},"display":{"vnc":0,"vnc_port":5900,"vnc_password":"","hdmi":0},"block":{"enabled":1,"refresh_secs":86400,"urls":["https://example.com/hosts.txt","https://example.com/b.txt"],"allow":["ads.example"]}}
 EOF
-mcopy -i qemu/blockcfg-disk.img@@${BLOCKCFG_OFF} /tmp/blockcfg-config.json ::CONFIG.JSN
+BLOCKCFG_SEEDED=0
+if mcopy -i qemu/blockcfg-disk.img@@${BLOCKCFG_OFF} /tmp/blockcfg-config.json ::CONFIG.JSN; then
+    BLOCKCFG_SEEDED=1
+else
+    echo "mcopy CONFIG.JSN failed, reformatting the block config disk"
+    mkfs.vfat -F 32 -n PI4DNS --offset 2048 qemu/blockcfg-disk.img >/dev/null
+    if mcopy -i qemu/blockcfg-disk.img@@${BLOCKCFG_OFF} /tmp/blockcfg-config.json ::CONFIG.JSN; then
+        BLOCKCFG_SEEDED=1
+    fi
+fi
+if [ "$BLOCKCFG_SEEDED" -ne 1 ]; then
+    echo "✗ could not seed CONFIG.JSN for the BLOCK.JSN migration"
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+else
 timeout 40 qemu-system-aarch64 \
     -M virt,gic-version=2 -cpu cortex-a72 -smp 4 -m 512M \
     -kernel boot/kernel8.img \
@@ -6311,6 +6327,7 @@ if [ "$BLOCKCFG_OK" -eq 1 ]; then
 else
     echo "✗ BLOCK.JSN migration failed"
     TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
 fi
 fi # selector
 
