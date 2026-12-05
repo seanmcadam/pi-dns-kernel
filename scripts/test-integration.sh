@@ -14,6 +14,9 @@ set -e
 #   ./scripts/test-integration.sh --list
 #
 # Selected tests still run in suite order. The virt image is always built.
+# The script first builds the release image and checks that
+# `/debug/fault/guard` is not in it, then rebuilds with PI_DNS_LAB=1.
+# The guests boot that lab image. Pi 4 and Pi 5 builds stay release.
 # A range cannot cross the gap: the numbers are 1-31 and 52-72.
 #
 # Three guests are shared. The guest is booted when any of its tests is
@@ -325,8 +328,23 @@ VNC_HOST_PORT="${VNC_HOST_PORT:-15900}"
 HOSTFWD="hostfwd=udp::${DNS_HOST_PORT}-:53,hostfwd=tcp::${HTTP_HOST_PORT}-:80,hostfwd=tcp::${TELNET_HOST_PORT}-:23,hostfwd=tcp::${VNC_HOST_PORT}-:5900"
 echo "Using host ports DNS ${DNS_HOST_PORT}, HTTP ${HTTP_HOST_PORT}, telnet ${TELNET_HOST_PORT}, VNC ${VNC_HOST_PORT}"
 
-# Build kernel first
+# Release image: the fault route must not be linked in. The guests boot
+# the lab image, where that route is POST-only and requires csrf.
+env -u PI_DNS_LAB ./scripts/build.sh
+if grep -a -F -q '/debug/fault/guard' boot/kernel8.img; then
+    echo "✗ release image still contains /debug/fault/guard"
+    exit 1
+fi
+echo "✓ release image has no /debug/fault/guard route"
+export PI_DNS_LAB=1
 ./scripts/build.sh
+
+read_csrf() {
+    local page
+    page=$(curl -s -u admin:admin --max-time 25 \
+        "http://127.0.0.1:${HTTP_HOST_PORT}/config" || true)
+    printf '%s' "$page" | python3 -c 'import re,sys; m=re.search(r"name=\"csrf\" value=\"([0-9a-f]+)\"", sys.stdin.read()); print(m.group(1) if m else "", end="")'
+}
 
 if need $FIRST_GUEST; then # selector
 # Start QEMU in background
@@ -370,7 +388,7 @@ if grep -q "DNS Server ready" qemu/boot-output.txt && \
    grep -q "MMU and caches enabled" qemu/boot-output.txt && \
    grep -q "Entered at EL1" qemu/boot-output.txt && \
    grep -q "Running at EL1" qemu/boot-output.txt && \
-   grep -q "version 0.4.40" qemu/boot-output.txt && \
+   grep -q "version 0.5.1" qemu/boot-output.txt && \
    grep -q "boot unknown" qemu/boot-output.txt; then
     echo "✓ Kernel booted successfully"
     TESTS_PASSED=$((TESTS_PASSED + 1))
@@ -484,7 +502,7 @@ echo "Test 5: HTTP GET /status"
 if command -v curl &> /dev/null; then
     if timeout 5 curl -s -u admin:admin http://127.0.0.1:${HTTP_HOST_PORT}/status > qemu/http-status.txt 2>&1; then
         RESULT=$(cat qemu/http-status.txt)
-        if echo "$RESULT" | grep -q '"status":"running"' && echo "$RESULT" | grep -q '"version":"0.4.40"'; then
+        if echo "$RESULT" | grep -q '"status":"running"' && echo "$RESULT" | grep -q '"version":"0.5.1"'; then
             echo "✓ HTTP request successful, server is running"
             TESTS_PASSED=$((TESTS_PASSED + 1))
         else
@@ -685,7 +703,7 @@ if html.lstrip().startswith("{"):
 if forced.get("status") != "running" or plain.get("status") != "running":
     print("json", forced.get("status"), plain.get("status"))
     sys.exit(1)
-if forced.get("version") != plain.get("version") or "0.4.40" not in html:
+if forced.get("version") != plain.get("version") or "0.5.1" not in html:
     print("version", forced.get("version"), plain.get("version"))
     sys.exit(1)
 if "<pre>" not in dns_page or "&quot;upstreams&quot;: [" not in dns_page:
@@ -856,13 +874,22 @@ echo ""
 echo "Test 17: Preemption while an EL0 task spins"
 UNAUTH_SPIN=$(timeout 5 curl -s -o /dev/null -w "%{http_code}" \
     "http://127.0.0.1:${HTTP_HOST_PORT}/debug/spin" || echo "000")
+GET_SPIN=$(timeout 5 curl -s -u admin:admin -o /dev/null -w "%{http_code}" \
+    "http://127.0.0.1:${HTTP_HOST_PORT}/debug/spin" || echo "000")
+SPIN_CSRF=$(read_csrf)
+NO_CSRF=$(timeout 5 curl -s -u admin:admin -o /dev/null -w "%{http_code}" \
+    -X POST --data "confirm=spin" \
+    "http://127.0.0.1:${HTTP_HOST_PORT}/debug/spin" || echo "000")
 SPIN_BODY=$(timeout 5 curl -s -u admin:admin \
+    -X POST --data "csrf=${SPIN_CSRF}" \
     "http://127.0.0.1:${HTTP_HOST_PORT}/debug/spin" || true)
 sleep 1
 SPIN_DIG=$(timeout 5 dig @127.0.0.1 -p ${DNS_HOST_PORT} test.local +short +time=3 +tries=1 || true)
 SPIN_STATUS=$(timeout 5 curl -s -u admin:admin \
     "http://127.0.0.1:${HTTP_HOST_PORT}/status" || true)
 if [ "$UNAUTH_SPIN" = "401" ] \
+    && [ "$GET_SPIN" = "405" ] \
+    && [ "$NO_CSRF" = "403" ] \
     && echo "$SPIN_BODY" | grep -q "spinning" \
     && echo "$SPIN_DIG" | grep -q "192.168.1.100" \
     && echo "$SPIN_STATUS" | grep -q '"status":"running"'; then
@@ -870,7 +897,7 @@ if [ "$UNAUTH_SPIN" = "401" ] \
     TESTS_PASSED=$((TESTS_PASSED + 1))
 else
     echo "✗ A spinning task starved DNS or HTTP"
-    echo "unauth=$UNAUTH_SPIN"
+    echo "unauth=$UNAUTH_SPIN get=$GET_SPIN nocsrf=$NO_CSRF"
     echo "spin=$SPIN_BODY"
     echo "dig=$SPIN_DIG"
     echo "status=$SPIN_STATUS"
@@ -1425,8 +1452,20 @@ def post(path, body):
     except (urllib.error.URLError, TimeoutError, ConnectionError, OSError):
         return 0, b""
 
+def csrf_token():
+    status, body = get("/config")
+    marker = b'name="csrf" value="'
+    at = body.find(marker)
+    if status != 200 or at < 0:
+        fail("csrf token %s" % status)
+    rest = body[at + len(marker):]
+    end = rest.find(b'"')
+    if end <= 0:
+        fail("csrf token")
+    return rest[:end].decode()
+
 def arm(path):
-    return post(path, "confirm=crash")
+    return post(path, "csrf=%s&confirm=crash" % TOKEN)
 
 def page():
     status, body = get("/debug")
@@ -1492,6 +1531,7 @@ print("unauth 401")
 
 if not dns_up(8):
     fail("dns did not answer before the crash tests")
+TOKEN = csrf_token()
 base_text = page()
 base_count = counters(base_text)
 print("baseline", base_count)
@@ -1503,10 +1543,13 @@ if status != 405 or b"armed" in body:
 status, body = get("/debug/crash/block")
 if status != 405 or b"armed" in body:
     fail("block get %s %s" % (status, body[:80]))
-status, body = post("/debug/crash/block", "confirm=no")
+status, body = post("/debug/crash/dns", "confirm=crash")
+if status != 403 or body != b"csrf":
+    fail("csrf %s %s" % (status, body[:80]))
+status, body = post("/debug/crash/block", "csrf=%s&confirm=no" % TOKEN)
 if status != 400 or b"confirm=crash" not in body:
     fail("block confirm %s %s" % (status, body[:80]))
-status, body = post("/debug/crash/dns", "kind=abort")
+status, body = post("/debug/crash/dns", "csrf=%s&kind=abort" % TOKEN)
 if status != 400 or b"confirm=crash" not in body:
     fail("dns confirm %s %s" % (status, body[:80]))
 if int(field(page(), "dns", "restarts")) != dns_restarts:
@@ -3006,10 +3049,16 @@ if doc is None:
 if doc.get("max_bytes") != 4096 or doc.get("archives") != 1:
     fail("settings did not persist %s" % body[:200])
 print("persisted")
+status, page = req("GET", "/config")
+marker = b'name="csrf" value="'
+at = page.find(marker)
+if status != 200 or at < 0:
+    fail("csrf token %s" % status)
+token = page[at + len(marker):].split(b'"', 1)[0].decode()
 status, armed = req(
     "POST",
     "/debug/crash/log",
-    "confirm=crash",
+    "csrf=%s&confirm=crash" % token,
     {"Content-Type": "application/x-www-form-urlencoded"},
 )
 if status != 200 or b"armed" not in armed:
@@ -3118,12 +3167,12 @@ def uptime():
     return json.loads(page)
 
 status, home, _ = req("GET", "/")
-if status != 200 or b'href="/firmware"' not in home or b"0.4.40" not in home:
+if status != 200 or b'href="/firmware"' not in home or b"0.5.1" not in home:
     fail("home missing firmware link %s" % home[:300])
 status, page, _ = req("GET", "/firmware")
 if status != 200 or b"Firmware update" not in page or b"FWTEST.BIN" not in page:
     fail("firmware page %s %s" % (status, page[:300]))
-if b"tryboot flag: no" not in page or b"confirm('Reboot this machine?')" not in page or b"0.4.40" not in page or b"Promote" not in page or b"Rollback" not in page:
+if b"tryboot flag: no" not in page or b"confirm('Reboot this machine?')" not in page or b"0.5.1" not in page or b"Promote" not in page or b"Rollback" not in page:
     fail("firmware page flags %s" % page[:400])
 status, _, _ = req("GET", "/firmware", auth=False)
 if status != 401:
@@ -3139,7 +3188,7 @@ doc = uptime()
 for key in ("version", "fw_staged", "fw_bytes", "fw_backup", "fw_tryboot", "fw_tryboot_hw", "fw_tryboot_file", "fw_temp", "fw_sha256", "fw_result", "fw_phase", "fw_progress", "fw_total", "fw_booted", "fw_boot_sha256", "fw_bak"):
     if key not in doc:
         fail("status missing %s" % key)
-if doc["fw_backup"] != 1 or doc["fw_tryboot_hw"] != 0 or doc["fw_tryboot"] != 0 or doc["fw_tryboot_file"] != 0 or doc["fw_staged"] != 0 or doc["version"] != "0.4.40" or doc["fw_booted"] != "unknown":
+if doc["fw_backup"] != 1 or doc["fw_tryboot_hw"] != 0 or doc["fw_tryboot"] != 0 or doc["fw_tryboot_file"] != 0 or doc["fw_staged"] != 0 or doc["version"] != "0.5.1" or doc["fw_booted"] != "unknown":
     fail("initial firmware status %s" % doc)
 if doc.get("fs_mounted") != 1 or doc.get("sd_state") != "virtio" or doc.get("sd_blocks", 0) < 1 or doc.get("sd_error") != "" or doc.get("sd_mode") != "none" or doc.get("sd_clock_hz") != 0:
     fail("sd status %s" % {k: doc.get(k) for k in ("sd_state", "sd_error", "sd_blocks", "fs_mounted", "sd_mode", "sd_clock_hz")})
@@ -3386,12 +3435,12 @@ while time.time() < deadline:
         serial = open(serial_path, "rb").read()
         if b"power: reboot" not in serial or b"power: psci reset" not in serial:
             fail("firmware reboot did not log the reset")
-        if doc.get("fw_booted") != "unknown" or doc.get("fw_result") == "reboot requested" or doc.get("version") != "0.4.40":
+        if doc.get("fw_booted") != "unknown" or doc.get("fw_result") == "reboot requested" or doc.get("version") != "0.5.1":
             fail("boot report %s" % {k: doc.get(k) for k in ("fw_booted", "fw_result", "version")})
         if doc.get("fw_result") != "normal boot":
             fail("stale reboot result %s" % doc.get("fw_result"))
         serial_now = open(serial_path, "rb").read()
-        if b"version 0.4.40" not in serial_now or b"boot unknown" not in serial_now:
+        if b"version 0.5.1" not in serial_now or b"boot unknown" not in serial_now:
             fail("boot log missing version")
         print("reboot", before, doc["uptime"], "banners", old_n, new_n)
         break
@@ -3543,7 +3592,25 @@ fault_case() {
         TESTS_FAILED=$((TESTS_FAILED + 1))
         return
     fi
-    curl -s -u admin:admin --max-time 25 \
+    local get_code token
+    get_code=$(curl -s -u admin:admin -o /dev/null -w "%{http_code}" --max-time 25 \
+        "http://127.0.0.1:${HTTP_HOST_PORT}${path}" || true)
+    if [ "$get_code" != "405" ]; then
+        echo "✗ ${name} fault GET returned ${get_code}"
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+        TESTS_FAILED=$((TESTS_FAILED + 1))
+        return
+    fi
+    token=$(read_csrf)
+    if [ -z "$token" ]; then
+        echo "✗ ${name} fault page had no csrf token"
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+        TESTS_FAILED=$((TESTS_FAILED + 1))
+        return
+    fi
+    curl -s -u admin:admin --max-time 25 -X POST --data "csrf=${token}" \
         "http://127.0.0.1:${HTTP_HOST_PORT}${path}" >/dev/null || true
     sleep 1
     kill "$pid" 2>/dev/null || true
@@ -3666,7 +3733,7 @@ fi # selector
 if want 11; then # selector
 echo ""
 echo "Test 11: Pi 4 image (compile and SD card files only)"
-./scripts/build-pi4.sh >/tmp/build-pi4.txt
+env -u PI_DNS_LAB ./scripts/build-pi4.sh >/tmp/build-pi4.txt
 START_ADDR=$(aarch64-linux-gnu-nm target/aarch64-unknown-none/release/kernel8 | awk '/ _start$/ {print $1}')
 if [ -f boot/pi4/kernel8.img ] && [ -f boot/pi4/config.txt ] \
     && echo "$START_ADDR" | grep -Eq '^0*ffff000000080000$' \
@@ -3853,7 +3920,7 @@ echo "Test 27: QEMU raspi4b smoke (needs QEMU 9.0 or newer)"
 if ! qemu-system-aarch64 -machine help 2>/dev/null | grep -q '^raspi4b '; then
     echo "SKIP raspi4b: this QEMU has no raspi4b machine (need QEMU 9.0 or newer)"
 else
-    ./scripts/build-pi4.sh >/tmp/build-pi4-raspi.txt
+    env -u PI_DNS_LAB ./scripts/build-pi4.sh >/tmp/build-pi4-raspi.txt
     rm -f qemu/raspi4b-sd.img qemu/raspi4b.txt
     dd if=/dev/zero of=qemu/raspi4b-sd.img bs=1M count=8 status=none
     sfdisk --quiet qemu/raspi4b-sd.img <<'EOF'
@@ -3927,7 +3994,7 @@ if want 28; then # selector
 echo ""
 echo "Test 28: Pi 5 image build, and shared code on cortex-a76"
 PI5_OK=1
-if ! ./scripts/build-pi5.sh >/tmp/build-pi5.txt; then
+if ! env -u PI_DNS_LAB ./scripts/build-pi5.sh >/tmp/build-pi5.txt; then
     echo "✗ Pi 5 build failed"
     cat /tmp/build-pi5.txt || true
     PI5_OK=0
@@ -4975,6 +5042,17 @@ listed = doc.get("block_urls") or []
 if not listed or listed[0].get("entries", 0) < 2 or listed[0].get("mtime", 0) <= 0:
     print("url", listed)
     sys.exit(1)
+page = subprocess.check_output(
+    ["curl", "-sf", "-u", "admin:admin", "--max-time", "3",
+     "http://127.0.0.1:%s/config" % http],
+    stderr=subprocess.DEVNULL,
+)
+marker = b'name="csrf" value="'
+at = page.find(marker)
+if at < 0:
+    print("no csrf")
+    sys.exit(1)
+token = page[at + len(marker):].split(b'"', 1)[0].decode()
 got = subprocess.run(
     ["curl", "-s", "-u", "admin:admin", "--max-time", "3",
      "-o", "/tmp/block-get.txt", "-w", "%{http_code}",
@@ -4993,7 +5071,7 @@ if not still or still.get("block_domains", 0) < 2:
 bad = subprocess.run(
     ["curl", "-s", "-u", "admin:admin", "--max-time", "3",
      "-o", "/tmp/block-bad.txt", "-w", "%{http_code}",
-     "-X", "POST", "-d", "confirm=no",
+     "-X", "POST", "-d", "csrf=%s&confirm=no" % token,
      "http://127.0.0.1:%s/debug/crash/block" % http],
     capture_output=True,
 )
@@ -5004,7 +5082,7 @@ if bad_code != "400" or b"confirm=crash" not in bad_body:
     sys.exit(1)
 subprocess.check_output(
     ["curl", "-sf", "-u", "admin:admin", "--max-time", "3",
-     "-X", "POST", "-d", "confirm=crash",
+     "-X", "POST", "-d", "csrf=%s&confirm=crash" % token,
      "http://127.0.0.1:%s/debug/crash/block" % http],
     stderr=subprocess.DEVNULL,
 )

@@ -26,11 +26,12 @@
 //!  20  config_remove(buf, len) -> 0 removed, 1 not found
 //!  21  uptime_secs
 //!  22  cache_entries
-//!  23  fault_guard. Does not return.
-//!  24  fault_text. Does not return.
+//!  23  fault_guard. Lab build only. Does not return. Release returns -1.
+//!  24  fault_text. Lab build only. Does not return. Release returns -1.
 //!  25  http_info(buf, cap) -> "port username"
 //!  26  tick_hz
-//!  27  debug_spin. Arms the EL0 task that never yields. Returns 0.
+//!  27  debug_spin. Lab build only. Arms the EL0 task that never yields.
+//!      Release returns -1.
 //!  28  log_post(ptr, len) -> 0 queued, 1 dropped. Never waits.
 //!  29  log_drain(buf, cap) -> len, or 0. Bytes are level, flags, text.
 //!  30  log_emit(ptr, len). UART plus the recent-log buffer.
@@ -104,10 +105,13 @@ const CONFIG_ADD: u64 = 19;
 const CONFIG_REMOVE: u64 = 20;
 const UPTIME_SECS: u64 = 21;
 const CACHE_ENTRIES: u64 = 22;
+#[cfg(lab_halt)]
 const FAULT_GUARD: u64 = 23;
+#[cfg(lab_halt)]
 const FAULT_TEXT: u64 = 24;
 const HTTP_INFO: u64 = 25;
 const TICK_HZ: u64 = 26;
+#[cfg(lab_halt)]
 const DEBUG_SPIN: u64 = 27;
 const LOG_POST: u64 = 28;
 const LOG_DRAIN: u64 = 29;
@@ -238,10 +242,13 @@ pub fn call(num: u64, args: [u64; 6]) -> u64 {
         CONFIG_REMOVE => config_remove(args[0], args[1]),
         UPTIME_SECS => crate::timer::uptime_secs() as i64,
         CACHE_ENTRIES => crate::dns::cache_entries() as i64,
+        #[cfg(lab_halt)]
         FAULT_GUARD => crate::exception::fault_guard(),
+        #[cfg(lab_halt)]
         FAULT_TEXT => crate::exception::fault_text(),
         HTTP_INFO => config_out(args[0], args[1], crate::config_manager::write_http_info),
         TICK_HZ => crate::timer::TICK_HZ as i64,
+        #[cfg(lab_halt)]
         DEBUG_SPIN => crate::task::arm_spinner(),
         LOG_POST => log_post(args[0], args[1]),
         LOG_DRAIN => log_drain(args[0], args[1]),
