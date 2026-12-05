@@ -9,16 +9,16 @@
 //! core still runs the log task and drains the queue. A nested fault prints
 //! one fixed line and halts, without walking the register frame again.
 
-use core::ptr::addr_of;
-
 core::arch::global_asm!(include_str!("exception.s"));
 
+#[cfg(lab_halt)]
 extern "C" {
     static __text_start: u8;
 }
 
+#[cfg(lab_halt)]
 fn text_start() -> u64 {
-    addr_of!(__text_start) as u64
+    core::ptr::addr_of!(__text_start) as u64
 }
 
 fn guard_page() -> u64 {
@@ -312,7 +312,8 @@ fn halt() -> ! {
     }
 }
 
-/// Authenticated debug path: read the unmapped page under the stack.
+/// Lab build only. Read the unmapped page under the stack.
+#[cfg(lab_halt)]
 pub fn fault_guard() -> ! {
     put("debug fault: read stack guard\r\n");
     let addr = guard_page() as *const u8;
@@ -322,8 +323,9 @@ pub fn fault_guard() -> ! {
     halt();
 }
 
-/// Authenticated debug path: store to kernel .text. The page is read-only
-/// and execute-only from the data side, so this must be a permission fault.
+/// Lab build only. Store to kernel .text. The page is read-only and
+/// execute-only from the data side, so this must be a permission fault.
+#[cfg(lab_halt)]
 pub fn fault_text() -> ! {
     put("debug fault: write kernel text\r\n");
     let addr = text_start() as *mut u8;

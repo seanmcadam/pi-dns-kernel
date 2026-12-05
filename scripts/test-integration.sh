@@ -14,6 +14,9 @@ set -e
 #   ./scripts/test-integration.sh --list
 #
 # Selected tests still run in suite order. The virt image is always built.
+# The script first builds the release image and checks that
+# `/debug/fault/guard` is not in it, then rebuilds with PI_DNS_LAB=1.
+# The guests boot that lab image. Pi 4 and Pi 5 builds stay release.
 # A range cannot cross the gap: the numbers are 1-31 and 52-72.
 #
 # Three guests are shared. The guest is booted when any of its tests is
@@ -325,8 +328,23 @@ VNC_HOST_PORT="${VNC_HOST_PORT:-15900}"
 HOSTFWD="hostfwd=udp::${DNS_HOST_PORT}-:53,hostfwd=tcp::${HTTP_HOST_PORT}-:80,hostfwd=tcp::${TELNET_HOST_PORT}-:23,hostfwd=tcp::${VNC_HOST_PORT}-:5900"
 echo "Using host ports DNS ${DNS_HOST_PORT}, HTTP ${HTTP_HOST_PORT}, telnet ${TELNET_HOST_PORT}, VNC ${VNC_HOST_PORT}"
 
-# Build kernel first
+# Release image: the fault route must not be linked in. The guests boot
+# the lab image, where that route is POST-only and requires csrf.
+env -u PI_DNS_LAB ./scripts/build.sh
+if grep -a -F -q '/debug/fault/guard' boot/kernel8.img; then
+    echo "✗ release image still contains /debug/fault/guard"
+    exit 1
+fi
+echo "✓ release image has no /debug/fault/guard route"
+export PI_DNS_LAB=1
 ./scripts/build.sh
+
+read_csrf() {
+    local page
+    page=$(curl -s -u admin:admin --max-time 25 \
+        "http://127.0.0.1:${HTTP_HOST_PORT}/config" || true)
+    printf '%s' "$page" | python3 -c 'import re,sys; m=re.search(r"name=\"csrf\" value=\"([0-9a-f]+)\"", sys.stdin.read()); print(m.group(1) if m else "", end="")'
+}
 
 if need $FIRST_GUEST; then # selector
 # Start QEMU in background
@@ -856,13 +874,22 @@ echo ""
 echo "Test 17: Preemption while an EL0 task spins"
 UNAUTH_SPIN=$(timeout 5 curl -s -o /dev/null -w "%{http_code}" \
     "http://127.0.0.1:${HTTP_HOST_PORT}/debug/spin" || echo "000")
+GET_SPIN=$(timeout 5 curl -s -u admin:admin -o /dev/null -w "%{http_code}" \
+    "http://127.0.0.1:${HTTP_HOST_PORT}/debug/spin" || echo "000")
+SPIN_CSRF=$(read_csrf)
+NO_CSRF=$(timeout 5 curl -s -u admin:admin -o /dev/null -w "%{http_code}" \
+    -X POST --data "confirm=spin" \
+    "http://127.0.0.1:${HTTP_HOST_PORT}/debug/spin" || echo "000")
 SPIN_BODY=$(timeout 5 curl -s -u admin:admin \
+    -X POST --data "csrf=${SPIN_CSRF}" \
     "http://127.0.0.1:${HTTP_HOST_PORT}/debug/spin" || true)
 sleep 1
 SPIN_DIG=$(timeout 5 dig @127.0.0.1 -p ${DNS_HOST_PORT} test.local +short +time=3 +tries=1 || true)
 SPIN_STATUS=$(timeout 5 curl -s -u admin:admin \
     "http://127.0.0.1:${HTTP_HOST_PORT}/status" || true)
 if [ "$UNAUTH_SPIN" = "401" ] \
+    && [ "$GET_SPIN" = "405" ] \
+    && [ "$NO_CSRF" = "403" ] \
     && echo "$SPIN_BODY" | grep -q "spinning" \
     && echo "$SPIN_DIG" | grep -q "192.168.1.100" \
     && echo "$SPIN_STATUS" | grep -q '"status":"running"'; then
@@ -870,7 +897,7 @@ if [ "$UNAUTH_SPIN" = "401" ] \
     TESTS_PASSED=$((TESTS_PASSED + 1))
 else
     echo "✗ A spinning task starved DNS or HTTP"
-    echo "unauth=$UNAUTH_SPIN"
+    echo "unauth=$UNAUTH_SPIN get=$GET_SPIN nocsrf=$NO_CSRF"
     echo "spin=$SPIN_BODY"
     echo "dig=$SPIN_DIG"
     echo "status=$SPIN_STATUS"
@@ -1290,6 +1317,16 @@ def req(method, path, body=None, timeout=3):
     except Exception as err:
         return 0, str(err).encode()
 
+def csrf():
+    status, page = req("GET", "/")
+    mark = b'name="csrf" value="'
+    at = page.find(mark)
+    if status != 200 or at < 0:
+        fail("csrf token %s" % status)
+    return page[at + len(mark):].split(b'"', 1)[0].decode()
+
+TOKEN = csrf()
+
 status, page = req("GET", "/debug")
 if status != 200 or b"http running restarts=" not in page:
     fail("debug %s %s" % (status, page[:180]))
@@ -1298,7 +1335,7 @@ status, warm = req("GET", "/json/status")
 if status != 200 or b'"heap_used":' not in warm:
     fail("heap before %s %s" % (status, warm[:120]))
 heap_before = int(warm.split(b'"heap_used":', 1)[1].split(b",")[0])
-status, armed = req("POST", "/debug/hold-close", "confirm=hold")
+status, armed = req("POST", "/debug/hold-close", "csrf=%s&confirm=hold" % TOKEN)
 if status != 200 or b"holding" not in armed:
     fail("arm %s %s" % (status, armed[:80]))
 ok = 0
@@ -1322,7 +1359,7 @@ if status != 200:
 after = page.split(b"http running restarts=", 1)[1].split()[0]
 if after != before:
     fail("supervisor restarted http %s -> %s" % (before, after))
-status, released = req("POST", "/debug/hold-close", "confirm=release")
+status, released = req("POST", "/debug/hold-close", "csrf=%s&confirm=release" % TOKEN)
 if status != 200 or b"released" not in released:
     fail("release %s %s" % (status, released[:80]))
 for _ in range(10):
@@ -1413,7 +1450,30 @@ def get(path, authed=True):
     except (urllib.error.URLError, TimeoutError, ConnectionError, OSError):
         return 0, b""
 
+def csrf():
+    status, page = get("/")
+    mark = b'name="csrf" value="'
+    at = page.find(mark)
+    if status != 200 or at < 0:
+        fail("csrf token %s" % status)
+    return page[at + len(mark):].split(b'"', 1)[0].decode()
+
+CSRF = csrf()
+
 def post(path, body):
+    headers = dict(auth)
+    headers["Content-Type"] = "application/x-www-form-urlencoded"
+    body = "csrf=%s&%s" % (CSRF, body)
+    req = urllib.request.Request(base + path, data=body.encode(), headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, resp.read()
+    except urllib.error.HTTPError as err:
+        return err.code, err.read()
+    except (urllib.error.URLError, TimeoutError, ConnectionError, OSError):
+        return 0, b""
+
+def post_bare(path, body):
     headers = dict(auth)
     headers["Content-Type"] = "application/x-www-form-urlencoded"
     req = urllib.request.Request(base + path, data=body.encode(), headers=headers, method="POST")
@@ -1503,6 +1563,9 @@ if status != 405 or b"armed" in body:
 status, body = get("/debug/crash/block")
 if status != 405 or b"armed" in body:
     fail("block get %s %s" % (status, body[:80]))
+status, body = post_bare("/debug/crash/dns", "confirm=crash")
+if status != 403 or body != b"csrf":
+    fail("csrf %s %s" % (status, body[:80]))
 status, body = post("/debug/crash/block", "confirm=no")
 if status != 400 or b"confirm=crash" not in body:
     fail("block confirm %s %s" % (status, body[:80]))
@@ -1521,8 +1584,11 @@ for n in range(3):
     if wait_running("dns", before, 8) is None or not dns_up(8):
         fail("dns did not return after crash %d\n%s" % (n + 1, page()))
 print("dns returned")
+# A finished HTTP socket stays Kind::Closing until the peer is done, and
+# the idle budget is 5 seconds. The sample window has to outlast that,
+# or the socket that served the crash POST is counted as a leak.
 matched = None
-end = time.time() + 5
+end = time.time() + 12
 while time.time() < end:
     text = page()
     if not text or not dns_up(1):
@@ -1814,17 +1880,18 @@ timeout 40 qemu-system-aarch64 \
     >/tmp/qemu-persist-a.txt 2>&1 &
 PERSIST_PID=$!
 sleep 5
+REC_CSRF=$(curl -s -u admin:admin --max-time 25 "http://127.0.0.1:${HTTP_HOST_PORT}/" | python3 -c 'import re,sys; m=re.search(r"name=\"csrf\" value=\"([0-9a-f]+)\"", sys.stdin.read()); print(m.group(1) if m else "", end="")')
 curl -s -u admin:admin --max-time 25 -X POST \
-    --data 'name=added.local&type=A&value=9.9.9.9&ttl=120' \
+    --data "csrf=${REC_CSRF}&name=added.local&type=A&value=9.9.9.9&ttl=120" \
     http://127.0.0.1:${HTTP_HOST_PORT}/records > qemu/record-add.txt || true
 # A second save must also succeed. One leaked volume slot makes this
 # TooManyOpenVolumes even when the first response looked fine.
 curl -s -u admin:admin --max-time 25 -X POST \
-    --data 'name=tmp-again.local&type=A&value=1.2.3.9&ttl=60' \
+    --data "csrf=${REC_CSRF}&name=tmp-again.local&type=A&value=1.2.3.9&ttl=60" \
     http://127.0.0.1:${HTTP_HOST_PORT}/records > qemu/record-add-2.txt || true
 for i in 1 2 3 4 5 6 7 8; do
     curl -s -u admin:admin --max-time 25 -X POST \
-        --data "name=tmp${i}.local&type=A&value=1.2.3.${i}&ttl=60" \
+        --data "csrf=${REC_CSRF}&name=tmp${i}.local&type=A&value=1.2.3.${i}&ttl=60" \
         http://127.0.0.1:${HTTP_HOST_PORT}/records >/dev/null || true
 done
 sleep 1
@@ -1928,6 +1995,8 @@ def req(method, path, body=None, headers=None, auth=True):
     if headers:
         for k, v in headers.items():
             r.add_header(k, v)
+    if method in ("POST", "PUT") and path in ("/config/file/config", "/config/file/log") and not r.has_header("X-csrf"):
+        r.add_header("X-CSRF", TOKEN)
     try:
         if auth:
             resp = opener.open(r, timeout=40)
@@ -1938,6 +2007,16 @@ def req(method, path, body=None, headers=None, auth=True):
         return err.code, err.read()
     except Exception as err:
         return 0, str(err).encode()
+
+def csrf():
+    status, page = req("GET", "/log-config")
+    mark = b'name="csrf" value="'
+    at = page.find(mark)
+    if status != 200 or at < 0:
+        fail("csrf token %s" % status)
+    return page[at + len(mark):].split(b'"', 1)[0].decode()
+
+TOKEN = csrf()
 
 status, _ = req("GET", "/config/file/log", auth=False)
 if status != 401:
@@ -1951,7 +2030,7 @@ if doc.get("version") != 1 or doc.get("max_bytes") != 4096 or doc.get("archives"
 status, page = req("GET", "/logfiles", auth=False)
 if status != 401:
     fail("unauth saved logs %s" % status)
-status, filled = req("POST", "/debug/log-fill", "n=20", {"Content-Type": "application/x-www-form-urlencoded"})
+status, filled = req("POST", "/debug/log-fill", "csrf=%s&n=20" % TOKEN, {"Content-Type": "application/x-www-form-urlencoded"})
 if status != 200:
     fail("log fill %s %s" % (status, filled[:120]))
 status, page = req("GET", "/logfiles")
@@ -2061,7 +2140,7 @@ print("rejections")
 status, page = req("GET", "/log-config")
 if status != 200 or b"4096" not in page or b"65536" not in page or b"1048576" not in page:
     fail("log page %s" % page[:200])
-status, saved = req("POST", "/log-config", "max_bytes=4096&archives=1",
+status, saved = req("POST", "/log-config", "csrf=%s&max_bytes=4096&archives=1" % TOKEN,
                     {"Content-Type": "application/x-www-form-urlencoded"})
 if status != 200 or b"applied" not in saved:
     fail("form %s %s" % (status, saved[:160]))
@@ -2071,7 +2150,7 @@ if form.get("max_bytes") != 4096 or form.get("archives") != 1:
     fail("form did not apply %s" % cur[:200])
 print("form")
 
-status, filled = req("POST", "/debug/log-fill", "n=120",
+status, filled = req("POST", "/debug/log-fill", "csrf=%s&n=120" % TOKEN,
                      {"Content-Type": "application/x-www-form-urlencoded"})
 if status != 200 or b"filled" not in filled:
     fail("fill %s %s" % (status, filled[:120]))
@@ -2106,6 +2185,8 @@ def req(method, path, body=None, headers=None):
     if headers:
         for k, v in headers.items():
             r.add_header(k, v)
+    if method in ("POST", "PUT") and path in ("/config/file/config", "/config/file/log") and not r.has_header("X-csrf"):
+        r.add_header("X-CSRF", DNS_CSRF)
     try:
         resp = opener.open(r, timeout=40)
         return resp.status, resp.read()
@@ -2136,6 +2217,11 @@ print("stats", fields)
 status, form = req("GET", "/dns-config")
 if status != 200 or b"1..=1024" not in form or b"1..=3600" not in form:
     fail("dns config page %s" % form[:240])
+mark = b'name="csrf" value="'
+at = form.find(mark)
+if at < 0:
+    fail("dns config csrf")
+DNS_CSRF = form[at + len(mark):].split(b'"', 1)[0].decode()
 
 status, raw = req("GET", "/config/file/config")
 if status != 200:
@@ -2150,6 +2236,24 @@ if doc["dns"].get("probe_interval_secs") != 5:
     fail("probe interval default %s" % raw[:240])
 if len(raw) > 4096:
     fail("default CONFIG.JSN exceeds 4096")
+bare = urllib.request.Request(base + "/config/file/config", data=kept, method="POST")
+bare.add_header("Content-Type", "application/json")
+try:
+    resp = opener.open(bare, timeout=40)
+    status, denied = resp.status, resp.read()
+except urllib.error.HTTPError as err:
+    status, denied = err.code, err.read()
+if status != 403 or denied != b"csrf":
+    fail("config file without csrf %s %s" % (status, denied[:80]))
+status, now = req("GET", "/config/file/config")
+if now != kept:
+    fail("config file without csrf wrote the file")
+status, applied = req("POST", "/config/file/config", kept.decode(), {"Content-Type": "application/json"})
+if status != 200 or b"applied" not in applied:
+    fail("config file with csrf %s %s" % (status, applied[:160]))
+status, now = req("GET", "/config/file/config")
+if now != kept:
+    fail("config file with csrf changed bytes")
 cases = []
 bad = json.loads(raw)
 bad["dns"]["cache_reap_interval_secs"] = 0
@@ -2194,6 +2298,8 @@ def req_as(op, method, path, body=None, headers=None):
     if headers:
         for k, v in headers.items():
             r.add_header(k, v)
+    if method in ("POST", "PUT") and path in ("/config/file/config", "/config/file/log") and not r.has_header("X-csrf"):
+        r.add_header("X-CSRF", DNS_CSRF)
     try:
         resp = op.open(r, timeout=40)
         return resp.status, resp.read()
@@ -2314,7 +2420,7 @@ print("rejections")
 status, saved = req(
     "POST",
     "/dns-config",
-    "cache_size=1024&cache_reap_interval_secs=1",
+    "csrf=%s&cache_size=1024&cache_reap_interval_secs=1" % DNS_CSRF,
     {"Content-Type": "application/x-www-form-urlencoded"},
 )
 if status != 200 or b'"restart":false' not in saved:
@@ -2322,7 +2428,7 @@ if status != 200 or b'"restart":false' not in saved:
 status, planted = req(
     "POST",
     "/debug/cache-plant",
-    "ttl=1",
+    "csrf=%s&ttl=1" % DNS_CSRF,
     {"Content-Type": "application/x-www-form-urlencoded"},
 )
 if status != 200 or b"planted" not in planted:
@@ -2428,6 +2534,8 @@ def req(method, path, data=None, headers=None, retries=3):
         r = urllib.request.Request(base + path, data=body, method=method)
         for key, value in (headers or {}).items():
             r.add_header(key, value)
+        if method in ("POST", "PUT") and path in ("/config/file/config", "/config/file/log") and not r.has_header("X-csrf"):
+            r.add_header("X-CSRF", DISPLAY_CSRF)
         try:
             with opener.open(r, timeout=40) as resp:
                 conn = resp.headers.get("Connection", "")
@@ -2505,6 +2613,11 @@ if connect() is not None:
 status, page = req("GET", "/display")
 if status != 200 or b"5900" not in page or b"640" not in page or b"480" not in page or b"1..=65535" not in page:
     fail("display page %s %s" % (status, page[:200]))
+mark = b'name="csrf" value="'
+at = page.find(mark)
+if at < 0:
+    fail("display csrf")
+DISPLAY_CSRF = page[at + len(mark):].split(b'"', 1)[0].decode()
 status, debug = req("GET", "/debug")
 row = b""
 for line in debug.splitlines():
@@ -2512,10 +2625,20 @@ for line in debug.splitlines():
         row = line
 if status != 200 or not row.startswith(b"vnc off"):
     fail("vnc not off by default: %s %s" % (status, debug[:400]))
-status, saved = req(
+status, denied = req(
     "POST",
     "/display",
     "vnc=1&vnc_port=5900&vnc_password=&hdmi=0",
+    {"Content-Type": "application/x-www-form-urlencoded"},
+)
+if status != 403 or denied != b"csrf":
+    fail("display without csrf %s %s" % (status, denied[:80]))
+if connect() is not None:
+    fail("display without csrf opened vnc")
+status, saved = req(
+    "POST",
+    "/display",
+    "csrf=%s&vnc=1&vnc_port=5900&vnc_password=&hdmi=0" % DISPLAY_CSRF,
     {"Content-Type": "application/x-www-form-urlencoded"},
 )
 if status != 200 or b'"status":"applied"' not in saved:
@@ -2570,7 +2693,7 @@ if not row.startswith(b"vnc running"):
 status, saved = req(
     "POST",
     "/display",
-    "vnc=0&vnc_port=5900&vnc_password=&hdmi=0",
+    "csrf=%s&vnc=0&vnc_port=5900&vnc_password=&hdmi=0" % DISPLAY_CSRF,
     {"Content-Type": "application/x-www-form-urlencoded"},
 )
 if status != 200 or b'"status":"applied"' not in saved:
@@ -2704,9 +2827,10 @@ else
     echo "✗ VNC display test failed"
     TESTS_FAILED=$((TESTS_FAILED + 6))
 fi
+DISP_CSRF=$(curl -s -u admin:admin --max-time 25 "http://127.0.0.1:${HTTP_HOST_PORT}/display" | python3 -c 'import re,sys; m=re.search(r"name=\"csrf\" value=\"([0-9a-f]+)\"", sys.stdin.read()); print(m.group(1) if m else "", end="")')
 curl -s -u admin:admin --max-time 25 -X POST \
     -H "Content-Type: application/x-www-form-urlencoded" \
-    --data "vnc=0&vnc_port=5900&vnc_password=&hdmi=0" \
+    --data "csrf=${DISP_CSRF}&vnc=0&vnc_port=5900&vnc_password=&hdmi=0" \
     "http://127.0.0.1:${HTTP_HOST_PORT}/display" >/dev/null || true
 fi # selector
 
@@ -2725,12 +2849,26 @@ def fail(msg):
     print(msg)
     sys.exit(1)
 
+def file_csrf():
+    status, page = req("GET", "/")
+    mark = b'name="csrf" value="'
+    at = page.find(mark)
+    if status != 200 or at < 0:
+        fail("csrf token %s" % status)
+    return page[at + len(mark):].split(b'"', 1)[0].decode()
+
+_FILE_CSRF = [None]
+
 def req(method, path, body=None, headers=None):
     data = body.encode() if isinstance(body, str) else body
     r = urllib.request.Request(base + path, data=data, method=method)
     if headers:
         for k, v in headers.items():
             r.add_header(k, v)
+    if method in ("POST", "PUT") and path in ("/config/file/config", "/config/file/log") and not r.has_header("X-csrf"):
+        if _FILE_CSRF[0] is None:
+            _FILE_CSRF[0] = file_csrf()
+        r.add_header("X-CSRF", _FILE_CSRF[0])
     try:
         resp = opener.open(r, timeout=40)
         return resp.status, resp.read()
@@ -2818,12 +2956,26 @@ def fail(msg):
     print(msg)
     sys.exit(1)
 
+def file_csrf():
+    status, page = req("GET", "/")
+    mark = b'name="csrf" value="'
+    at = page.find(mark)
+    if status != 200 or at < 0:
+        fail("csrf token %s" % status)
+    return page[at + len(mark):].split(b'"', 1)[0].decode()
+
+_FILE_CSRF = [None]
+
 def req(method, path, body=None, headers=None):
     data = body.encode() if isinstance(body, str) else body
     r = urllib.request.Request(base + path, data=data, method=method)
     if headers:
         for k, v in headers.items():
             r.add_header(k, v)
+    if method in ("POST", "PUT") and path in ("/config/file/config", "/config/file/log") and not r.has_header("X-csrf"):
+        if _FILE_CSRF[0] is None:
+            _FILE_CSRF[0] = file_csrf()
+        r.add_header("X-CSRF", _FILE_CSRF[0])
     try:
         resp = opener.open(r, timeout=40)
         return resp.status, resp.read()
@@ -3006,10 +3158,16 @@ if doc is None:
 if doc.get("max_bytes") != 4096 or doc.get("archives") != 1:
     fail("settings did not persist %s" % body[:200])
 print("persisted")
+status, home = req("GET", "/")
+mark = b'name="csrf" value="'
+at = home.find(mark)
+if status != 200 or at < 0:
+    fail("csrf token %s" % status)
+LOG_CSRF = home[at + len(mark):].split(b'"', 1)[0].decode()
 status, armed = req(
     "POST",
     "/debug/crash/log",
-    "confirm=crash",
+    "csrf=%s&confirm=crash" % LOG_CSRF,
     {"Content-Type": "application/x-www-form-urlencoded"},
 )
 if status != 200 or b"armed" not in armed:
@@ -3107,9 +3265,20 @@ def req(method, path, data=None, headers=None, auth=True, timeout=40):
     except Exception as err:
         return 0, str(err).encode(), {}
 
-def form(path, fields):
-    body = "&".join("%s=%s" % pair for pair in fields)
+def form(path, fields, csrf=True):
+    pairs = list(fields)
+    if csrf:
+        pairs.append(("csrf", TOKEN))
+    body = "&".join("%s=%s" % pair for pair in pairs)
     return req("POST", path, body, {"Content-Type": "application/x-www-form-urlencoded"})
+
+def read_csrf():
+    status, page, _ = req("GET", "/firmware")
+    mark = b'name="csrf" value="'
+    at = page.find(mark)
+    if status != 200 or at < 0:
+        fail("csrf token %s" % status)
+    return page[at + len(mark):].split(b'"', 1)[0].decode()
 
 def uptime():
     status, page, _ = req("GET", "/status")
@@ -3123,14 +3292,21 @@ if status != 200 or b'href="/firmware"' not in home or b"0.5.2" not in home:
 status, page, _ = req("GET", "/firmware")
 if status != 200 or b"Firmware update" not in page or b"FWTEST.BIN" not in page:
     fail("firmware page %s %s" % (status, page[:300]))
-if b"tryboot flag: no" not in page or b"confirm('Reboot this machine?')" not in page or b"0.5.2" not in page or b"Promote" not in page or b"Rollback" not in page:
+if b"tryboot flag: no" not in page or b"confirm('Reboot this machine?')" not in page or b"0.5.2" not in page or b"Promote" not in page or b"Rollback" not in page or b'name="csrf" value="' not in page:
     fail("firmware page flags %s" % page[:400])
+mark = b'name="csrf" value="'
+TOKEN = page[page.find(mark) + len(mark):].split(b'"', 1)[0].decode()
+if not TOKEN:
+    fail("firmware csrf")
 status, _, _ = req("GET", "/firmware", auth=False)
 if status != 401:
     fail("firmware unauth %s" % status)
 status, _, _ = req("GET", "/firmware/reboot")
 if status != 405:
     fail("GET reboot %s" % status)
+status, body, _ = form("/firmware/reboot", (("confirm", "reboot"), ("tryboot", "0")), csrf=False)
+if status != 403 or body != b"csrf":
+    fail("reboot without csrf %s %s" % (status, body[:120]))
 status, body, _ = form("/firmware/reboot", ())
 if status != 400 or b"Confirmation required" not in body:
     fail("reboot confirm %s %s" % (status, body[:120]))
@@ -3158,20 +3334,20 @@ serial_after = open(serial_path, "rb").read()
 if serial_after.count(MARKER) != banners_before or serial_after.count(b"power: psci reset") != psci_before:
     fail("tryboot=1 reset the guest")
 
-status, body, _ = req("POST", "/firmware/config", "kernel=/etc/passwd\n", {"X-Fw-Kind": "boot", "X-Fw-Commit": "1", "Content-Type": "text/plain"})
+status, body, _ = req("POST", "/firmware/config", "kernel=/etc/passwd\n", {"X-CSRF": TOKEN, "X-Fw-Kind": "boot", "X-Fw-Commit": "1", "Content-Type": "text/plain"})
 if status != 400 or b"kernel" not in body:
     fail("bad boot %s %s" % (status, body[:160]))
 status, saved, _ = req("GET", "/config/file/config")
 if status != 200 or b"version" not in saved:
     fail("config download %s" % status)
 open("/tmp/fw-config.json", "wb").write(saved)
-status, body, _ = req("POST", "/firmware/config", '{"version":1}', {"X-Fw-Kind": "json", "X-Fw-Commit": "1", "Content-Type": "text/plain"})
+status, body, _ = req("POST", "/firmware/config", '{"version":1}', {"X-CSRF": TOKEN, "X-Fw-Kind": "json", "X-Fw-Commit": "1", "Content-Type": "text/plain"})
 if status != 400:
     fail("bad json committed %s %s" % (status, body[:160]))
 status, after, _ = req("GET", "/config/file/config")
 if after != saved:
     fail("invalid json changed CONFIG.JSN")
-status, body, _ = req("POST", "/firmware/config", saved.decode(), {"X-Fw-Kind": "json", "X-Fw-Commit": "0", "Content-Type": "text/plain"})
+status, body, _ = req("POST", "/firmware/config", saved.decode(), {"X-CSRF": TOKEN, "X-Fw-Kind": "json", "X-Fw-Commit": "0", "Content-Type": "text/plain"})
 if status != 200 or b'"status":"valid"' not in body:
     fail("json validate %s %s" % (status, body[:160]))
 status, after, _ = req("GET", "/config/file/config")
@@ -3271,7 +3447,7 @@ big = bytearray((i * 3 + 1) & 0xFF for i in range(2 * 1024 * 1024))
 big[0] = 0x11
 big = bytes(big)
 step = 16384
-def raw_chunk(off, piece, final, sha=None, timeout=40):
+def raw_chunk(off, piece, final, sha=None, timeout=40, csrf=True):
     headers = {
         "Content-Type": "application/octet-stream",
         "X-Fw-Kind": "kernel",
@@ -3279,9 +3455,14 @@ def raw_chunk(off, piece, final, sha=None, timeout=40):
         "X-Fw-Total": str(len(big)),
         "X-Fw-Final": "1" if final else "0",
     }
+    if csrf:
+        headers["X-CSRF"] = TOKEN
     if sha is not None:
         headers["X-Fw-Sha256"] = sha
     return req("POST", "/firmware/chunk", piece, headers, timeout=timeout)
+status, body, _ = raw_chunk(0, b"ab", False, csrf=False)
+if status != 403 or body != b"csrf":
+    fail("chunk without csrf %s %s" % (status, body[:80]))
 off = 0
 t0 = time.time()
 while off < len(big):
@@ -3398,8 +3579,16 @@ while time.time() < deadline:
     time.sleep(0.3)
 else:
     fail("firmware reboot did not come back %s" % samples[-8:])
+TOKEN = read_csrf()
 live_sha = hashlib.sha256(b"K" * 64).hexdigest()
 big_sha = hashlib.sha256(big).hexdigest()
+status, body, _ = form("/firmware/promote", (("confirm", "promote"), ("force", "1")), csrf=False)
+if status != 403 or body != b"csrf":
+    fail("promote without csrf %s %s" % (status, body[:160]))
+time.sleep(0.4)
+doc = uptime()
+if doc.get("fw_result") in ("promoted", "promote failed") or doc.get("fw_phase") == "copying":
+    fail("promote without csrf ran %s %s" % (doc.get("fw_phase"), doc.get("fw_result")))
 status, body, _ = form("/firmware/promote", (("confirm", "promote"),))
 if status != 400 or b"tryboot boot or force" not in body:
     fail("promote without force %s %s" % (status, body[:180]))
@@ -3543,7 +3732,25 @@ fault_case() {
         TESTS_FAILED=$((TESTS_FAILED + 1))
         return
     fi
-    curl -s -u admin:admin --max-time 25 \
+    local get_code token
+    get_code=$(curl -s -u admin:admin -o /dev/null -w "%{http_code}" --max-time 25 \
+        "http://127.0.0.1:${HTTP_HOST_PORT}${path}" || true)
+    if [ "$get_code" != "405" ]; then
+        echo "✗ ${name} fault GET returned ${get_code}"
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+        TESTS_FAILED=$((TESTS_FAILED + 1))
+        return
+    fi
+    token=$(read_csrf)
+    if [ -z "$token" ]; then
+        echo "✗ ${name} fault page had no csrf token"
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+        TESTS_FAILED=$((TESTS_FAILED + 1))
+        return
+    fi
+    curl -s -u admin:admin --max-time 25 -X POST --data "csrf=${token}" \
         "http://127.0.0.1:${HTTP_HOST_PORT}${path}" >/dev/null || true
     sleep 1
     kill "$pid" 2>/dev/null || true
@@ -3666,7 +3873,7 @@ fi # selector
 if want 11; then # selector
 echo ""
 echo "Test 11: Pi 4 image (compile and SD card files only)"
-./scripts/build-pi4.sh >/tmp/build-pi4.txt
+env -u PI_DNS_LAB ./scripts/build-pi4.sh >/tmp/build-pi4.txt
 START_ADDR=$(aarch64-linux-gnu-nm target/aarch64-unknown-none/release/kernel8 | awk '/ _start$/ {print $1}')
 if [ -f boot/pi4/kernel8.img ] && [ -f boot/pi4/config.txt ] \
     && echo "$START_ADDR" | grep -Eq '^0*ffff000000080000$' \
@@ -3853,7 +4060,7 @@ echo "Test 27: QEMU raspi4b smoke (needs QEMU 9.0 or newer)"
 if ! qemu-system-aarch64 -machine help 2>/dev/null | grep -q '^raspi4b '; then
     echo "SKIP raspi4b: this QEMU has no raspi4b machine (need QEMU 9.0 or newer)"
 else
-    ./scripts/build-pi4.sh >/tmp/build-pi4-raspi.txt
+    env -u PI_DNS_LAB ./scripts/build-pi4.sh >/tmp/build-pi4-raspi.txt
     rm -f qemu/raspi4b-sd.img qemu/raspi4b.txt
     dd if=/dev/zero of=qemu/raspi4b-sd.img bs=1M count=8 status=none
     sfdisk --quiet qemu/raspi4b-sd.img <<'EOF'
@@ -3927,7 +4134,7 @@ if want 28; then # selector
 echo ""
 echo "Test 28: Pi 5 image build, and shared code on cortex-a76"
 PI5_OK=1
-if ! ./scripts/build-pi5.sh >/tmp/build-pi5.txt; then
+if ! env -u PI_DNS_LAB ./scripts/build-pi5.sh >/tmp/build-pi5.txt; then
     echo "✗ Pi 5 build failed"
     cat /tmp/build-pi5.txt || true
     PI5_OK=0
@@ -4082,6 +4289,11 @@ if b">Shutdown</button>" not in page or b">Reboot</button>" not in page:
     fail("power buttons missing")
 if b"confirm('Shut down this DNS server?')" not in page or b"confirm('Reboot this DNS server?')" not in page:
     fail("confirmation dialog missing")
+mark = b'name="csrf" value="'
+at = page.find(mark)
+if at < 0:
+    fail("home csrf")
+POWER_CSRF = page[at + len(mark):].split(b'"', 1)[0].decode()
 status, _ = req("GET", "/vnc")
 if status != 405 or connect() is not None:
     fail("GET /vnc changed the server %s" % status)
@@ -4095,7 +4307,7 @@ before = uptime()
 status, body = req(
     "POST",
     "/power",
-    "action=shutdown",
+    "csrf=%s&action=shutdown" % POWER_CSRF,
     {"Content-Type": "application/x-www-form-urlencoded"},
 )
 if status != 400 or b"Confirmation required" not in body:
@@ -4105,7 +4317,7 @@ if uptime() < before:
 status, page = req(
     "POST",
     "/vnc",
-    "action=start",
+    "csrf=%s&action=start" % POWER_CSRF,
     {"Content-Type": "application/x-www-form-urlencoded"},
 )
 if status != 200:
@@ -4121,7 +4333,7 @@ else:
 status, page = req(
     "POST",
     "/vnc",
-    "action=stop",
+    "csrf=%s&action=stop" % POWER_CSRF,
     {"Content-Type": "application/x-www-form-urlencoded"},
 )
 if status != 200:
@@ -4205,7 +4417,20 @@ while time.time() < deadline and before < need:
 if before < need:
     fail("uptime never advanced 10s past %s (now %s)" % (entry, before))
 old_len, old_n = boot_mark()
+status, home = req("GET", "/")
+mark = b'name="csrf" value="'
+at = home.find(mark)
+if status != 200 or at < 0:
+    fail("power csrf %s" % status)
+POWER_CSRF = home[at + len(mark):].split(b'"', 1)[0].decode()
 status, body = req("POST", "/power", "action=reboot&confirm=reboot")
+if status != 403 or body != b"csrf":
+    fail("power without csrf %s %s" % (status, body[:160]))
+if uptime() < before:
+    fail("power without csrf rebooted the guest")
+if boot_mark() != (old_len, old_n):
+    fail("power without csrf reset the guest")
+status, body = req("POST", "/power", "action=reboot&confirm=reboot&csrf=%s" % POWER_CSRF)
 if status != 200 or b"Reboot requested." not in body:
     fail("reboot response %s %s" % (status, body[:200]))
 deadline = time.time() + 60
@@ -4272,7 +4497,14 @@ base = "http://127.0.0.1:%s" % http_port
 auth = urllib.request.HTTPBasicAuthHandler()
 auth.add_password(realm="DNS Server", uri=base, user="admin", passwd="admin")
 opener = urllib.request.build_opener(auth)
-body = "action=shutdown&confirm=shutdown".encode()
+home = opener.open(base + "/", timeout=40).read()
+mark = b'name="csrf" value="'
+at = home.find(mark)
+if at < 0:
+    print("shutdown csrf", file=sys.stderr)
+    sys.exit(1)
+token = home[at + len(mark):].split(b'"', 1)[0].decode()
+body = ("csrf=%s&action=shutdown&confirm=shutdown" % token).encode()
 r = urllib.request.Request(base + "/power", data=body, method="POST")
 r.add_header("Content-Type", "application/x-www-form-urlencoded")
 try:
@@ -4377,19 +4609,28 @@ def wait_up():
         time.sleep(0.5)
     fail("crash guest did not answer")
 
+def csrf():
+    status, page = req("GET", "/")
+    mark = b'name="csrf" value="'
+    at = page.find(mark)
+    if status != 200 or at < 0:
+        fail("csrf token %s" % status)
+    return page[at + len(mark):].split(b'"', 1)[0].decode()
+
 def form(kind):
     return req(
         "POST",
         "/debug/crash",
-        "confirm=crash&kind=%s" % kind,
+        "csrf=%s&confirm=crash&kind=%s" % (CSRF, kind),
         {"Content-Type": "application/x-www-form-urlencoded"},
     )
 
 wait_up()
+CSRF = csrf()
 status, _ = req("GET", "/crash/last", auth=False)
 if status != 401:
     fail("crash unauth %s" % status)
-status, body = req("POST", "/debug/crash", "kind=abort", {"Content-Type": "application/x-www-form-urlencoded"})
+status, body = req("POST", "/debug/crash", "csrf=%s&kind=abort" % CSRF, {"Content-Type": "application/x-www-form-urlencoded"})
 if status != 400 or b"confirm=crash" not in body:
     fail("crash confirm %s %s" % (status, body[:160]))
 def heap_val(page, key):
@@ -4442,11 +4683,13 @@ for kind, needle in (("abort", b"kind data abort"), ("panic", b"kind panic"), ("
     doc = json.loads(raw)
     if doc.get("crash_count", 0) < 1 or "CRASH" not in doc.get("last_crash", ""):
         fail("status crash %s" % doc.get("last_crash"))
+    # A recovered crash resets the guest, so the token from the previous boot is dead.
+    CSRF = csrf()
 print("crash records", doc.get("crash_count"), doc.get("last_crash"))
 status, body = req(
     "POST",
     "/crash/clear",
-    "confirm=no",
+    "csrf=%s&confirm=no" % CSRF,
     {"Content-Type": "application/x-www-form-urlencoded"},
 )
 if status != 400 or b"confirm=clear" not in body:
@@ -4454,7 +4697,7 @@ if status != 400 or b"confirm=clear" not in body:
 status, body = req(
     "POST",
     "/crash/clear",
-    "confirm=clear",
+    "csrf=%s&confirm=clear" % CSRF,
     {"Content-Type": "application/x-www-form-urlencoded"},
 )
 if status != 200 or b"cleared" not in body:
@@ -4476,7 +4719,7 @@ before_banners = boot_banners()
 status, body = req(
     "POST",
     "/power",
-    "action=reboot&confirm=reboot",
+    "csrf=%s&action=reboot&confirm=reboot" % CSRF,
     {"Content-Type": "application/x-www-form-urlencoded"},
 )
 if status != 200 or b"Reboot" not in body:
@@ -4579,16 +4822,25 @@ def wait_serial(needle, tries=80):
         time.sleep(0.5)
     fail("missing %s" % needle)
 
+def csrf():
+    status, page = req("GET", "/")
+    mark = b'name="csrf" value="'
+    at = page.find(mark)
+    if status != 200 or at < 0:
+        fail("csrf token %s" % status)
+    return page[at + len(mark):].split(b'"', 1)[0].decode()
+
 def form(kind):
     return req(
         "POST",
         "/debug/boot",
-        "confirm=boot&kind=%s" % kind,
+        "csrf=%s&confirm=boot&kind=%s" % (CSRF, kind),
         {"Content-Type": "application/x-www-form-urlencoded"},
     )
 
 wait_up()
-status, body = req("POST", "/debug/boot", "kind=hang", {"Content-Type": "application/x-www-form-urlencoded"})
+CSRF = csrf()
+status, body = req("POST", "/debug/boot", "csrf=%s&kind=hang" % CSRF, {"Content-Type": "application/x-www-form-urlencoded"})
 if status != 400 or b"confirm=boot" not in body:
     fail("boot confirm %s %s" % (status, body[:160]))
 status, body = form("hang")
@@ -4596,6 +4848,7 @@ if status != 200 or b"armed" not in body:
     fail("hang %s %s" % (status, body[:160]))
 wait_serial(b"watchdog reset")
 wait_up()
+CSRF = csrf()
 status, raw = req("GET", "/status")
 doc = json.loads(raw)
 if status != 200 or doc.get("last_reset") != "watchdog":
@@ -4950,9 +5203,21 @@ raw_cfg = subprocess.check_output(
 )
 allow_edit = json.loads(raw_cfg)
 allow_edit["block"]["allow"] = ["plain.example", "auth.split.io"]
+home = subprocess.check_output(
+    ["curl", "-sf", "-u", "admin:admin", "--max-time", "3",
+     "http://127.0.0.1:%s/" % http],
+    stderr=subprocess.DEVNULL,
+)
+mark = b'name="csrf" value="'
+at = home.find(mark)
+if at < 0:
+    print("csrf", home[:160])
+    sys.exit(1)
+FILE_CSRF = home[at + len(mark):].split(b'"', 1)[0].decode()
 subprocess.check_output(
     ["curl", "-sf", "-u", "admin:admin", "--max-time", "5",
      "-H", "Content-Type: application/json",
+     "-H", "X-CSRF: %s" % FILE_CSRF,
      "--data-binary", json.dumps(allow_edit),
      "http://127.0.0.1:%s/config/file/config" % http],
     stderr=subprocess.DEVNULL,
@@ -4975,6 +5240,17 @@ listed = doc.get("block_urls") or []
 if not listed or listed[0].get("entries", 0) < 2 or listed[0].get("mtime", 0) <= 0:
     print("url", listed)
     sys.exit(1)
+page = subprocess.check_output(
+    ["curl", "-sf", "-u", "admin:admin", "--max-time", "3",
+     "http://127.0.0.1:%s/config" % http],
+    stderr=subprocess.DEVNULL,
+)
+marker = b'name="csrf" value="'
+at = page.find(marker)
+if at < 0:
+    print("no csrf")
+    sys.exit(1)
+token = page[at + len(marker):].split(b'"', 1)[0].decode()
 got = subprocess.run(
     ["curl", "-s", "-u", "admin:admin", "--max-time", "3",
      "-o", "/tmp/block-get.txt", "-w", "%{http_code}",
@@ -4990,10 +5266,21 @@ still = status()
 if not still or still.get("block_domains", 0) < 2:
     print("get dropped lists", None if still is None else still.get("block_domains"))
     sys.exit(1)
+home = subprocess.check_output(
+    ["curl", "-sf", "-u", "admin:admin", "--max-time", "3",
+     "http://127.0.0.1:%s/" % http],
+    stderr=subprocess.DEVNULL,
+)
+mark = b'name="csrf" value="'
+at = home.find(mark)
+if at < 0:
+    print("csrf", home[:160])
+    sys.exit(1)
+token = home[at + len(mark):].split(b'"', 1)[0].decode()
 bad = subprocess.run(
     ["curl", "-s", "-u", "admin:admin", "--max-time", "3",
      "-o", "/tmp/block-bad.txt", "-w", "%{http_code}",
-     "-X", "POST", "-d", "confirm=no",
+     "-X", "POST", "-d", "csrf=%s&confirm=no" % token,
      "http://127.0.0.1:%s/debug/crash/block" % http],
     capture_output=True,
 )
@@ -5004,7 +5291,7 @@ if bad_code != "400" or b"confirm=crash" not in bad_body:
     sys.exit(1)
 subprocess.check_output(
     ["curl", "-sf", "-u", "admin:admin", "--max-time", "3",
-     "-X", "POST", "-d", "confirm=crash",
+     "-X", "POST", "-d", "csrf=%s&confirm=crash" % token,
      "http://127.0.0.1:%s/debug/crash/block" % http],
     stderr=subprocess.DEVNULL,
 )
@@ -5071,6 +5358,7 @@ except OSError:
 subprocess.check_output(
     ["curl", "-sf", "-u", "admin:admin", "--max-time", "5",
      "-H", "Content-Type: application/json",
+     "-H", "X-CSRF: %s" % FILE_CSRF,
      "--data-binary", json.dumps(empty),
      "http://127.0.0.1:%s/config/file/config" % http],
     stderr=subprocess.DEVNULL,
@@ -5090,6 +5378,7 @@ else:
 subprocess.check_output(
     ["curl", "-sf", "-u", "admin:admin", "--max-time", "5",
      "-H", "Content-Type: application/json",
+     "-H", "X-CSRF: %s" % FILE_CSRF,
      "--data-binary", json.dumps(allow_edit),
      "http://127.0.0.1:%s/config/file/config" % http],
     stderr=subprocess.DEVNULL,
@@ -5124,6 +5413,7 @@ def post_config(doc):
     subprocess.check_output(
         ["curl", "-sf", "-u", "admin:admin", "--max-time", "5",
          "-H", "Content-Type: application/json",
+         "-H", "X-CSRF: %s" % FILE_CSRF,
          "--data-binary", json.dumps(doc),
          "http://127.0.0.1:%s/config/file/config" % http],
         stderr=subprocess.DEVNULL,
@@ -5817,8 +6107,9 @@ INITIAL_SAFE=$(echo "$SAFE_STATUS" | python3 -c "import json,sys; d=json.load(sy
 INITIAL_COUNT=$(echo "$SAFE_STATUS" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('crash_count', 0))" 2>/dev/null || echo "0")
 
 # Clear crashes via HTTP endpoint
+SAFE_CSRF=$(curl -s -u admin:admin --max-time 10 "http://127.0.0.1:${HTTP_HOST_PORT}/" | python3 -c 'import re,sys; m=re.search(r"name=\"csrf\" value=\"([0-9a-f]+)\"", sys.stdin.read()); print(m.group(1) if m else "", end="")')
 CLEAR_RESULT=$(curl -s -u admin:admin --max-time 10 -X POST \
-    --data "clear=crash" \
+    --data "csrf=${SAFE_CSRF}&clear=crash" \
     "http://127.0.0.1:${HTTP_HOST_PORT}/debug/crash" 2>/dev/null || echo "")
 
 sleep 1
@@ -5864,7 +6155,20 @@ BLOCKCFG_OFF=$((2048 * 512))
 cat > /tmp/blockcfg-config.json <<'EOF'
 {"version":1,"network":{"mode":"dhcp","ip":"10.0.2.15","netmask":"255.255.255.0","gateway":"10.0.2.2","timeout_ms":3000},"dns":{"cache_size":1024,"cache_reap_interval_secs":5,"upstreams":["8.8.8.8"],"blocklist":[],"records":[]},"http":{"port":80,"username":"admin","password":"admin"},"display":{"vnc":0,"vnc_port":5900,"vnc_password":"","hdmi":0},"block":{"enabled":1,"refresh_secs":86400,"urls":["https://example.com/hosts.txt","https://example.com/b.txt"],"allow":["ads.example"]}}
 EOF
-mcopy -i qemu/blockcfg-disk.img@@${BLOCKCFG_OFF} /tmp/blockcfg-config.json ::CONFIG.JSN
+BLOCKCFG_SEEDED=0
+if mcopy -i qemu/blockcfg-disk.img@@${BLOCKCFG_OFF} /tmp/blockcfg-config.json ::CONFIG.JSN; then
+    BLOCKCFG_SEEDED=1
+else
+    echo "mcopy CONFIG.JSN failed, reformatting the block config disk"
+    mkfs.vfat -F 32 -n PI4DNS --offset 2048 qemu/blockcfg-disk.img >/dev/null
+    if mcopy -i qemu/blockcfg-disk.img@@${BLOCKCFG_OFF} /tmp/blockcfg-config.json ::CONFIG.JSN; then
+        BLOCKCFG_SEEDED=1
+    fi
+fi
+if [ "$BLOCKCFG_SEEDED" -ne 1 ]; then
+    echo "✗ could not seed CONFIG.JSN for the BLOCK.JSN migration"
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+else
 timeout 40 qemu-system-aarch64 \
     -M virt,gic-version=2 -cpu cortex-a72 -smp 4 -m 512M \
     -kernel boot/kernel8.img \
@@ -6040,10 +6344,21 @@ auth = urllib.request.HTTPBasicAuthHandler()
 auth.add_password(realm="DNS Server", uri=base, user="admin", passwd="admin")
 opener = urllib.request.build_opener(auth)
 
+def file_csrf():
+    with opener.open(base + "/", timeout=10) as resp:
+        page = resp.read()
+    mark = b'name="csrf" value="'
+    at = page.find(mark)
+    if at < 0:
+        print("csrf", page[:160])
+        sys.exit(1)
+    return page[at + len(mark):].split(b'"', 1)[0].decode()
+
 def post(doc):
     body = json.dumps(doc).encode()
     req = urllib.request.Request(base + "/config/file/config", data=body, method="POST")
     req.add_header("Content-Type", "application/json")
+    req.add_header("X-CSRF", file_csrf())
     try:
         resp = opener.open(req, timeout=10)
         raw = resp.read()
@@ -6157,9 +6472,20 @@ cfg["block"]["urls"].append("https://example.com/one-more.txt")
 auth = urllib.request.HTTPBasicAuthHandler()
 auth.add_password(realm="DNS Server", uri=base, user="admin", passwd="admin")
 opener = urllib.request.build_opener(auth)
+def file_csrf():
+    with opener.open(base + "/", timeout=10) as resp:
+        page = resp.read()
+    mark = b'name="csrf" value="'
+    at = page.find(mark)
+    if at < 0:
+        print("csrf", page[:160])
+        sys.exit(1)
+    return page[at + len(mark):].split(b'"', 1)[0].decode()
+
 body = json.dumps(cfg).encode()
 req = urllib.request.Request(base + "/config/file/config", data=body, method="POST")
 req.add_header("Content-Type", "application/json")
+req.add_header("X-CSRF", file_csrf())
 try:
     resp = opener.open(req, timeout=10)
     print("cap post accepted", resp.status, resp.read()[:120])
@@ -6201,12 +6527,30 @@ cfg["block"]["urls"] = ["https://example.com/hosts.txt"]
 auth = urllib.request.HTTPBasicAuthHandler()
 auth.add_password(realm="DNS Server", uri=base, user="admin", passwd="admin")
 opener = urllib.request.build_opener(auth)
+def file_csrf():
+    with opener.open(base + "/", timeout=10) as resp:
+        page = resp.read()
+    mark = b'name="csrf" value="'
+    at = page.find(mark)
+    if at < 0:
+        raise SystemExit("csrf")
+    return page[at + len(mark):].split(b'"', 1)[0].decode()
+
 body = json.dumps(cfg).encode()
 req = urllib.request.Request(base + "/config/file/config", data=body, method="POST")
 req.add_header("Content-Type", "application/json")
+req.add_header("X-CSRF", file_csrf())
 opener.open(req, timeout=10).read()
 PY
     fi
+    # The refusal is logged after the save returns. The UART line can land
+    # a moment later, so wait for it before the guest is stopped.
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        if grep -q "BLOCK.JSN unreadable, left in place" qemu/blockcfg-b.txt 2>/dev/null; then
+            break
+        fi
+        sleep 0.3
+    done
     kill $BLOCKCFG_PID 2>/dev/null || true
     wait $BLOCKCFG_PID 2>/dev/null || true
     rm -f /tmp/blockcfg-block-after.json /tmp/blockcfg-garbage-out.json
@@ -6233,6 +6577,7 @@ if [ "$BLOCKCFG_OK" -eq 1 ]; then
 else
     echo "✗ BLOCK.JSN migration failed"
     TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
 fi
 fi # selector
 

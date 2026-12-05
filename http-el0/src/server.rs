@@ -28,12 +28,13 @@ static WAITING: [AtomicU32; HTTP_WORKERS] = [
 use crate::syscall::{
     sys, AUTH, BLOCK, BLOCK_ABSENT, BOARD, BOOT, CACHE_ENTRIES, CACHE_PLANT, CLOCK, CONFIG_ADD,
     CONFIG_READ, CONFIG_RECORDS, CONFIG_REMOVE, CONFIG_SET_CACHE, CONFIG_WRITE, CRASH, CSRF,
-    DEBUG_CRASH, DEBUG_SPIN, DEBUG_STATUS, DISPLAY_IO, DISPLAY_SET, EAGAIN, EXIT, FAULT_GUARD,
-    FAULT_TEXT, HDMI_CONSOLE, HEAP, HTTP_HOLD, HTTP_INFO, LOG_FILE, LOG_FILL, LOG_RECENT,
-    LOG_RELOAD, NET_ARM, NET_COUNTERS, NET_EXTRA, POWER, SD_STATUS, TCP_ACCEPT, TCP_LISTEN,
-    TCP_RECV, TCP_SEND, TICK_HZ, TIME_MS, UPSTREAM_HEALTH, UPTIME_SECS, VCLOG_READ, VNC_CTRL,
-    YIELD,
+    DEBUG_STATUS, DISPLAY_IO, DISPLAY_SET, EAGAIN, EXIT, HDMI_CONSOLE, HEAP, HTTP_HOLD, HTTP_INFO,
+    LOG_FILE, LOG_FILL, LOG_RECENT, LOG_RELOAD, NET_ARM, NET_COUNTERS, NET_EXTRA, POWER, SD_STATUS,
+    TCP_ACCEPT, TCP_LISTEN, TCP_RECV, TCP_SEND, TICK_HZ, TIME_MS, UPSTREAM_HEALTH, UPTIME_SECS,
+    VCLOG_READ, VNC_CTRL, YIELD,
 };
+#[cfg(lab_halt)]
+use crate::syscall::{DEBUG_CRASH, DEBUG_SPIN, FAULT_GUARD, FAULT_TEXT};
 
 pub fn run() -> ! {
     let listen = sys(TCP_LISTEN, 80, 0, 0, 0, 0, 0);
@@ -304,23 +305,27 @@ fn handle(request: &HttpRequest) -> HttpResponse {
         "/debug/hold-close" => handle_hold_close(request),
         "/debug/cache-plant" => handle_cache_plant(request),
         "/debug" => handle_debug(),
-        "/debug/spin" => handle_spin(),
+        #[cfg(lab_halt)]
+        "/debug/spin" => handle_spin(request),
+        #[cfg(lab_halt)]
         "/debug/crash/dns" => handle_crash(request, 0, 0),
+        #[cfg(lab_halt)]
         "/debug/crash/http" => handle_crash(request, 1, 0),
+        #[cfg(lab_halt)]
         "/debug/crash/spin" => handle_crash(request, 2, 0),
+        #[cfg(lab_halt)]
         "/debug/crash/log" => handle_crash(request, 3, 0),
+        #[cfg(lab_halt)]
         "/debug/crash/telnet" => handle_crash(request, 4, 0),
+        #[cfg(lab_halt)]
         "/debug/crash/block" => handle_crash(request, 7, 0),
         "/blocklist" => blocklist_json(),
+        #[cfg(lab_halt)]
         "/debug/crash/telnet-worker" => handle_crash(request, 4, 1),
-        "/debug/fault/guard" => {
-            let _ = sys(FAULT_GUARD, 0, 0, 0, 0, 0, 0);
-            loop {}
-        }
-        "/debug/fault/text" => {
-            let _ = sys(FAULT_TEXT, 0, 0, 0, 0, 0, 0);
-            loop {}
-        }
+        #[cfg(lab_halt)]
+        "/debug/fault/guard" => handle_fault(request, FAULT_GUARD),
+        #[cfg(lab_halt)]
+        "/debug/fault/text" => handle_fault(request, FAULT_TEXT),
         "/debug/crash" => handle_debug_crash(request),
         "/debug/boot" => handle_debug_boot(request),
         "/crash/last" => handle_crash_body(2),
@@ -335,6 +340,9 @@ fn handle_log_config(request: &HttpRequest) -> HttpResponse {
         HttpMethod::GET => log_config_page(),
         HttpMethod::POST => {
             let body = core::str::from_utf8(&request.body).unwrap_or("");
+            if let Some(response) = csrf_form_denied(body) {
+                return response;
+            }
             let max = form_value(body, "max_bytes").unwrap_or("");
             let archives = form_value(body, "archives").unwrap_or("");
             let json = format!("{{\"version\":1,\"max_bytes\":{max},\"archives\":{archives}}}");
@@ -346,6 +354,7 @@ fn handle_log_config(request: &HttpRequest) -> HttpResponse {
 
 fn log_config_page() -> HttpResponse {
     let current = json_block(&read_config_file(1).unwrap_or_default());
+    let token = csrf_token();
     let html = format!(
         r#"<!DOCTYPE html>
 <html><body>
@@ -355,6 +364,7 @@ fn log_config_page() -> HttpResponse {
 <p>Current:</p>
 {current}
 <form method="POST" action="/log-config">
+<input type="hidden" name="csrf" value="{token}">
 <label>max_bytes <input name="max_bytes" required></label>
 <label>archives <input name="archives" required></label>
 <button type="submit">Save</button>
@@ -371,6 +381,9 @@ fn handle_dns_config(request: &HttpRequest) -> HttpResponse {
         HttpMethod::GET => dns_config_page(),
         HttpMethod::POST => {
             let body = core::str::from_utf8(&request.body).unwrap_or("");
+            if let Some(response) = csrf_form_denied(body) {
+                return response;
+            }
             let slots = form_value(body, "cache_size")
                 .and_then(|text| text.parse().ok())
                 .unwrap_or(0u64);
@@ -407,6 +420,7 @@ fn handle_dns_config(request: &HttpRequest) -> HttpResponse {
 
 fn dns_config_page() -> HttpResponse {
     let current = json_block(&read_config_file(0).unwrap_or_default());
+    let token = csrf_token();
     let html = format!(
         r#"<!DOCTYPE html>
 <html><body>
@@ -418,6 +432,7 @@ fn dns_config_page() -> HttpResponse {
 <p>Current:</p>
 {current}
 <form method="POST" action="/dns-config">
+<input type="hidden" name="csrf" value="{token}">
 <label>cache_size <input name="cache_size" required></label>
 <label>cache_reap_interval_secs <input name="cache_reap_interval_secs" required></label>
 <button type="submit">Save</button>
@@ -871,11 +886,7 @@ fn import_is_form(request: &HttpRequest, body: &str) -> bool {
 }
 
 fn import_notice(imported: &config::AdlistImport) -> String {
-    let lists = if imported.added == 1 {
-        "list"
-    } else {
-        "lists"
-    };
+    let lists = if imported.added == 1 { "list" } else { "lists" };
     let lines = if imported.repeated == 1 {
         "line"
     } else {
@@ -883,7 +894,9 @@ fn import_notice(imported: &config::AdlistImport) -> String {
     };
     alloc::format!(
         "Import added {} {lists}. {} already stored. {} repeated {lines} kept once.",
-        imported.added, imported.already, imported.repeated,
+        imported.added,
+        imported.already,
+        imported.repeated,
     )
 }
 
@@ -949,6 +962,22 @@ fn csrf_rejected() -> HttpResponse {
     let mut response = HttpResponse::new(403, "Forbidden");
     response.set_body(b"csrf");
     response
+}
+
+pub(super) fn csrf_form_denied(body: &str) -> Option<HttpResponse> {
+    if config::csrf_matches(&csrf_token(), body) {
+        None
+    } else {
+        Some(csrf_rejected())
+    }
+}
+
+pub(super) fn csrf_header_denied(request: &HttpRequest) -> Option<HttpResponse> {
+    if config::csrf_header_matches(&csrf_token(), request.get_header("X-CSRF")) {
+        None
+    } else {
+        Some(csrf_rejected())
+    }
 }
 
 fn handle_block_file(request: &HttpRequest) -> HttpResponse {
@@ -1021,6 +1050,9 @@ fn handle_display(request: &HttpRequest) -> HttpResponse {
         HttpMethod::GET => display_page(),
         HttpMethod::POST => {
             let body = core::str::from_utf8(&request.body).unwrap_or("");
+            if let Some(response) = csrf_form_denied(body) {
+                return response;
+            }
             let vnc = form_value(body, "vnc")
                 .and_then(|text| text.parse().ok())
                 .unwrap_or(2u64);
@@ -1076,6 +1108,9 @@ fn handle_vnc(request: &HttpRequest) -> HttpResponse {
         return HttpResponse::new(405, "Method Not Allowed");
     }
     let body = core::str::from_utf8(&request.body).unwrap_or("");
+    if let Some(response) = csrf_form_denied(body) {
+        return response;
+    }
     let op = match form_value(body, "action") {
         Some("start") => 1,
         Some("stop") => 2,
@@ -1092,6 +1127,9 @@ fn handle_power(request: &HttpRequest) -> HttpResponse {
         return HttpResponse::new(405, "Method Not Allowed");
     }
     let body = core::str::from_utf8(&request.body).unwrap_or("");
+    if let Some(response) = csrf_form_denied(body) {
+        return response;
+    }
     let action = form_value(body, "action").unwrap_or("");
     let confirm = form_value(body, "confirm").unwrap_or("");
     let op = if action == "shutdown" && confirm == "shutdown" {
@@ -1118,28 +1156,40 @@ pub(super) fn bad_request(message: &str) -> HttpResponse {
     response
 }
 
-fn vnc_block() -> String {
+fn vnc_block(token: &str) -> String {
     let state = sys(VNC_CTRL, 0, 0, 0, 0, 0, 0);
     let (word, button) = match state {
         1 => (
             "running",
-            "<form method=\"POST\" action=\"/vnc\"><button type=\"submit\" name=\"action\" value=\"stop\">Stop</button></form>",
+            format!(
+                "<form method=\"POST\" action=\"/vnc\"><input type=\"hidden\" name=\"csrf\" value=\"{token}\"><button type=\"submit\" name=\"action\" value=\"stop\">Stop</button></form>"
+            ),
         ),
-        2 => ("starting", "<button type=\"button\" disabled>Starting</button>"),
-        3 => ("stopping", "<button type=\"button\" disabled>Stopping</button>"),
+        2 => (
+            "starting",
+            String::from("<button type=\"button\" disabled>Starting</button>"),
+        ),
+        3 => (
+            "stopping",
+            String::from("<button type=\"button\" disabled>Stopping</button>"),
+        ),
         4 => (
             "failed",
-            "<form method=\"POST\" action=\"/vnc\"><p>The VNC process failed.</p><button type=\"submit\" name=\"action\" value=\"start\">Start</button></form>",
+            format!(
+                "<form method=\"POST\" action=\"/vnc\"><input type=\"hidden\" name=\"csrf\" value=\"{token}\"><p>The VNC process failed.</p><button type=\"submit\" name=\"action\" value=\"start\">Start</button></form>"
+            ),
         ),
         _ => (
             "off",
-            "<form method=\"POST\" action=\"/vnc\"><button type=\"submit\" name=\"action\" value=\"start\">Start</button></form>",
+            format!(
+                "<form method=\"POST\" action=\"/vnc\"><input type=\"hidden\" name=\"csrf\" value=\"{token}\"><button type=\"submit\" name=\"action\" value=\"start\">Start</button></form>"
+            ),
         ),
     };
     format!("<h2>VNC</h2><p>VNC process: {word}</p>{button}")
 }
 
-fn power_block() -> String {
+fn power_block(token: &str) -> String {
     let state = sys(POWER, 0, 0, 0, 0, 0, 0);
     let banner = match state {
         1 => "<p>Shutdown requested.</p>",
@@ -1149,14 +1199,18 @@ fn power_block() -> String {
         _ => "",
     };
     let forms = if state == 1 || state == 2 {
-        ""
+        String::new()
     } else {
-        "<form method=\"POST\" action=\"/power\" onsubmit=\"return confirm('Shut down this DNS server?');\">\
+        format!(
+            "<form method=\"POST\" action=\"/power\" onsubmit=\"return confirm('Shut down this DNS server?');\">\
+<input type=\"hidden\" name=\"csrf\" value=\"{token}\">\
 <label><input type=\"checkbox\" name=\"confirm\" value=\"shutdown\" required> Confirm shutdown</label>\
 <button type=\"submit\" name=\"action\" value=\"shutdown\">Shutdown</button></form>\
 <form method=\"POST\" action=\"/power\" onsubmit=\"return confirm('Reboot this DNS server?');\">\
+<input type=\"hidden\" name=\"csrf\" value=\"{token}\">\
 <label><input type=\"checkbox\" name=\"confirm\" value=\"reboot\" required> Confirm reboot</label>\
 <button type=\"submit\" name=\"action\" value=\"reboot\">Reboot</button></form>"
+        )
     };
     format!(
         "<h2>Power</h2><p>Shutdown and reboot act on this machine. They do not affect the computer showing this page.</p>{banner}{forms}"
@@ -1165,8 +1219,9 @@ fn power_block() -> String {
 
 fn display_page() -> HttpResponse {
     let current = json_block(&read_config_file(0).unwrap_or_default());
+    let token = csrf_token();
     let present = sys(DISPLAY_IO, 7, 0, 0, 0, 0, 0);
-    let vnc_block = vnc_block();
+    let vnc_block = vnc_block(&token);
     let hdmi = if present == 1 {
         "this board has an HDMI process"
     } else {
@@ -1182,6 +1237,7 @@ fn display_page() -> HttpResponse {
 <p>Current:</p>
 {current}
 <form method="POST" action="/display">
+<input type="hidden" name="csrf" value="{token}">
 <label>vnc <input name="vnc" required></label>
 <label>vnc_port <input name="vnc_port" required></label>
 <label>vnc_password <input name="vnc_password"></label>
@@ -1199,6 +1255,9 @@ fn handle_cache_plant(request: &HttpRequest) -> HttpResponse {
         return HttpResponse::new(405, "Method Not Allowed");
     }
     let body = core::str::from_utf8(&request.body).unwrap_or("");
+    if let Some(response) = csrf_form_denied(body) {
+        return response;
+    }
     let ttl = form_value(body, "ttl")
         .and_then(|text| text.parse().ok())
         .unwrap_or(0u64);
@@ -1225,6 +1284,9 @@ fn handle_config_file(request: &HttpRequest, which: u64) -> HttpResponse {
             response
         }
         HttpMethod::POST | HttpMethod::PUT => {
+            if let Some(response) = csrf_header_denied(request) {
+                return response;
+            }
             let Ok(text) = core::str::from_utf8(&request.body) else {
                 return bad_json("malformed json");
             };
@@ -1239,6 +1301,9 @@ fn handle_hold_close(request: &HttpRequest) -> HttpResponse {
         return HttpResponse::new(405, "Method Not Allowed");
     }
     let body = core::str::from_utf8(&request.body).unwrap_or("");
+    if let Some(response) = csrf_form_denied(body) {
+        return response;
+    }
     let op = match form_value(body, "confirm") {
         Some("hold") => 1,
         Some("release") => 0,
@@ -1258,6 +1323,9 @@ fn handle_log_fill(request: &HttpRequest) -> HttpResponse {
         return HttpResponse::new(405, "Method Not Allowed");
     }
     let body = core::str::from_utf8(&request.body).unwrap_or("");
+    if let Some(response) = csrf_form_denied(body) {
+        return response;
+    }
     let count = form_value(body, "n")
         .and_then(|text| text.parse().ok())
         .unwrap_or(0u64);
@@ -1349,6 +1417,9 @@ fn handle_debug_crash(request: &HttpRequest) -> HttpResponse {
         return HttpResponse::new(405, "Method Not Allowed");
     }
     let body = core::str::from_utf8(&request.body).unwrap_or("");
+    if let Some(response) = csrf_form_denied(body) {
+        return response;
+    }
     if form_value(body, "confirm") != Some("crash") {
         return bad_request("confirm=crash required\n");
     }
@@ -1372,6 +1443,9 @@ fn handle_crash_clear(request: &HttpRequest) -> HttpResponse {
         return HttpResponse::new(405, "Method Not Allowed");
     }
     let body = core::str::from_utf8(&request.body).unwrap_or("");
+    if let Some(response) = csrf_form_denied(body) {
+        return response;
+    }
     if form_value(body, "confirm") != Some("clear") {
         return bad_request("confirm=clear required\n");
     }
@@ -1464,6 +1538,9 @@ fn handle_debug_boot(request: &HttpRequest) -> HttpResponse {
         return HttpResponse::new(405, "Method Not Allowed");
     }
     let body = core::str::from_utf8(&request.body).unwrap_or("");
+    if let Some(response) = csrf_form_denied(body) {
+        return response;
+    }
     if form_value(body, "confirm") != Some("boot") {
         return bad_request("confirm=boot required\n");
     }
@@ -1522,7 +1599,33 @@ fn boot_fields() -> String {
     )
 }
 
-fn handle_spin() -> HttpResponse {
+/// POST plus the same form csrf check as the other `/debug/*` writes.
+#[cfg(lab_halt)]
+fn lab_halt_gate(request: &HttpRequest) -> Result<(), HttpResponse> {
+    if request.method != HttpMethod::POST {
+        return Err(HttpResponse::new(405, "Method Not Allowed"));
+    }
+    let body = core::str::from_utf8(&request.body).unwrap_or("");
+    if let Some(response) = csrf_form_denied(body) {
+        return Err(response);
+    }
+    Ok(())
+}
+
+#[cfg(lab_halt)]
+fn handle_fault(request: &HttpRequest, call: u64) -> HttpResponse {
+    if let Err(response) = lab_halt_gate(request) {
+        return response;
+    }
+    let _ = sys(call, 0, 0, 0, 0, 0, 0);
+    loop {}
+}
+
+#[cfg(lab_halt)]
+fn handle_spin(request: &HttpRequest) -> HttpResponse {
+    if let Err(response) = lab_halt_gate(request) {
+        return response;
+    }
     let _ = sys(DEBUG_SPIN, 0, 0, 0, 0, 0, 0);
     HttpResponse::ok("spinning\n")
 }
@@ -1550,9 +1653,10 @@ fn handle_debug() -> HttpResponse {
     response
 }
 
+#[cfg(lab_halt)]
 fn handle_crash(request: &HttpRequest, slot: u64, worker: u64) -> HttpResponse {
-    if request.method != HttpMethod::POST {
-        return HttpResponse::new(405, "Method Not Allowed");
+    if let Err(response) = lab_halt_gate(request) {
+        return response;
     }
     let body = core::str::from_utf8(&request.body).unwrap_or("");
     if form_value(body, "confirm") != Some("crash") {
@@ -1586,18 +1690,20 @@ fn check_auth(request: &HttpRequest) -> bool {
 }
 
 fn handle_index() -> HttpResponse {
+    let token = csrf_token();
     let mut rows = String::new();
     for record in load_records() {
         rows.push_str(&format!(
             "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>\
 <form method=\"POST\" action=\"/records/delete\" style=\"display:inline\">\
+<input type=\"hidden\" name=\"csrf\" value=\"{token}\">\
 <input type=\"hidden\" name=\"name\" value=\"{}\"><button type=\"submit\">Remove</button></form>\
 </td></tr>",
             record.name, record.kind, record.value, record.ttl, record.name
         ));
     }
-    let vnc_block = vnc_block();
-    let power_block = power_block();
+    let vnc_block = vnc_block(&token);
+    let power_block = power_block(&token);
     let version = version::VERSION;
     let html = format!(
         r#"<!DOCTYPE html>
@@ -1627,6 +1733,7 @@ fn handle_index() -> HttpResponse {
     </table>
     <h2>Add a record</h2>
     <form method="POST" action="/records">
+        <input type="hidden" name="csrf" value="{token}">
         <input name="name" placeholder="name" required>
         <select name="type"><option>A</option><option>AAAA</option><option>CNAME</option><option>PTR</option></select>
         <input name="value" placeholder="value" required>
@@ -1661,6 +1768,7 @@ fn handle_index() -> HttpResponse {
 fn status_html() -> HttpResponse {
     let version = version::VERSION;
     let script = http_server::STATUS_SCRIPT;
+    let token = csrf_token();
     let html = format!(
         r#"<!DOCTYPE html>
 <html><head>
@@ -1724,6 +1832,7 @@ a{{color:#0645ad}}
 </dl>
 <p><a href="/crash/list">Crash list</a> · <a href="/crash/last">Last crash</a></p>
 <form method="POST" action="/crash/clear" onsubmit="return confirm('Clear crash logs on this machine?');">
+<input type="hidden" name="csrf" value="{token}">
 <label><input type="checkbox" name="confirm" value="clear" required> Confirm clear</label>
 <button type="submit">Clear crash logs</button>
 </form>
@@ -2676,6 +2785,9 @@ fn records_json() -> HttpResponse {
 
 fn add_record_from_body(request: &HttpRequest) -> HttpResponse {
     let body = core::str::from_utf8(&request.body).unwrap_or("");
+    if let Some(response) = csrf_form_denied(body) {
+        return response;
+    }
     let name = form_value(body, "name").unwrap_or("");
     let record_type = form_value(body, "type").unwrap_or("A");
     let value = form_value(body, "value").unwrap_or("");
@@ -2701,6 +2813,9 @@ fn add_record_from_body(request: &HttpRequest) -> HttpResponse {
 
 fn delete_record_from_body(request: &HttpRequest) -> HttpResponse {
     let body = core::str::from_utf8(&request.body).unwrap_or("");
+    if let Some(response) = csrf_form_denied(body) {
+        return response;
+    }
     let name = form_value(body, "name").unwrap_or("");
     match sys(
         CONFIG_REMOVE,
