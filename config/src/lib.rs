@@ -56,6 +56,66 @@ pub const UPSTREAM_MAX: usize = 8;
 pub const BLOCK_MAX: usize = 32;
 pub const NAME_MAX: usize = 64;
 pub const SECRET_MAX: usize = 32;
+/// Longest username or password the auth syscall will compare. A longer
+/// guess is rejected before [`constant_time_eq`]. The walk is always this
+/// many bytes, so a short guess and a long guess take the same number of
+/// steps.
+pub const AUTH_SECRET_MAX: usize = 64;
+
+/// Compare `secret` and `guess` without stopping at the first mismatch.
+///
+/// The loop always runs [`AUTH_SECRET_MAX`] times. It does not finish early
+/// when a byte differs, and it does not read past that bound, so the number
+/// of steps does not follow the length of `guess`. A length difference is
+/// mixed into the accumulator. Inputs longer than the bound do not match.
+#[inline(never)]
+pub fn constant_time_eq(secret: &[u8], guess: &[u8]) -> bool {
+    let mut acc = length_mix(secret.len(), guess.len());
+    let mut index = 0;
+    while index < AUTH_SECRET_MAX {
+        acc |= masked_byte(secret, index) ^ masked_byte(guess, index);
+        // SAFETY: `acc` is a local byte. A volatile store keeps this step in
+        // the walk so the compiler cannot turn the loop into an early-exit
+        // compare.
+        unsafe {
+            core::ptr::write_volatile(&mut acc, acc);
+        }
+        index += 1;
+    }
+    // SAFETY: same local byte. The read is the result of every step above.
+    unsafe { core::ptr::read_volatile(&acc) == 0 }
+}
+
+fn length_mix(left: usize, right: usize) -> u8 {
+    let mut acc = 0u8;
+    let diff = left ^ right;
+    let mut shift = 0u32;
+    while shift < usize::BITS {
+        acc |= ((diff >> shift) & 0xff) as u8;
+        shift += 8;
+    }
+    acc |= u8::from(left > AUTH_SECRET_MAX);
+    acc |= u8::from(right > AUTH_SECRET_MAX);
+    acc
+}
+
+/// One byte of `bytes`, or 0 when `index` is past the end. Every call reads
+/// one byte. The extra reads are a stack zero, so a short slice does not
+/// skip the load.
+fn masked_byte(bytes: &[u8], index: usize) -> u8 {
+    let dummy = 0u8;
+    let in_range = index < bytes.len();
+    let ptr = if in_range {
+        // SAFETY: `index` is inside `bytes`, so the offset stays in range.
+        unsafe { bytes.as_ptr().add(index) }
+    } else {
+        &dummy
+    };
+    // SAFETY: `ptr` is either a byte of `bytes` or the local `dummy`.
+    let raw = unsafe { core::ptr::read_volatile(ptr) };
+    raw & u8::from(in_range).wrapping_neg()
+}
+
 pub const TTL_MAX: u64 = 86_400;
 pub const PORT_MAX: u64 = 65_535;
 /// VNC listens here unless `display.vnc_port` says otherwise.
@@ -3233,5 +3293,45 @@ mod tests {
         let ok = posted_adlists("adlists=https%3A%2F%2Fexample.com%2Fa.txt%0A").unwrap();
         assert_eq!(ok, "https://example.com/a.txt\n");
         assert!(posted_adlists("csrf=abcdef").is_err());
+    }
+
+    #[test]
+    fn constant_time_eq_matches_equal_secrets() {
+        assert!(constant_time_eq(b"admin", b"admin"));
+        assert!(constant_time_eq(b"a", b"a"));
+        let full = [0x5au8; AUTH_SECRET_MAX];
+        assert!(constant_time_eq(&full, &full));
+        let mut other = full;
+        other[AUTH_SECRET_MAX - 1] ^= 1;
+        assert!(!constant_time_eq(&full, &other));
+    }
+
+    #[test]
+    fn constant_time_eq_rejects_different_secrets() {
+        assert!(!constant_time_eq(b"admin", b"admiN"));
+        assert!(!constant_time_eq(b"admin", b"Xdmin"));
+        assert!(!constant_time_eq(b"admin", b"admiX"));
+        assert!(!constant_time_eq(b"password", b"passwort"));
+    }
+
+    #[test]
+    fn constant_time_eq_rejects_different_lengths() {
+        assert!(!constant_time_eq(b"admin", b"adminx"));
+        assert!(!constant_time_eq(b"admin", b"admi"));
+        assert!(!constant_time_eq(b"admin", b""));
+        assert!(!constant_time_eq(b"", b"admin"));
+        let mut long = Vec::new();
+        long.extend_from_slice(b"admin");
+        long.resize(AUTH_SECRET_MAX + 8, b'a');
+        assert!(!constant_time_eq(b"admin", &long));
+        assert!(!constant_time_eq(&long, b"admin"));
+        assert!(!constant_time_eq(&long, &long));
+    }
+
+    #[test]
+    fn constant_time_eq_handles_empty() {
+        assert!(constant_time_eq(b"", b""));
+        assert!(!constant_time_eq(b"", b"\0"));
+        assert!(!constant_time_eq(b"\0", b""));
     }
 }

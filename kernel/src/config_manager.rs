@@ -1069,12 +1069,16 @@ pub fn write_upstreams(out: &mut [u8]) -> Option<usize> {
     Some(used)
 }
 
-pub fn credentials_match(user: &str, pass: &str) -> bool {
+/// Both sides are compared in full. A mismatch does not skip the rest of
+/// the password, and a wrong username does not skip the password compare.
+pub fn credentials_match(user: &[u8], pass: &[u8]) -> bool {
     let current = CURRENT.lock();
     let Some(config) = current.as_ref() else {
         return false;
     };
-    config.http.username == user && config.http.password == pass
+    let user_ok = config::constant_time_eq(config.http.username.as_bytes(), user);
+    let pass_ok = config::constant_time_eq(config.http.password.as_bytes(), pass);
+    user_ok & pass_ok
 }
 
 /// `port username` without the password. The HTTP task builds `/config` from this.
