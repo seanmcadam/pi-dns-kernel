@@ -1273,6 +1273,9 @@ fn handle_config_file(request: &HttpRequest, which: u64) -> HttpResponse {
             response
         }
         HttpMethod::POST | HttpMethod::PUT => {
+            if let Some(response) = csrf_header_denied(request) {
+                return response;
+            }
             let Ok(text) = core::str::from_utf8(&request.body) else {
                 return bad_json("malformed json");
             };

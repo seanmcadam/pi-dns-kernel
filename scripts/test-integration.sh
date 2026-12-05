@@ -1950,6 +1950,8 @@ def req(method, path, body=None, headers=None, auth=True):
     if headers:
         for k, v in headers.items():
             r.add_header(k, v)
+    if method in ("POST", "PUT") and path in ("/config/file/config", "/config/file/log") and not r.has_header("X-csrf"):
+        r.add_header("X-CSRF", TOKEN)
     try:
         if auth:
             resp = opener.open(r, timeout=40)
@@ -2138,6 +2140,8 @@ def req(method, path, body=None, headers=None):
     if headers:
         for k, v in headers.items():
             r.add_header(k, v)
+    if method in ("POST", "PUT") and path in ("/config/file/config", "/config/file/log") and not r.has_header("X-csrf"):
+        r.add_header("X-CSRF", DNS_CSRF)
     try:
         resp = opener.open(r, timeout=40)
         return resp.status, resp.read()
@@ -2187,6 +2191,24 @@ if doc["dns"].get("probe_interval_secs") != 5:
     fail("probe interval default %s" % raw[:240])
 if len(raw) > 4096:
     fail("default CONFIG.JSN exceeds 4096")
+bare = urllib.request.Request(base + "/config/file/config", data=kept, method="POST")
+bare.add_header("Content-Type", "application/json")
+try:
+    resp = opener.open(bare, timeout=40)
+    status, denied = resp.status, resp.read()
+except urllib.error.HTTPError as err:
+    status, denied = err.code, err.read()
+if status != 403 or denied != b"csrf":
+    fail("config file without csrf %s %s" % (status, denied[:80]))
+status, now = req("GET", "/config/file/config")
+if now != kept:
+    fail("config file without csrf wrote the file")
+status, applied = req("POST", "/config/file/config", kept.decode(), {"Content-Type": "application/json"})
+if status != 200 or b"applied" not in applied:
+    fail("config file with csrf %s %s" % (status, applied[:160]))
+status, now = req("GET", "/config/file/config")
+if now != kept:
+    fail("config file with csrf changed bytes")
 cases = []
 bad = json.loads(raw)
 bad["dns"]["cache_reap_interval_secs"] = 0
@@ -2231,6 +2253,8 @@ def req_as(op, method, path, body=None, headers=None):
     if headers:
         for k, v in headers.items():
             r.add_header(k, v)
+    if method in ("POST", "PUT") and path in ("/config/file/config", "/config/file/log") and not r.has_header("X-csrf"):
+        r.add_header("X-CSRF", DNS_CSRF)
     try:
         resp = op.open(r, timeout=40)
         return resp.status, resp.read()
@@ -2465,6 +2489,8 @@ def req(method, path, data=None, headers=None, retries=3):
         r = urllib.request.Request(base + path, data=body, method=method)
         for key, value in (headers or {}).items():
             r.add_header(key, value)
+        if method in ("POST", "PUT") and path in ("/config/file/config", "/config/file/log") and not r.has_header("X-csrf"):
+            r.add_header("X-CSRF", DISPLAY_CSRF)
         try:
             with opener.open(r, timeout=40) as resp:
                 conn = resp.headers.get("Connection", "")
@@ -2778,12 +2804,26 @@ def fail(msg):
     print(msg)
     sys.exit(1)
 
+def file_csrf():
+    status, page = req("GET", "/")
+    mark = b'name="csrf" value="'
+    at = page.find(mark)
+    if status != 200 or at < 0:
+        fail("csrf token %s" % status)
+    return page[at + len(mark):].split(b'"', 1)[0].decode()
+
+_FILE_CSRF = [None]
+
 def req(method, path, body=None, headers=None):
     data = body.encode() if isinstance(body, str) else body
     r = urllib.request.Request(base + path, data=data, method=method)
     if headers:
         for k, v in headers.items():
             r.add_header(k, v)
+    if method in ("POST", "PUT") and path in ("/config/file/config", "/config/file/log") and not r.has_header("X-csrf"):
+        if _FILE_CSRF[0] is None:
+            _FILE_CSRF[0] = file_csrf()
+        r.add_header("X-CSRF", _FILE_CSRF[0])
     try:
         resp = opener.open(r, timeout=40)
         return resp.status, resp.read()
@@ -2871,12 +2911,26 @@ def fail(msg):
     print(msg)
     sys.exit(1)
 
+def file_csrf():
+    status, page = req("GET", "/")
+    mark = b'name="csrf" value="'
+    at = page.find(mark)
+    if status != 200 or at < 0:
+        fail("csrf token %s" % status)
+    return page[at + len(mark):].split(b'"', 1)[0].decode()
+
+_FILE_CSRF = [None]
+
 def req(method, path, body=None, headers=None):
     data = body.encode() if isinstance(body, str) else body
     r = urllib.request.Request(base + path, data=data, method=method)
     if headers:
         for k, v in headers.items():
             r.add_header(k, v)
+    if method in ("POST", "PUT") and path in ("/config/file/config", "/config/file/log") and not r.has_header("X-csrf"):
+        if _FILE_CSRF[0] is None:
+            _FILE_CSRF[0] = file_csrf()
+        r.add_header("X-CSRF", _FILE_CSRF[0])
     try:
         resp = opener.open(r, timeout=40)
         return resp.status, resp.read()
@@ -5086,9 +5140,21 @@ raw_cfg = subprocess.check_output(
 )
 allow_edit = json.loads(raw_cfg)
 allow_edit["block"]["allow"] = ["plain.example", "auth.split.io"]
+home = subprocess.check_output(
+    ["curl", "-sf", "-u", "admin:admin", "--max-time", "3",
+     "http://127.0.0.1:%s/" % http],
+    stderr=subprocess.DEVNULL,
+)
+mark = b'name="csrf" value="'
+at = home.find(mark)
+if at < 0:
+    print("csrf", home[:160])
+    sys.exit(1)
+FILE_CSRF = home[at + len(mark):].split(b'"', 1)[0].decode()
 subprocess.check_output(
     ["curl", "-sf", "-u", "admin:admin", "--max-time", "5",
      "-H", "Content-Type: application/json",
+     "-H", "X-CSRF: %s" % FILE_CSRF,
      "--data-binary", json.dumps(allow_edit),
      "http://127.0.0.1:%s/config/file/config" % http],
     stderr=subprocess.DEVNULL,
@@ -5218,6 +5284,7 @@ except OSError:
 subprocess.check_output(
     ["curl", "-sf", "-u", "admin:admin", "--max-time", "5",
      "-H", "Content-Type: application/json",
+     "-H", "X-CSRF: %s" % FILE_CSRF,
      "--data-binary", json.dumps(empty),
      "http://127.0.0.1:%s/config/file/config" % http],
     stderr=subprocess.DEVNULL,
@@ -5237,6 +5304,7 @@ else:
 subprocess.check_output(
     ["curl", "-sf", "-u", "admin:admin", "--max-time", "5",
      "-H", "Content-Type: application/json",
+     "-H", "X-CSRF: %s" % FILE_CSRF,
      "--data-binary", json.dumps(allow_edit),
      "http://127.0.0.1:%s/config/file/config" % http],
     stderr=subprocess.DEVNULL,
@@ -5271,6 +5339,7 @@ def post_config(doc):
     subprocess.check_output(
         ["curl", "-sf", "-u", "admin:admin", "--max-time", "5",
          "-H", "Content-Type: application/json",
+         "-H", "X-CSRF: %s" % FILE_CSRF,
          "--data-binary", json.dumps(doc),
          "http://127.0.0.1:%s/config/file/config" % http],
         stderr=subprocess.DEVNULL,
@@ -6188,10 +6257,21 @@ auth = urllib.request.HTTPBasicAuthHandler()
 auth.add_password(realm="DNS Server", uri=base, user="admin", passwd="admin")
 opener = urllib.request.build_opener(auth)
 
+def file_csrf():
+    with opener.open(base + "/", timeout=10) as resp:
+        page = resp.read()
+    mark = b'name="csrf" value="'
+    at = page.find(mark)
+    if at < 0:
+        print("csrf", page[:160])
+        sys.exit(1)
+    return page[at + len(mark):].split(b'"', 1)[0].decode()
+
 def post(doc):
     body = json.dumps(doc).encode()
     req = urllib.request.Request(base + "/config/file/config", data=body, method="POST")
     req.add_header("Content-Type", "application/json")
+    req.add_header("X-CSRF", file_csrf())
     try:
         resp = opener.open(req, timeout=10)
         raw = resp.read()
@@ -6305,9 +6385,20 @@ cfg["block"]["urls"].append("https://example.com/one-more.txt")
 auth = urllib.request.HTTPBasicAuthHandler()
 auth.add_password(realm="DNS Server", uri=base, user="admin", passwd="admin")
 opener = urllib.request.build_opener(auth)
+def file_csrf():
+    with opener.open(base + "/", timeout=10) as resp:
+        page = resp.read()
+    mark = b'name="csrf" value="'
+    at = page.find(mark)
+    if at < 0:
+        print("csrf", page[:160])
+        sys.exit(1)
+    return page[at + len(mark):].split(b'"', 1)[0].decode()
+
 body = json.dumps(cfg).encode()
 req = urllib.request.Request(base + "/config/file/config", data=body, method="POST")
 req.add_header("Content-Type", "application/json")
+req.add_header("X-CSRF", file_csrf())
 try:
     resp = opener.open(req, timeout=10)
     print("cap post accepted", resp.status, resp.read()[:120])
@@ -6349,9 +6440,19 @@ cfg["block"]["urls"] = ["https://example.com/hosts.txt"]
 auth = urllib.request.HTTPBasicAuthHandler()
 auth.add_password(realm="DNS Server", uri=base, user="admin", passwd="admin")
 opener = urllib.request.build_opener(auth)
+def file_csrf():
+    with opener.open(base + "/", timeout=10) as resp:
+        page = resp.read()
+    mark = b'name="csrf" value="'
+    at = page.find(mark)
+    if at < 0:
+        raise SystemExit("csrf")
+    return page[at + len(mark):].split(b'"', 1)[0].decode()
+
 body = json.dumps(cfg).encode()
 req = urllib.request.Request(base + "/config/file/config", data=body, method="POST")
 req.add_header("Content-Type", "application/json")
+req.add_header("X-CSRF", file_csrf())
 opener.open(req, timeout=10).read()
 PY
     fi
