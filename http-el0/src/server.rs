@@ -31,7 +31,8 @@ use crate::syscall::{
     DEBUG_CRASH, DEBUG_SPIN, DEBUG_STATUS, DISPLAY_IO, DISPLAY_SET, EAGAIN, EXIT, FAULT_GUARD,
     FAULT_TEXT, HDMI_CONSOLE, HEAP, HTTP_HOLD, HTTP_INFO, LOG_FILE, LOG_FILL, LOG_RECENT,
     LOG_RELOAD, NET_ARM, NET_COUNTERS, NET_EXTRA, POWER, SD_STATUS, TCP_ACCEPT, TCP_LISTEN,
-    TCP_RECV, TCP_SEND, TICK_HZ, UPSTREAM_HEALTH, UPTIME_SECS, VCLOG_READ, VNC_CTRL, YIELD,
+    TCP_RECV, TCP_SEND, TICK_HZ, TIME_MS, UPSTREAM_HEALTH, UPTIME_SECS, VCLOG_READ, VNC_CTRL,
+    YIELD,
 };
 
 pub fn run() -> ! {
@@ -105,6 +106,12 @@ fn handoff(conn: u32) -> bool {
 /// A caller that is not logged in cannot make a worker hold a large body.
 const HEADER_LIMIT: usize = 4096;
 
+/// Pause after a rejected login, before the 401 is sent. A correct password
+/// never reaches this. The wait yields on the kernel timer, so DNS, the NIC,
+/// and the other HTTP workers keep running. The listen socket budget already
+/// caps how many guesses can be in flight at once.
+const FAILED_LOGIN_DELAY_MS: u64 = 250;
+
 fn serve(conn: i64) {
     let mut buf: Vec<u8> = Vec::new();
     let header_len = loop {
@@ -130,6 +137,7 @@ fn serve(conn: i64) {
         return;
     };
     if !check_auth(&request) {
+        pause_failed_login();
         send_response(conn, &HttpResponse::unauthorized());
         return;
     }
@@ -3022,6 +3030,17 @@ fn send_log_file(conn: i64, name: &str) {
 
 fn yield_now() {
     let _ = sys(YIELD, 0, 0, 0, 0, 0, 0);
+}
+
+fn time_ms() -> u64 {
+    sys(TIME_MS, 0, 0, 0, 0, 0, 0) as u64
+}
+
+fn pause_failed_login() {
+    let end = time_ms().saturating_add(FAILED_LOGIN_DELAY_MS);
+    while time_ms() < end {
+        yield_now();
+    }
 }
 
 /// A full job ring returns EAGAIN and puts the descriptor back. Leaving

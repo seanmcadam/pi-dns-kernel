@@ -21,7 +21,9 @@
 //!  15  config_blocklist(buf, cap) -> len
 //!  16  config_cache_size
 //!  17  set_cache_entries(n)
-//!  18  auth(user, user_len, pass, pass_len) -> 0 if the pair matches
+//!  18  auth(user, user_len, pass, pass_len) -> 0 if the pair matches.
+//!      The compare does not stop at the first mismatch. A guess longer
+//!      than [`config::AUTH_SECRET_MAX`] is rejected before that compare.
 //!  19  config_add(buf, len). buf is "name TYPE value ttl"
 //!  20  config_remove(buf, len) -> 0 removed, 1 not found
 //!  21  uptime_secs
@@ -1702,20 +1704,22 @@ fn copy_user(ptr: u64, dst: &mut [u8]) -> bool {
 }
 
 fn auth(user: u64, user_len: u64, pass: u64, pass_len: u64) -> i64 {
-    if user_len == 0 || user_len > 64 || pass_len > 64 {
+    let max = config::AUTH_SECRET_MAX as u64;
+    if user_len == 0 || user_len > max || pass_len > max {
         return EINVAL;
     }
-    let mut user_buf = [0u8; 64];
-    let mut pass_buf = [0u8; 64];
+    let mut user_buf = [0u8; config::AUTH_SECRET_MAX];
+    let mut pass_buf = [0u8; config::AUTH_SECRET_MAX];
     if !copy_user(user, &mut user_buf[..user_len as usize]) {
         return EFAULT;
     }
     if pass_len > 0 && !copy_user(pass, &mut pass_buf[..pass_len as usize]) {
         return EFAULT;
     }
-    let user_text = core::str::from_utf8(&user_buf[..user_len as usize]).unwrap_or("");
-    let pass_text = core::str::from_utf8(&pass_buf[..pass_len as usize]).unwrap_or("");
-    if crate::config_manager::credentials_match(user_text, pass_text) {
+    if crate::config_manager::credentials_match(
+        &user_buf[..user_len as usize],
+        &pass_buf[..pass_len as usize],
+    ) {
         0
     } else {
         -1
