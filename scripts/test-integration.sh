@@ -529,7 +529,7 @@ if timeout 5 curl -s -u admin:admin "http://127.0.0.1:${HTTP_HOST_PORT}/status" 
 import json, sys
 need = (
     "status", "uptime", "ticks", "tick_hz", "dns_port", "http_port",
-    "cache_entries", "upstreams", "nic_irqs", "rx_packets", "tx_packets",
+    "cache_entries", "upstreams", "nic_irqs", "blk_irqs", "rx_packets", "tx_packets",
     "net_busy_ms", "net_idle_ms",
     "arp_requests_tx", "arp_replies_rx", "arp_cache_hits", "arp_cache_misses",
     "dns_inflight", "upstream_timeouts",
@@ -545,7 +545,7 @@ need = (
     "heap_used", "heap_peak", "heap_size",
     "block_state", "block_stage", "block_percent", "block_domains", "block_queries", "block_used", "block_size", "block_urls",
 )
-counts = ("nic_irqs", "rx_packets", "tx_packets", "net_busy_ms", "net_idle_ms")
+counts = ("nic_irqs", "blk_irqs", "rx_packets", "tx_packets", "net_busy_ms", "net_idle_ms")
 extra = (
     "arp_requests_tx", "arp_replies_rx", "arp_cache_hits", "arp_cache_misses",
     "dns_inflight", "upstream_timeouts",
@@ -3993,10 +3993,10 @@ timeout 30 qemu-system-aarch64 \
 IRQ_PID=$!
 sleep 6
 timeout 5 dig @127.0.0.1 -p ${DNS_HOST_PORT} test.local +short +time=3 +tries=1 >/tmp/irq-dig.txt 2>&1 || true
-# Quiet window. NIC and idle counters come from /json/status. The serial
-# log must not grow a [status] line. Block IRQ totals were only printed
-# on that line; the block device is checked through sd_state, sd_blocks,
-# and the one-time virtio-blk registration log.
+# Quiet window. NIC, block, and idle counters come from /json/status.
+# The serial log must not grow a [status] line. blk_irqs is the same
+# counter the old line printed, and it is non-zero once the block
+# device is live.
 IRQ_RC=0
 python3 - "${HTTP_HOST_PORT}" <<'PY' || IRQ_RC=$?
 import json, subprocess, sys, time
@@ -4022,7 +4022,7 @@ if base is None:
     print("no /json/status document")
     sys.exit(1)
 need = (
-    "nic_irqs", "rx_packets", "tx_packets", "net_busy_ms", "net_idle_ms",
+    "nic_irqs", "blk_irqs", "rx_packets", "tx_packets", "net_busy_ms", "net_idle_ms",
     "sd_state", "sd_blocks",
 )
 for key in need:
@@ -4048,17 +4048,21 @@ if b"[status]" in serial:
     print("status line still on the serial console")
     sys.exit(1)
 nic = cur["nic_irqs"]
+blk = cur["blk_irqs"]
 blocks = cur["sd_blocks"]
 state = cur["sd_state"]
 idle_d = cur["net_idle_ms"] - base["net_idle_ms"]
 busy_d = cur["net_busy_ms"] - base["net_busy_ms"]
 print(
-    "nic=%s sd=%s blocks=%s idle_d=%s busy_d=%s rx=%s tx=%s"
-    % (nic, state, blocks, idle_d, busy_d, cur["rx_packets"], cur["tx_packets"])
+    "nic=%s blk=%s sd=%s blocks=%s idle_d=%s busy_d=%s rx=%s tx=%s"
+    % (nic, blk, state, blocks, idle_d, busy_d, cur["rx_packets"], cur["tx_packets"])
 )
 open("/tmp/irq-samples.txt", "w").write(json.dumps(cur) + "\n")
 if not isinstance(nic, int) or isinstance(nic, bool) or nic <= 0:
     print("counts nic=%s" % nic)
+    sys.exit(1)
+if not isinstance(blk, int) or isinstance(blk, bool) or blk <= 0:
+    print("blk_irqs", blk)
     sys.exit(1)
 if state != "virtio" or not isinstance(blocks, int) or isinstance(blocks, bool) or blocks < 1:
     print("block device sd=%s blocks=%s" % (state, blocks))
@@ -4074,10 +4078,13 @@ try:
 except (subprocess.CalledProcessError, json.JSONDecodeError, OSError) as exc:
     print("status page", exc)
     sys.exit(1)
-for key in ("nic_irqs", "rx_packets", "tx_packets", "net_busy_ms", "net_idle_ms"):
+for key in ("nic_irqs", "blk_irqs", "rx_packets", "tx_packets", "net_busy_ms", "net_idle_ms"):
     if key not in page or not isinstance(page[key], int) or isinstance(page[key], bool):
         print("/status field", key, page.get(key))
         sys.exit(1)
+if page["blk_irqs"] <= 0:
+    print("/status blk_irqs", page["blk_irqs"])
+    sys.exit(1)
 sys.exit(0)
 PY
 kill $IRQ_PID 2>/dev/null || true

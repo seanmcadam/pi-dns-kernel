@@ -172,11 +172,14 @@ try that, set `network.speed` to `100` in `CONFIG.JSN` (or build with
 often a gratuitous ARP is sent after the address is installed. The Pi 4
 default when the key is absent is 2 seconds. `0` sends one.
 Probe steps are also logged as `[OK]`, `[WARN]`, and `[FAIL]` lines in
-the scrolling region. `nic=` in
-the `[status]` line is a GIC interrupt count. Zero there does not mean
-the controller is missing. QEMU raspi4b has no GENET block, so that
-image prints `[FAIL] GENET revision register is not present` and
-`[WARN] No NIC`.
+the scrolling region. NIC and block IRQ totals, packet counts, and the
+owner's busy and idle time are not reprinted there. Those counters are
+`nic_irqs`, `blk_irqs`, `rx_packets`, `tx_packets`, `net_busy_ms`, and
+`net_idle_ms` on `/status` and `/json/status`. The pinned HDMI rows
+still show the link, the address, and the driver's `tx`, `rx`, and
+`rxE` counts. A zero `nic_irqs` does not mean the controller is missing.
+QEMU raspi4b has no GENET block, so that image prints
+`[FAIL] GENET revision register is not present` and `[WARN] No NIC`.
 
 Pi 4 `phy-mode` is `rgmii-rxid`. The PHY adds the RX clock delay and the
 MAC adds the 2 ns TX delay (`ID_MODE_DIS` clear, `RGMII_MODE_EN` set).
