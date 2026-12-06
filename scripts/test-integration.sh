@@ -388,7 +388,7 @@ if grep -q "DNS Server ready" qemu/boot-output.txt && \
    grep -q "MMU and caches enabled" qemu/boot-output.txt && \
    grep -q "Entered at EL1" qemu/boot-output.txt && \
    grep -q "Running at EL1" qemu/boot-output.txt && \
-   grep -q "version 0.5.2" qemu/boot-output.txt && \
+   grep -q "version 0.5.3" qemu/boot-output.txt && \
    grep -q "boot unknown" qemu/boot-output.txt; then
     echo "✓ Kernel booted successfully"
     TESTS_PASSED=$((TESTS_PASSED + 1))
@@ -502,7 +502,7 @@ echo "Test 5: HTTP GET /status"
 if command -v curl &> /dev/null; then
     if timeout 5 curl -s -u admin:admin http://127.0.0.1:${HTTP_HOST_PORT}/status > qemu/http-status.txt 2>&1; then
         RESULT=$(cat qemu/http-status.txt)
-        if echo "$RESULT" | grep -q '"status":"running"' && echo "$RESULT" | grep -q '"version":"0.5.2"'; then
+        if echo "$RESULT" | grep -q '"status":"running"' && echo "$RESULT" | grep -q '"version":"0.5.3"'; then
             echo "✓ HTTP request successful, server is running"
             TESTS_PASSED=$((TESTS_PASSED + 1))
         else
@@ -703,7 +703,7 @@ if html.lstrip().startswith("{"):
 if forced.get("status") != "running" or plain.get("status") != "running":
     print("json", forced.get("status"), plain.get("status"))
     sys.exit(1)
-if forced.get("version") != plain.get("version") or "0.5.2" not in html:
+if forced.get("version") != plain.get("version") or "0.5.3" not in html:
     print("version", forced.get("version"), plain.get("version"))
     sys.exit(1)
 if "<pre>" not in dns_page or "&quot;upstreams&quot;: [" not in dns_page:
@@ -1703,18 +1703,24 @@ if b"supervisor dns" not in buf:
 if not dns_up(8):
     fail("dns did not return while telnet was connected")
 deadline = time.time() + 6
-grew = False
+logged = False
+console = b""
 while time.time() < deadline:
     try:
         console = open("qemu/supervisor-console.txt", "rb").read()
     except FileNotFoundError:
         console = b""
-    if b"[status]" in console[mark:]:
-        grew = True
+    if b"[status]" in console:
+        fail("scrolling [status] line is still on the console")
+    new = console[mark:]
+    if b"elfault dns" in new or b"supervisor dns" in new:
+        logged = True
         break
     time.sleep(0.4)
-if not grew:
-    fail("console produced no status line during the restart")
+if b"[status]" in console:
+    fail("scrolling [status] line is still on the console")
+if not logged:
+    fail("console did not log the dns restart")
 print("console and telnet")
 for sock in clients:
     try:
@@ -1746,7 +1752,7 @@ then
     TESTS_PASSED=$((TESTS_PASSED + 1))
     echo "✓ A faulted telnet worker freed its slot and the others kept streaming"
     TESTS_PASSED=$((TESTS_PASSED + 1))
-    echo "✓ Console and telnet both moved during a restart"
+    echo "✓ Console logged the restart and did not scroll [status]"
     TESTS_PASSED=$((TESTS_PASSED + 1))
     echo "✓ User pages, ASIDs, and fds returned to the baseline"
     TESTS_PASSED=$((TESTS_PASSED + 1))
@@ -3287,12 +3293,12 @@ def uptime():
     return json.loads(page)
 
 status, home, _ = req("GET", "/")
-if status != 200 or b'href="/firmware"' not in home or b"0.5.2" not in home:
+if status != 200 or b'href="/firmware"' not in home or b"0.5.3" not in home:
     fail("home missing firmware link %s" % home[:300])
 status, page, _ = req("GET", "/firmware")
 if status != 200 or b"Firmware update" not in page or b"FWTEST.BIN" not in page:
     fail("firmware page %s %s" % (status, page[:300]))
-if b"tryboot flag: no" not in page or b"confirm('Reboot this machine?')" not in page or b"0.5.2" not in page or b"Promote" not in page or b"Rollback" not in page or b'name="csrf" value="' not in page:
+if b"tryboot flag: no" not in page or b"confirm('Reboot this machine?')" not in page or b"0.5.3" not in page or b"Promote" not in page or b"Rollback" not in page or b'name="csrf" value="' not in page:
     fail("firmware page flags %s" % page[:400])
 mark = b'name="csrf" value="'
 TOKEN = page[page.find(mark) + len(mark):].split(b'"', 1)[0].decode()
@@ -3315,7 +3321,7 @@ doc = uptime()
 for key in ("version", "fw_staged", "fw_bytes", "fw_backup", "fw_tryboot", "fw_tryboot_hw", "fw_tryboot_file", "fw_temp", "fw_sha256", "fw_result", "fw_phase", "fw_progress", "fw_total", "fw_booted", "fw_boot_sha256", "fw_bak"):
     if key not in doc:
         fail("status missing %s" % key)
-if doc["fw_backup"] != 1 or doc["fw_tryboot_hw"] != 0 or doc["fw_tryboot"] != 0 or doc["fw_tryboot_file"] != 0 or doc["fw_staged"] != 0 or doc["version"] != "0.5.2" or doc["fw_booted"] != "unknown":
+if doc["fw_backup"] != 1 or doc["fw_tryboot_hw"] != 0 or doc["fw_tryboot"] != 0 or doc["fw_tryboot_file"] != 0 or doc["fw_staged"] != 0 or doc["version"] != "0.5.3" or doc["fw_booted"] != "unknown":
     fail("initial firmware status %s" % doc)
 if doc.get("fs_mounted") != 1 or doc.get("sd_state") != "virtio" or doc.get("sd_blocks", 0) < 1 or doc.get("sd_error") != "" or doc.get("sd_mode") != "none" or doc.get("sd_clock_hz") != 0:
     fail("sd status %s" % {k: doc.get(k) for k in ("sd_state", "sd_error", "sd_blocks", "fs_mounted", "sd_mode", "sd_clock_hz")})
@@ -3567,12 +3573,12 @@ while time.time() < deadline:
         serial = open(serial_path, "rb").read()
         if b"power: reboot" not in serial or b"power: psci reset" not in serial:
             fail("firmware reboot did not log the reset")
-        if doc.get("fw_booted") != "unknown" or doc.get("fw_result") == "reboot requested" or doc.get("version") != "0.5.2":
+        if doc.get("fw_booted") != "unknown" or doc.get("fw_result") == "reboot requested" or doc.get("version") != "0.5.3":
             fail("boot report %s" % {k: doc.get(k) for k in ("fw_booted", "fw_result", "version")})
         if doc.get("fw_result") != "normal boot":
             fail("stale reboot result %s" % doc.get("fw_result"))
         serial_now = open(serial_path, "rb").read()
-        if b"version 0.5.2" not in serial_now or b"boot unknown" not in serial_now:
+        if b"version 0.5.3" not in serial_now or b"boot unknown" not in serial_now:
             fail("boot log missing version")
         print("reboot", before, doc["uptime"], "banners", old_n, new_n)
         break
@@ -3894,13 +3900,17 @@ fi # selector
 if want 19; then # selector
 echo ""
 echo "Test 19: Four cores online"
-if grep -q "cores online 4" qemu/boot-output.txt; then
-    echo "✓ All 4 cores reported online"
-    TESTS_PASSED=$((TESTS_PASSED + 1))
-else
+if ! grep -q "cores online 4" qemu/boot-output.txt; then
     echo "✗ Did not see cores online 4"
     grep "cores online" qemu/boot-output.txt || true
     TESTS_FAILED=$((TESTS_FAILED + 1))
+elif grep -q '\[status\]' qemu/boot-output.txt; then
+    echo "✗ Boot console scrolled a [status] line"
+    grep '\[status\]' qemu/boot-output.txt | tail -5 || true
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+else
+    echo "✓ All 4 cores reported online, and the console did not scroll [status]"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
 fi
 fi # selector
 
@@ -3978,67 +3988,111 @@ timeout 30 qemu-system-aarch64 \
 IRQ_PID=$!
 sleep 6
 timeout 5 dig @127.0.0.1 -p ${DNS_HOST_PORT} test.local +short +time=3 +tries=1 >/tmp/irq-dig.txt 2>&1 || true
-# Quiet window. The status line is every 2s; wait until a later sample exists.
+# Quiet window. NIC and idle counters come from /json/status. The serial
+# log must not grow a [status] line. Block IRQ totals were only printed
+# on that line; the block device is checked through sd_state, sd_blocks,
+# and the one-time virtio-blk registration log.
 IRQ_RC=0
-python3 - <<'PY' || IRQ_RC=$?
-import re, sys, time
-path = "qemu/irq-serial.txt"
-pat = re.compile(r"\[status\] rx=\d+ tx=\d+ ms=(\d+) nic=(\d+) blk=(\d+) busy=(\d+) idle=(\d+)")
-def rows():
-    text = open(path, errors="replace").read()
-    return [tuple(int(x) for x in m) for m in pat.findall(text)]
-base = rows()
+python3 - "${HTTP_HOST_PORT}" <<'PY' || IRQ_RC=$?
+import json, subprocess, sys, time
+port = sys.argv[1]
+url = "http://127.0.0.1:%s/json/status" % port
+page_url = "http://127.0.0.1:%s/status" % port
+
+def fetch(target):
+    raw = subprocess.check_output(
+        ["curl", "-sf", "-u", "admin:admin", "--max-time", "5", target],
+        stderr=subprocess.DEVNULL,
+    )
+    return json.loads(raw)
+
 deadline = time.time() + 8
-while time.time() < deadline:
-    time.sleep(0.5)
-    cur = rows()
-    if base and cur and cur[-1][0] >= base[-1][0] + 1500:
+base = None
+while time.time() < deadline and base is None:
+    try:
+        base = fetch(url)
+    except (subprocess.CalledProcessError, json.JSONDecodeError, OSError):
+        time.sleep(0.4)
+if base is None:
+    print("no /json/status document")
+    sys.exit(1)
+need = (
+    "nic_irqs", "rx_packets", "tx_packets", "net_busy_ms", "net_idle_ms",
+    "sd_state", "sd_blocks",
+)
+for key in need:
+    if key not in base:
+        print("missing", key)
+        sys.exit(1)
+end = time.time() + 8
+cur = base
+while time.time() < end:
+    time.sleep(2.0)
+    try:
+        cur = fetch(url)
+    except (subprocess.CalledProcessError, json.JSONDecodeError, OSError) as exc:
+        print("status", exc)
+        sys.exit(1)
+    if cur["net_idle_ms"] >= base["net_idle_ms"] + 1500:
         break
-    if not base and cur:
-        base = cur
-cur = rows()
-open("/tmp/irq-samples.txt", "w").write(repr(cur) + "\n")
-if not cur:
-    print("no status samples")
+try:
+    serial = open("qemu/irq-serial.txt", "rb").read()
+except FileNotFoundError:
+    serial = b""
+if b"[status]" in serial:
+    print("status line still on the serial console")
     sys.exit(1)
-ms, nic, blk, busy, idle = cur[-1]
-if nic <= 0 or blk <= 0:
-    print(f"counts nic={nic} blk={blk}")
+nic = cur["nic_irqs"]
+blocks = cur["sd_blocks"]
+state = cur["sd_state"]
+idle_d = cur["net_idle_ms"] - base["net_idle_ms"]
+busy_d = cur["net_busy_ms"] - base["net_busy_ms"]
+print(
+    "nic=%s sd=%s blocks=%s idle_d=%s busy_d=%s rx=%s tx=%s"
+    % (nic, state, blocks, idle_d, busy_d, cur["rx_packets"], cur["tx_packets"])
+)
+open("/tmp/irq-samples.txt", "w").write(json.dumps(cur) + "\n")
+if not isinstance(nic, int) or isinstance(nic, bool) or nic <= 0:
+    print("counts nic=%s" % nic)
     sys.exit(1)
-# Compare the last sample with one at least 1.5s earlier.
-prev = None
-for row in cur:
-    if ms >= row[0] + 1500:
-        prev = row
-if prev is None:
+if state != "virtio" or not isinstance(blocks, int) or isinstance(blocks, bool) or blocks < 1:
+    print("block device sd=%s blocks=%s" % (state, blocks))
+    sys.exit(1)
+if b"virtio-blk irq" not in serial:
+    print("block irq was not registered")
+    sys.exit(1)
+if idle_d <= 0 or idle_d <= busy_d * 4:
     print("no quiet window")
     sys.exit(1)
-idle_d = idle - prev[4]
-busy_d = busy - prev[3]
-print(f"nic={nic} blk={blk} idle_d={idle_d} busy_d={busy_d}")
-# Idle milliseconds over the quiet window should dwarf drive() time.
-if idle_d <= 0 or idle_d <= busy_d * 4:
+try:
+    page = fetch(page_url)
+except (subprocess.CalledProcessError, json.JSONDecodeError, OSError) as exc:
+    print("status page", exc)
     sys.exit(1)
+for key in ("nic_irqs", "rx_packets", "tx_packets", "net_busy_ms", "net_idle_ms"):
+    if key not in page or not isinstance(page[key], int) or isinstance(page[key], bool):
+        print("/status field", key, page.get(key))
+        sys.exit(1)
 sys.exit(0)
 PY
 kill $IRQ_PID 2>/dev/null || true
 wait $IRQ_PID 2>/dev/null || true
 if [ "$IRQ_RC" -eq 0 ] && grep -q "192.168.1.100" /tmp/irq-dig.txt; then
-    echo "✓ NIC and block IRQ counts are nonzero and the network core idled"
+    echo "✓ NIC IRQs are nonzero, the block device is up, and the network core idled"
     cat /tmp/irq-samples.txt
     TESTS_PASSED=$((TESTS_PASSED + 1))
 else
     echo "✗ IRQ idle test failed"
     cat /tmp/irq-samples.txt 2>/dev/null || true
     grep "irq" qemu/irq-serial.txt || true
-    grep "status" qemu/irq-serial.txt | tail -5 || true
+    grep '\[status\]' qemu/irq-serial.txt | tail -5 || true
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
 
 # The offer is the frame from the frozen Pi 4 photo: Ethernet source
 # 00:00:5e:00:01:01, IPv4/UDP 67->68, home-router options. virtio delivers
-# it through Device::receive. A hang here never reaches the status lines
-# above; this grep is the path returning.
+# it through Device::receive. A hang here never reaches the offer lines
+# below; this grep is the path returning.
 if grep -F -q "[OK] DHCP offer probe kept src=00:00:5e:00:01:01" qemu/irq-serial.txt \
     && grep -F -q "[OK] DHCP offer probe delivered" qemu/irq-serial.txt; then
     echo "✓ virt RX path returned the VRRP DHCP offer"
@@ -4071,9 +4125,9 @@ EOF
     RASPI_OFF=$((2048 * 512))
     printf 'record=pi4.local A 10.0.2.15 300\n' > /tmp/raspi-config.txt
     mcopy -i "qemu/raspi4b-sd.img@@${RASPI_OFF}" /tmp/raspi-config.txt ::CONFIG.TXT
-    # The guest stays up and reprints status, so this budget ends the
-    # process. Exit 124 is that stop. A boot that already printed every
-    # expected line is a pass. A missing line or a kernel panic is not.
+    # The guest stays up, so this budget ends the process. Exit 124 is
+    # that stop. A boot that already printed every expected line is a
+    # pass. A missing line or a kernel panic is not.
     # Stages 1 through 13 are 250 ms flashes with a 1.5 s gap, so the
     # serial lines land well after the old 45 s budget.
     RASPI_STOP=0
