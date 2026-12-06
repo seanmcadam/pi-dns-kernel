@@ -1006,14 +1006,19 @@ then
     sleep 3
     kill $STALL_NC 2>/dev/null || true
     wait $STALL_NC 2>/dev/null || true
-    if grep -q "$STALL_NAME" qemu/telnet-console.txt && grep -q "\[status\]" qemu/telnet-console.txt; then
-        echo "✓ A stalled telnet client did not stop another client or the console"
-        TESTS_PASSED=$((TESTS_PASSED + 1))
-    else
+    if ! grep -q "$STALL_NAME" qemu/telnet-console.txt; then
         echo "✗ Console stopped while a telnet client was stalled"
         echo "--- console ---"
         tail -n 40 qemu/telnet-console.txt || true
         TESTS_FAILED=$((TESTS_FAILED + 1))
+    elif grep -q '\[status\]' qemu/telnet-console.txt; then
+        echo "✗ Console scrolled a [status] line while a telnet client was stalled"
+        echo "--- console ---"
+        tail -n 40 qemu/telnet-console.txt || true
+        TESTS_FAILED=$((TESTS_FAILED + 1))
+    else
+        echo "✓ A stalled telnet client did not stop another client or the console"
+        TESTS_PASSED=$((TESTS_PASSED + 1))
     fi
 else
     kill $STALL_NC 2>/dev/null || true
