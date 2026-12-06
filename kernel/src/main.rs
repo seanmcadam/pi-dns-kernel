@@ -341,7 +341,10 @@ pub extern "C" fn kernel_main(entry_el: u64) -> ! {
     #[cfg(feature = "board-pi4")]
     net::refresh_banner();
 
-    let mut next_status = timer::millis() + 2000;
+    // Pinned HDMI rows on the Pi 4. The same counters stay on /status.
+    // This timer does not write the UART or the scrolling console.
+    #[cfg(feature = "board-pi4")]
+    let mut next_banner = timer::millis() + 2000;
     #[cfg(feature = "board-pi4")]
     act::enter_loop();
     loop {
@@ -366,41 +369,23 @@ pub extern "C" fn kernel_main(entry_el: u64) -> ! {
         block_db::poll();
         supervisor::tick();
 
-        let now = timer::millis();
         #[cfg(feature = "board-pi4")]
-        act::note_progress(now);
-        // The owner sets this while it is inside smoltcp. Two seconds
-        // without a return means the poll did not come back. Freeze the
-        // panel and stop.
-        #[cfg(feature = "board-pi4")]
-        if net::service::drive_age(now) > 2_000 {
-            crash::note(crash_rec::KIND_HANG, b"owner stuck in NIC poll");
-            act::halt_with(
-                "owner stuck in NIC poll\nDHCP or RX callback did not return\nno reboot",
-            );
-        }
-        if now >= next_status {
-            next_status = now + 2000;
-            let (rx, tx) = net::packet_counts();
-            let (nic, blk) = interrupts::irq_counts();
-            let (busy, idle) = net::service::owner_time();
-            uart_write("[status] rx=");
-            uart_dec(rx as u64);
-            uart_write(" tx=");
-            uart_dec(tx as u64);
-            uart_write(" ms=");
-            uart_dec(now);
-            uart_write(" nic=");
-            uart_dec(nic);
-            uart_write(" blk=");
-            uart_dec(blk);
-            uart_write(" busy=");
-            uart_dec(busy);
-            uart_write(" idle=");
-            uart_dec(idle);
-            uart_write("\r\n");
-            #[cfg(feature = "board-pi4")]
-            net::refresh_banner();
+        {
+            let now = timer::millis();
+            act::note_progress(now);
+            // The owner sets this while it is inside smoltcp. Two seconds
+            // without a return means the poll did not come back. Freeze the
+            // panel and stop.
+            if net::service::drive_age(now) > 2_000 {
+                crash::note(crash_rec::KIND_HANG, b"owner stuck in NIC poll");
+                act::halt_with(
+                    "owner stuck in NIC poll\nDHCP or RX callback did not return\nno reboot",
+                );
+            }
+            if now >= next_banner {
+                next_banner = now + 2000;
+                net::refresh_banner();
+            }
         }
     }
 }

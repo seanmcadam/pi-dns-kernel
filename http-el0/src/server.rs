@@ -1801,6 +1801,7 @@ a{{color:#0645ad}}
 <h2>Network</h2>
 <dl>
 <dt>NIC IRQs</dt><dd id="nic_irqs">…</dd>
+<dt>Block IRQs</dt><dd id="blk_irqs">…</dd>
 <dt>RX / TX</dt><dd id="rxtx">…</dd>
 <dt>Busy / idle ms</dt><dd id="busy">…</dd>
 <dt>Upstreams</dt><dd id="upstreams">…</dd>
@@ -1868,6 +1869,7 @@ function fill(d) {{
   text("block", lines);
   text("board", d.board + " " + d.board_revision + " " + d.board_source);
   text("nic_irqs", d.nic_irqs);
+  text("blk_irqs", d.blk_irqs);
   text("rxtx", d.rx_packets + " / " + d.tx_packets);
   text("busy", d.net_busy_ms + " / " + d.net_idle_ms);
   renderUpstreams(d.upstreams);
@@ -2071,7 +2073,7 @@ fn status_json() -> HttpResponse {
 }
 
 fn status_document() -> String {
-    let (nic_irqs, rx_packets, tx_packets, net_busy_ms, net_idle_ms) = net_counters();
+    let (nic_irqs, blk_irqs, rx_packets, tx_packets, net_busy_ms, net_idle_ms) = net_counters();
     let (
         arp_requests_tx,
         arp_replies_rx,
@@ -2104,13 +2106,14 @@ fn status_document() -> String {
         vclog_status,
     ) = hdmi_status();
     format!(
-        r#"{{"status":"running","uptime":{},"ticks":{},"tick_hz":{},"dns_port":53,"http_port":80,"cache_entries":{},"upstreams":{},"nic_irqs":{},"rx_packets":{},"tx_packets":{},"net_busy_ms":{},"net_idle_ms":{},"arp_requests_tx":{},"arp_replies_rx":{},"arp_cache_hits":{},"arp_cache_misses":{},"dns_inflight":{},"upstream_timeouts":{},"rx_drops":{},"rx_overruns":{},"rx_queued":{},"forward_full":{},"reply_drops":{},"poll_count":{},"poll_us":{},"poll_max_us":{},"irq_rearms":{},"tx_full":{},"tx_slow":{},"hdmi_state":"{}","hdmi_mode":"{}","hdmi_recoveries":{},"hdmi_diag":"{}","hdmi_last_shut":"{}","hdmi_regs":"{}","hdmi_port":"{}","vclog":"{}","vclog_bytes":{},"vclog_status":"{}",{},{},{},{},{},{},{},{}}}"#,
+        r#"{{"status":"running","uptime":{},"ticks":{},"tick_hz":{},"dns_port":53,"http_port":80,"cache_entries":{},"upstreams":{},"nic_irqs":{},"blk_irqs":{},"rx_packets":{},"tx_packets":{},"net_busy_ms":{},"net_idle_ms":{},"arp_requests_tx":{},"arp_replies_rx":{},"arp_cache_hits":{},"arp_cache_misses":{},"dns_inflight":{},"upstream_timeouts":{},"rx_drops":{},"rx_overruns":{},"rx_queued":{},"forward_full":{},"reply_drops":{},"poll_count":{},"poll_us":{},"poll_max_us":{},"irq_rearms":{},"tx_full":{},"tx_slow":{},"hdmi_state":"{}","hdmi_mode":"{}","hdmi_recoveries":{},"hdmi_diag":"{}","hdmi_last_shut":"{}","hdmi_regs":"{}","hdmi_port":"{}","vclog":"{}","vclog_bytes":{},"vclog_status":"{}",{},{},{},{},{},{},{},{}}}"#,
         sys(UPTIME_SECS, 0, 0, 0, 0, 0, 0),
         sys(2, 0, 0, 0, 0, 0, 0),
         sys(TICK_HZ, 0, 0, 0, 0, 0, 0),
         sys(CACHE_ENTRIES, 0, 0, 0, 0, 0, 0),
         upstream_status(),
         nic_irqs,
+        blk_irqs,
         rx_packets,
         tx_packets,
         net_busy_ms,
@@ -2299,10 +2302,10 @@ fn text_field(bytes: &[u8]) -> String {
     String::from(core::str::from_utf8(&bytes[..end]).unwrap_or("none"))
 }
 
-/// nic_irqs, rx_packets, tx_packets, net_busy_ms, net_idle_ms.
-/// Zeros if the kernel did not return the 40-byte counter block.
-fn net_counters() -> (u64, u64, u64, u64, u64) {
-    let mut buf = [0u8; 40];
+/// nic_irqs, blk_irqs, rx_packets, tx_packets, net_busy_ms, net_idle_ms.
+/// Zeros if the kernel did not return the 48-byte counter block.
+fn net_counters() -> (u64, u64, u64, u64, u64, u64) {
+    let mut buf = [0u8; 48];
     let n = sys(
         NET_COUNTERS,
         buf.as_mut_ptr() as u64,
@@ -2312,8 +2315,8 @@ fn net_counters() -> (u64, u64, u64, u64, u64) {
         0,
         0,
     );
-    if n != 40 {
-        return (0, 0, 0, 0, 0);
+    if n != 48 {
+        return (0, 0, 0, 0, 0, 0);
     }
     let word = |index: usize| {
         let off = index * 8;
@@ -2321,7 +2324,7 @@ fn net_counters() -> (u64, u64, u64, u64, u64) {
         raw.copy_from_slice(&buf[off..off + 8]);
         u64::from_le_bytes(raw)
     };
-    (word(0), word(1), word(2), word(3), word(4))
+    (word(0), word(1), word(2), word(3), word(4), word(5))
 }
 
 /// arp_requests_tx, arp_replies_rx, arp_cache_hits, arp_cache_misses,

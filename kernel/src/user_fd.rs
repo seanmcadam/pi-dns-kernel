@@ -49,8 +49,8 @@
 //!  61  upstream_health(buf, cap) -> len of that blob. Empty until the first publish.
 //!  62  config_probe_secs. Upstream health-probe interval, 1..=3600.
 //!  63  net_ready. 1 once the interface has an address, else 0.
-//!  64  net_counters(buf, cap) -> 40. Five little-endian u64s:
-//!      nic_irqs, rx_packets, tx_packets, net_busy_ms, net_idle_ms.
+//!  64  net_counters(buf, cap) -> 48. Six little-endian u64s:
+//!      nic_irqs, blk_irqs, rx_packets, tx_packets, net_busy_ms, net_idle_ms.
 //!  65  set_dns_load(inflight, timeouts, forward_full, reply_drops). DNS task.
 //!      Pending count, upstream timeouts, forward-table full events, and
 //!      client replies that the UDP queue would not take.
@@ -1988,14 +1988,14 @@ fn set_upstream_health(ptr: u64, len: u64) -> i64 {
 }
 
 fn net_counters(ptr: u64, cap: u64) -> i64 {
-    const N: usize = 40;
+    const N: usize = 48;
     if cap < N as u64 || !crate::mmu::user_write_ok(ptr, N as u64) {
         return EFAULT;
     }
     let (rx, tx) = crate::board::packet_counts();
-    let (nic, _) = crate::interrupts::irq_counts();
+    let (nic, blk) = crate::interrupts::irq_counts();
     let (busy, idle) = service::owner_time();
-    let words = [nic, u64::from(rx), u64::from(tx), busy, idle];
+    let words = [nic, blk, u64::from(rx), u64::from(tx), busy, idle];
     let mut raw = [0u8; N];
     for (index, word) in words.iter().enumerate() {
         let off = index * 8;
