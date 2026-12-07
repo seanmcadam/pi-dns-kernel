@@ -138,9 +138,17 @@ fn build_dns(out_dir: &Path, manifest_dir: &Path) {
         "cargo:rerun-if-changed={}",
         manifest_dir.join("../dns-cache/src").display()
     );
+    watch_version(manifest_dir);
 
     let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
     let (panic_rt, minfmt) = compile_panic_rt(out_dir, manifest_dir, &rustc);
+    let version = out_dir.join("libversion.rlib");
+    compile_rlib(
+        &rustc,
+        &manifest_dir.join("../version/src/lib.rs"),
+        "version",
+        &version,
+    );
     let proto = out_dir.join("libdns_protocol.rlib");
     let cache = out_dir.join("libdns_cache.rlib");
     compile_rlib(
@@ -166,6 +174,7 @@ fn build_dns(out_dir: &Path, manifest_dir: &Path) {
             format!("dns_protocol={}", proto.display()),
             format!("dns_cache={}", cache.display()),
             format!("panic_rt={}", panic_rt.display()),
+            format!("version={}", version.display()),
             format!("minfmt={}", minfmt.display()),
         ],
         0x1_0008_0000,
@@ -187,10 +196,7 @@ fn build_http(out_dir: &Path, manifest_dir: &Path) {
         manifest_dir.join("../http-server/src").display()
     );
 
-    println!(
-        "cargo:rerun-if-changed={}",
-        manifest_dir.join("../version/src/lib.rs").display()
-    );
+    watch_version(manifest_dir);
     println!(
         "cargo:rerun-if-changed={}",
         manifest_dir.join("../config/src/lib.rs").display()
@@ -475,6 +481,22 @@ fn link_el0(
         ),
     )
     .unwrap();
+}
+
+fn watch_version(manifest_dir: &Path) {
+    for rel in [
+        "../version/src/lib.rs",
+        "../version/src/panel/mod.rs",
+        "../version/src/panel/ring.rs",
+        "../version/src/panel/snapshot.rs",
+        "../version/src/panel/layout.rs",
+        "../version/src/panel/render.rs",
+    ] {
+        println!(
+            "cargo:rerun-if-changed={}",
+            manifest_dir.join(rel).display()
+        );
+    }
 }
 
 fn compile_minfmt(out_dir: &Path, manifest_dir: &Path, rustc: &str) -> PathBuf {

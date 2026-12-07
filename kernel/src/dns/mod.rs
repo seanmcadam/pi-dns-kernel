@@ -40,6 +40,18 @@ static TOP_BUF: TopBuf = TopBuf {
     bytes: UnsafeCell::new([0; TOP_CAP]),
 };
 
+static BOOK_GEN: AtomicU32 = AtomicU32::new(0);
+static BOOK_STORED: AtomicU32 = AtomicU32::new(0);
+static BOOK_BUF: BookBuf = BookBuf {
+    bytes: UnsafeCell::new([0; version::panel::BOOK_LEN]),
+};
+
+struct BookBuf {
+    bytes: UnsafeCell<[u8; version::panel::BOOK_LEN]>,
+}
+
+unsafe impl Sync for BookBuf {}
+
 struct TopBuf {
     bytes: UnsafeCell<[u8; TOP_CAP]>,
 }
@@ -164,6 +176,56 @@ pub fn copy_upstream_health(out: &mut [u8]) -> usize {
             );
         }
         if HEALTH_GEN.load(Ordering::Acquire) == gen {
+            return n;
+        }
+        spins += 1;
+    }
+    0
+}
+
+/// Store the query-book blob from the DNS task. Readers retry while a
+/// publish is in progress. The length is fixed; a short or bad blob is dropped.
+pub fn set_query_book(bytes: &[u8]) -> bool {
+    if bytes.len() != version::panel::BOOK_LEN
+        || version::panel::Snapshot::from_book(bytes).is_none()
+    {
+        return false;
+    }
+    let gen = BOOK_GEN.load(Ordering::Relaxed) & !1;
+    BOOK_GEN.store(gen.wrapping_add(1), Ordering::Release);
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            bytes.as_ptr(),
+            BOOK_BUF.bytes.get().cast::<u8>(),
+            version::panel::BOOK_LEN,
+        );
+    }
+    BOOK_STORED.store(version::panel::BOOK_LEN as u32, Ordering::Release);
+    BOOK_GEN.store(gen.wrapping_add(2), Ordering::Release);
+    true
+}
+
+/// Copy the query book. Zero until the DNS task has published one.
+pub fn copy_query_book(out: &mut [u8]) -> usize {
+    if out.len() < version::panel::BOOK_LEN {
+        return 0;
+    }
+    let mut spins = 0;
+    while spins < 8 {
+        let gen = BOOK_GEN.load(Ordering::Acquire);
+        if gen & 1 != 0 {
+            spins += 1;
+            core::hint::spin_loop();
+            continue;
+        }
+        let n = BOOK_STORED.load(Ordering::Acquire) as usize;
+        if n != version::panel::BOOK_LEN {
+            return 0;
+        }
+        unsafe {
+            core::ptr::copy_nonoverlapping(BOOK_BUF.bytes.get().cast::<u8>(), out.as_mut_ptr(), n);
+        }
+        if BOOK_GEN.load(Ordering::Acquire) == gen {
             return n;
         }
         spins += 1;

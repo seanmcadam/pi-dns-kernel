@@ -547,7 +547,7 @@ fn syscall() -> u64 {
         | DISPLAY_IO | DISPLAY_SET | SET_DNS_TOP | SET_UPSTREAM_HEALTH | UPSTREAM_HEALTH
         | CONFIG_PROBE_SECS | NET_READY | NET_COUNTERS | SET_DNS_LOAD | NET_EXTRA | FW
         | SD_STATUS | HDMI_CONSOLE | CRASH | BOOT | BOARD | 74 | 75 | 76 | 77 | 78 | 80 | 81
-        | 82 => {
+        | 82 | 83 => {
             let args = [ctx.x[0], ctx.x[1], ctx.x[2], ctx.x[3], ctx.x[4], ctx.x[5]];
             ctx.x[0] = crate::user_fd::call(num, args);
             RESUME

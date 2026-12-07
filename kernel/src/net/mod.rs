@@ -634,6 +634,9 @@ pub fn refresh_banner() {
         if let Ok(text) = core::str::from_utf8(&buf[..n]) {
             crate::fb_con::set_status(text);
         }
+        let snap = crate::panel::gather();
+        let model = version::panel::layout(&snap);
+        crate::fb_con::paint_panel(&model);
     }
     #[cfg(not(feature = "board-pi4"))]
     {

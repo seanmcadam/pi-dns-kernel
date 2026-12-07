@@ -29,9 +29,9 @@ use crate::syscall::{
     sys, AUTH, BLOCK, BLOCK_ABSENT, BOARD, BOOT, CACHE_ENTRIES, CACHE_PLANT, CLOCK, CONFIG_ADD,
     CONFIG_READ, CONFIG_RECORDS, CONFIG_REMOVE, CONFIG_SET_CACHE, CONFIG_WRITE, CRASH, CSRF,
     DEBUG_STATUS, DISPLAY_IO, DISPLAY_SET, EAGAIN, EXIT, HDMI_CONSOLE, HEAP, HTTP_HOLD, HTTP_INFO,
-    LOG_FILE, LOG_FILL, LOG_RECENT, LOG_RELOAD, NET_ARM, NET_COUNTERS, NET_EXTRA, POWER, SD_STATUS,
-    TCP_ACCEPT, TCP_LISTEN, TCP_RECV, TCP_SEND, TICK_HZ, TIME_MS, UPSTREAM_HEALTH, UPTIME_SECS,
-    VCLOG_READ, VNC_CTRL, YIELD,
+    LOG_FILE, LOG_FILL, LOG_RECENT, LOG_RELOAD, NET_ARM, NET_COUNTERS, NET_EXTRA, PANEL, POWER,
+    SD_STATUS, TCP_ACCEPT, TCP_LISTEN, TCP_RECV, TCP_SEND, TICK_HZ, TIME_MS, UPSTREAM_HEALTH,
+    UPTIME_SECS, VCLOG_READ, VNC_CTRL, YIELD,
 };
 #[cfg(lab_halt)]
 use crate::syscall::{DEBUG_CRASH, DEBUG_SPIN, FAULT_GUARD, FAULT_TEXT};
@@ -1769,6 +1769,7 @@ fn status_html() -> HttpResponse {
     let version = version::VERSION;
     let script = http_server::STATUS_SCRIPT;
     let token = csrf_token();
+    let panel = panel_html();
     let html = format!(
         r#"<!DOCTYPE html>
 <html><head>
@@ -1789,6 +1790,7 @@ a{{color:#0645ad}}
 </head><body>
 <h1>Status <span id="version">{version}</span></h1>
 <p><a href="/">Home</a> · <a href="/config">Config</a> · <a href="/json/status">JSON</a></p>
+{panel}
 <h2>System</h2>
 <dl>
 <dt>Uptime</dt><dd id="uptime">…</dd>
@@ -1893,8 +1895,23 @@ function load() {{
     .then(function(res) {{ return res.json(); }})
     .then(fill);
 }}
+function loadPanel() {{
+  fetch("/status", {{headers: {{Accept: "text/html"}}}})
+    .then(function(res) {{ return res.text(); }})
+    .then(function(html) {{
+      var at = html.indexOf('id="state-panel"');
+      if (at < 0) return;
+      var start = html.lastIndexOf("<section", at);
+      var end = html.indexOf("</section>", at);
+      var cur = document.getElementById("state-panel");
+      if (start < 0 || end < 0 || !cur || !cur.parentNode) return;
+      var holder = document.createElement("div");
+      holder.innerHTML = html.slice(start, end + 10);
+      if (holder.firstChild) cur.parentNode.replaceChild(holder.firstChild, cur);
+    }});
+}}
 load();
-setInterval(load, 5000);
+setInterval(function() {{ load(); loadPanel(); }}, 5000);
 </script>
 </body></html>"#
     );
@@ -2106,7 +2123,7 @@ fn status_document() -> String {
         vclog_status,
     ) = hdmi_status();
     format!(
-        r#"{{"status":"running","uptime":{},"ticks":{},"tick_hz":{},"dns_port":53,"http_port":80,"cache_entries":{},"upstreams":{},"nic_irqs":{},"blk_irqs":{},"rx_packets":{},"tx_packets":{},"net_busy_ms":{},"net_idle_ms":{},"arp_requests_tx":{},"arp_replies_rx":{},"arp_cache_hits":{},"arp_cache_misses":{},"dns_inflight":{},"upstream_timeouts":{},"rx_drops":{},"rx_overruns":{},"rx_queued":{},"forward_full":{},"reply_drops":{},"poll_count":{},"poll_us":{},"poll_max_us":{},"irq_rearms":{},"tx_full":{},"tx_slow":{},"hdmi_state":"{}","hdmi_mode":"{}","hdmi_recoveries":{},"hdmi_diag":"{}","hdmi_last_shut":"{}","hdmi_regs":"{}","hdmi_port":"{}","vclog":"{}","vclog_bytes":{},"vclog_status":"{}",{},{},{},{},{},{},{},{}}}"#,
+        r#"{{"status":"running","uptime":{},"ticks":{},"tick_hz":{},"dns_port":53,"http_port":80,"cache_entries":{},"upstreams":{},"nic_irqs":{},"blk_irqs":{},"rx_packets":{},"tx_packets":{},"net_busy_ms":{},"net_idle_ms":{},"arp_requests_tx":{},"arp_replies_rx":{},"arp_cache_hits":{},"arp_cache_misses":{},"dns_inflight":{},"upstream_timeouts":{},"rx_drops":{},"rx_overruns":{},"rx_queued":{},"forward_full":{},"reply_drops":{},"poll_count":{},"poll_us":{},"poll_max_us":{},"irq_rearms":{},"tx_full":{},"tx_slow":{},"hdmi_state":"{}","hdmi_mode":"{}","hdmi_recoveries":{},"hdmi_diag":"{}","hdmi_last_shut":"{}","hdmi_regs":"{}","hdmi_port":"{}","vclog":"{}","vclog_bytes":{},"vclog_status":"{}",{},{},{},{},{},{},{},{},{}}}"#,
         sys(UPTIME_SECS, 0, 0, 0, 0, 0, 0),
         sys(2, 0, 0, 0, 0, 0, 0),
         sys(TICK_HZ, 0, 0, 0, 0, 0, 0),
@@ -2153,7 +2170,34 @@ fn status_document() -> String {
         time_fields(),
         heap_fields(),
         block_fields(),
+        panel_fields(),
     )
+}
+
+fn read_panel() -> version::panel::Snapshot {
+    let mut buf = [0u8; version::panel::SNAP_LEN];
+    let n = sys(PANEL, 0, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0, 0);
+    if n == buf.len() as i64 {
+        if let Some(snap) = version::panel::Snapshot::read(&buf) {
+            return snap;
+        }
+    }
+    version::panel::Snapshot::empty()
+}
+
+fn panel_fields() -> String {
+    let snap = read_panel();
+    let mut buf = [0u8; version::panel::JSON_CAP];
+    let n = version::panel::write_json(&snap, &mut buf);
+    String::from(core::str::from_utf8(&buf[..n]).unwrap_or(""))
+}
+
+fn panel_html() -> String {
+    let snap = read_panel();
+    let model = version::panel::layout(&snap);
+    let mut buf = alloc::vec![0u8; version::panel::HTML_CAP];
+    let n = version::panel::render_html(&model, &mut buf);
+    String::from(core::str::from_utf8(&buf[..n]).unwrap_or(""))
 }
 
 /// Browser view of `/json/status`. The JSON API stays one compact line.

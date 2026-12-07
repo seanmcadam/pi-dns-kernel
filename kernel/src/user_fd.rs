@@ -167,6 +167,9 @@ const LOG_FILE: u64 = 81;
 /// idle budget, op 0 releases that hold, op 2 reads it. A test uses this to
 /// pin `Kind::Closing` descriptors the way a peer that never ACKs would.
 const HTTP_HOLD: u64 = 82;
+/// 83 panel(op, ptr, len). Op 0 copies the gathered snapshot (`SNAP_LEN`
+/// bytes). Op 1 is the DNS task publishing the query book.
+const PANEL: u64 = 83;
 
 const EFAULT: i64 = -2;
 const EBADF: i64 = -3;
@@ -300,6 +303,7 @@ pub fn call(num: u64, args: [u64; 6]) -> u64 {
         BLOCK => crate::block_tab::call(args[0], [args[1], args[2], args[3], args[4], args[5]]),
         LOG_FILE => log_file(args),
         HTTP_HOLD => http_hold(args[0]),
+        PANEL => panel_call(args[0], args[1], args[2]),
         _ => -1,
     };
     value as u64
@@ -2003,6 +2007,43 @@ fn net_counters(ptr: u64, cap: u64) -> i64 {
     }
     if write_user(ptr, &raw) {
         N as i64
+    } else {
+        EFAULT
+    }
+}
+
+fn panel_call(op: u64, ptr: u64, len: u64) -> i64 {
+    match op {
+        0 => panel_read(ptr, len),
+        1 => panel_write(ptr, len),
+        _ => EINVAL,
+    }
+}
+
+fn panel_write(ptr: u64, len: u64) -> i64 {
+    if slot() != crate::task::DNS_SLOT || len != version::panel::BOOK_LEN as u64 {
+        return EINVAL;
+    }
+    let mut raw = [0u8; version::panel::BOOK_LEN];
+    if !copy_user(ptr, &mut raw) {
+        return EFAULT;
+    }
+    if crate::dns::set_query_book(&raw) {
+        0
+    } else {
+        EINVAL
+    }
+}
+
+fn panel_read(ptr: u64, cap: u64) -> i64 {
+    const N: usize = version::panel::SNAP_LEN;
+    if cap < N as u64 || !crate::mmu::user_write_ok(ptr, N as u64) {
+        return EFAULT;
+    }
+    let mut raw = [0u8; N];
+    let n = crate::panel::write_snapshot(&mut raw);
+    if n == N && write_user(ptr, &raw) {
+        n as i64
     } else {
         EFAULT
     }

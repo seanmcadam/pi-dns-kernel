@@ -10,7 +10,7 @@
 
 macro_rules! release {
     () => {
-        "0.5.3"
+        "0.5.4"
     };
 }
 
@@ -24,6 +24,8 @@ pub const VERSION_LINE: &str = concat!("version ", release!());
 /// The linker keeps this at the end of the image, so one short read can
 /// tell which file is the kernel that is running.
 pub const BOOT_ID_STR: &str = concat!("pi4dns-boot-id:", release!());
+
+pub mod panel;
 
 #[used]
 #[link_section = ".bootid"]
@@ -44,11 +46,11 @@ mod tests {
 
     #[test]
     fn release_names_the_pull_request() {
-        assert_eq!(VERSION, "0.5.3");
-        assert_eq!(VERSION_LINE, "version 0.5.3");
+        assert_eq!(VERSION, "0.5.4");
+        assert_eq!(VERSION_LINE, "version 0.5.4");
         assert!(VERSION.starts_with("0.5."));
         let patch: u32 = VERSION[4..].parse().expect("patch");
-        assert_eq!(patch, 3);
+        assert_eq!(patch, 4);
         assert!(BOOT_ID_STR.ends_with(VERSION));
         assert!(BOOT_ID.starts_with(BOOT_ID_STR.as_bytes()));
         assert_eq!(BOOT_ID[BOOT_ID_STR.len()], 0);
