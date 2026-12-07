@@ -271,7 +271,7 @@ mod tests {
         let model = layout(&snap);
         let text =
             |index: usize| core::str::from_utf8(&model.lines[index][..model.lens[index]]).unwrap();
-        assert_eq!(text(0), "uptime 8s version 0.5.5");
+        assert_eq!(text(0), "uptime 8s version 0.5.6");
         assert_eq!(text(1), "rx 100 B 3 pk tx 40 B 2 pk");
         assert_eq!(text(2), "answered 4 blocked 1 failed 2");
         assert_eq!(text(3), "servfail 2 refused 0 formerr 0 nxdomain 0 other 0");

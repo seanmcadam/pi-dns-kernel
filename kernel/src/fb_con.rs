@@ -177,6 +177,9 @@ struct Screen {
     row: u32,
     line: [u8; LINE_CAP],
     line_len: usize,
+    /// The last glyph filled this row, and the row was already advanced.
+    /// A newline before the next glyph is that same line ending.
+    wrapped: bool,
     bgr: bool,
     /// Physical framebuffer. Kept so the strict map can retarget it.
     pa: u64,
@@ -193,6 +196,7 @@ static mut SCREEN: Screen = Screen {
     row: 0,
     line: [0; LINE_CAP],
     line_len: 0,
+    wrapped: false,
     bgr: false,
     pa: 0,
     bytes: 0,
@@ -2919,6 +2923,7 @@ fn finish(mode: Mode, retry: u32) -> bool {
         screen.pitch = mode.pitch;
         screen.row = 0;
         screen.line_len = 0;
+        screen.wrapped = false;
         screen.bgr = mode.bgr;
         screen.pa = mode.pa;
         screen.bytes = mode.bytes;
@@ -3689,25 +3694,42 @@ fn paint(bytes: &[u8]) {
     // cores cannot see it as stalled. Give the timer back when the
     // caller had IRQs enabled.
     relax_irq();
-    for byte in bytes {
-        if *byte == b'\r' {
-            continue;
-        }
-        if *byte == b'\n' {
-            flush_line();
-            continue;
-        }
-        let full = unsafe {
+    for &byte in bytes {
+        let (mut cursor, cols) = unsafe {
             let screen = &mut *addr_of_mut!(SCREEN);
-            if screen.line_len < LINE_CAP {
-                screen.line[screen.line_len] = *byte;
-                screen.line_len += 1;
-            }
-            let cols = columns(screen);
-            cols > 0 && screen.line_len >= cols
+            (
+                crate::log_text::RowCursor {
+                    col: screen.line_len,
+                    wrapped: screen.wrapped,
+                },
+                columns(screen),
+            )
         };
-        if full {
-            flush_line();
+        match crate::log_text::feed_row(&mut cursor, byte, cols, LINE_CAP) {
+            crate::log_text::RowStep::Skip => unsafe {
+                let screen = &mut *addr_of_mut!(SCREEN);
+                screen.line_len = cursor.col;
+                screen.wrapped = cursor.wrapped;
+            },
+            crate::log_text::RowStep::Newline => {
+                unsafe {
+                    (*addr_of_mut!(SCREEN)).wrapped = cursor.wrapped;
+                }
+                flush_line();
+            }
+            crate::log_text::RowStep::Glyph { index, wrap } => {
+                unsafe {
+                    let screen = &mut *addr_of_mut!(SCREEN);
+                    if index < LINE_CAP {
+                        screen.line[index] = byte;
+                    }
+                    screen.line_len = cursor.col;
+                    screen.wrapped = cursor.wrapped;
+                }
+                if wrap {
+                    flush_line();
+                }
+            }
         }
     }
 }

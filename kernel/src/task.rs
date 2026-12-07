@@ -613,10 +613,15 @@ fn sys_log(ptr: u64, len: u64) -> u64 {
         i += 1;
     }
     crate::mmu::set_pan(true);
+    let raw = &buf[..len as usize];
+    // Callers often end the text with `\n` or `\r\n`. This handler writes
+    // the line ending, so one of those at the end would print a blank line.
+    // A newline earlier in the text is left alone.
+    let shown = crate::log_text::trim_log_ending(raw);
     put("user: ");
-    put(core::str::from_utf8(&buf[..len as usize]).unwrap_or("?"));
+    put(core::str::from_utf8(shown).unwrap_or("?"));
     put("\r\n");
-    let text = core::str::from_utf8(&buf[..len as usize]).unwrap_or("");
+    let text = core::str::from_utf8(raw).unwrap_or("");
     unsafe {
         if SCENARIO == 0 && text == "hello from el0" {
             LOG_OK = true;

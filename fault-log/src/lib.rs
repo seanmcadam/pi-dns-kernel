@@ -10,6 +10,9 @@ mod addr;
 #[path = "../../kernel/src/fault_log.rs"]
 mod fault_log;
 
+#[path = "../../kernel/src/log_text.rs"]
+mod log_text;
+
 #[path = "../../kernel/src/crash_rec.rs"]
 mod crash_rec;
 
