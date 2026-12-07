@@ -10,9 +10,9 @@ use dns_protocol::{DnsPacket, QueryType, RData, RecordClass, RecordType, Resourc
 
 use crate::syscall::{
     sys, CACHE_PLANT, CONFIG_BLOCKLIST, CONFIG_CACHE_REAP, CONFIG_CACHE_SIZE, CONFIG_PROBE_SECS,
-    CONFIG_RECORDS, CONFIG_UPSTREAMS, EXIT, LOG, LOG_POST, NET_READY, SET_CACHE_STATS, SET_DNS_LOAD,
-    SET_DNS_TOP, SET_UPSTREAM_HEALTH, TCP_ACCEPT, TCP_LISTEN, TCP_RECV, TCP_SEND, TIME_MS,
-    TIMER_FREQ, TIMER_TICKS, UDP_BIND, UDP_RECV, UDP_SEND, YIELD,
+    CONFIG_RECORDS, CONFIG_UPSTREAMS, EXIT, LOG, LOG_POST, NET_READY, PANEL, SET_CACHE_STATS,
+    SET_DNS_LOAD, SET_DNS_TOP, SET_UPSTREAM_HEALTH, TCP_ACCEPT, TCP_LISTEN, TCP_RECV, TCP_SEND,
+    TIMER_FREQ, TIMER_TICKS, TIME_MS, UDP_BIND, UDP_RECV, UDP_SEND, YIELD,
 };
 
 const UPSTREAM_PORT: u16 = 53535;
@@ -108,6 +108,7 @@ pub fn run() -> ! {
         tcp_fd,
         tcp_buf,
         traffic: dns_cache::top::Traffic::new(),
+        book: version::panel::QueryBook::new(),
         health: crate::health::Health::new(0),
         probes: [ProbeSlot::empty(); crate::health::MAX],
         out_replies: Vec::new(),
@@ -155,6 +156,7 @@ pub fn run() -> ! {
                         &mut shared.out_forwards,
                         &mut shared.traffic,
                         &mut shared.health,
+                        &mut shared.book,
                     );
                 }
                 publish(&shared.cache);
@@ -180,6 +182,7 @@ struct Shared {
     tcp_fd: i64,
     tcp_buf: Vec<u8>,
     traffic: dns_cache::top::Traffic,
+    book: version::panel::QueryBook,
     health: crate::health::Health,
     probes: [ProbeSlot; crate::health::MAX],
     out_replies: Vec<(Vec<u8>, [u8; 4], u16)>,
@@ -243,6 +246,7 @@ extern "C" fn upstream_worker(_index: u64) {
                         &mut shared.health,
                         &mut shared.probes,
                         &mut shared.out_replies,
+                        &mut shared.book,
                     );
                 }
                 publish(&shared.cache);
@@ -294,7 +298,10 @@ extern "C" fn send_worker(_index: u64) {
         crate::thread::mutex_lock(&STATE_LOCK);
         let seen = SEND_KICK.load(Ordering::Acquire);
         let idle = unsafe {
-            SHARED.as_ref().map(|shared| shared.out_replies.is_empty() && shared.out_forwards.is_empty()).unwrap_or(true)
+            SHARED
+                .as_ref()
+                .map(|shared| shared.out_replies.is_empty() && shared.out_forwards.is_empty())
+                .unwrap_or(true)
         };
         crate::thread::mutex_unlock(&STATE_LOCK);
         if !idle {
@@ -388,6 +395,7 @@ fn take_tcp_query(shared: &mut Shared) -> Option<Vec<u8>> {
         false,
         &mut shared.traffic,
         &mut shared.health,
+        &mut shared.book,
     );
     publish(&shared.cache);
     if !forwards.is_empty() {
@@ -439,6 +447,7 @@ fn handle_client(
     forwards: &mut Vec<(Vec<u8>, [u8; 4])>,
     traffic: &mut dns_cache::top::Traffic,
     health: &mut crate::health::Health,
+    book: &mut version::panel::QueryBook,
 ) {
     let mut one_reply = Vec::new();
     let mut one_forward = Vec::new();
@@ -454,6 +463,7 @@ fn handle_client(
         true,
         traffic,
         health,
+        book,
     );
     queue_replies(replies, one_reply);
     queue_forwards(forwards, one_forward);
@@ -489,12 +499,21 @@ fn handle_bytes(
     remember_client: bool,
     traffic: &mut dns_cache::top::Traffic,
     health: &mut crate::health::Health,
+    book: &mut version::panel::QueryBook,
 ) {
-    let now_ms = time_ms();
     let query = match DnsPacket::parse(packet) {
         Ok(query) => query,
-        Err(_) => return,
+        Err(_) => {
+            book.note(
+                time_ms(),
+                ip,
+                version::panel::Kind::Failed(version::panel::Fail::Formerr),
+                remember_client,
+            );
+            return;
+        }
     };
+    let now_ms = time_ms();
     if query.header.qr || query.questions.is_empty() {
         return;
     }
@@ -515,6 +534,19 @@ fn handle_bytes(
         response.answers.push(answer);
         if let Ok(bytes) = response.to_bytes() {
             replies.push((bytes, ip, port));
+            book.note(
+                now_ms,
+                ip,
+                version::panel::Kind::Answered { nxdomain: false },
+                remember_client,
+            );
+        } else {
+            book.note(
+                now_ms,
+                ip,
+                version::panel::Kind::Failed(version::panel::Fail::Other),
+                remember_client,
+            );
         }
         return;
     }
@@ -526,18 +558,31 @@ fn handle_bytes(
         if let Some(bytes) = sink_response(&query) {
             replies.push((bytes, ip, port));
         }
+        book.note(now_ms, ip, version::panel::Kind::Blocked, remember_client);
         return;
     }
     if decision != 2 && blocked(&name) {
         if let Some(bytes) = error_response(&query, 3) {
             replies.push((bytes, ip, port));
         }
+        book.note(now_ms, ip, version::panel::Kind::Blocked, remember_client);
         return;
     }
 
     if let Some(mut cached) = cached_response(cache, &name, qtype, qclass, timer_ticks()) {
         set_id(&mut cached, query.header.id);
+        let rcode = if cached.len() >= 4 {
+            cached[3] & 0x0f
+        } else {
+            2
+        };
         replies.push((cached, ip, port));
+        book.note(
+            now_ms,
+            ip,
+            version::panel::kind_from_rcode(rcode),
+            remember_client,
+        );
         return;
     }
 
@@ -553,12 +598,24 @@ fn handle_bytes(
         if let Some(bytes) = error_response(&query, 2) {
             replies.push((bytes, ip, port));
         }
+        book.note(
+            now_ms,
+            ip,
+            version::panel::Kind::Failed(version::panel::Fail::Servfail),
+            remember_client,
+        );
         return;
     };
     let Some(dest) = walk.current_ip() else {
         if let Some(bytes) = error_response(&query, 2) {
             replies.push((bytes, ip, port));
         }
+        book.note(
+            now_ms,
+            ip,
+            version::panel::Kind::Failed(version::panel::Fail::Servfail),
+            remember_client,
+        );
         return;
     };
     if !remember_client || !forward_room(pending.len()) {
@@ -568,6 +625,12 @@ fn handle_bytes(
         if let Some(bytes) = error_response(&query, 2) {
             replies.push((bytes, ip, port));
         }
+        book.note(
+            now_ms,
+            ip,
+            version::panel::Kind::Failed(version::panel::Fail::Servfail),
+            remember_client,
+        );
         return;
     }
 
@@ -600,6 +663,7 @@ fn retry_expired(
     health: &mut crate::health::Health,
     replies: &mut Vec<(Vec<u8>, [u8; 4], u16)>,
     forwards: &mut Vec<(Vec<u8>, [u8; 4])>,
+    book: &mut version::panel::QueryBook,
 ) -> bool {
     if pending.is_empty() {
         return false;
@@ -647,6 +711,12 @@ fn retry_expired(
         } else {
             let item = pending.remove(index);
             note_exhausted(step.failed);
+            book.note(
+                now,
+                item.client_ip,
+                version::panel::Kind::Failed(version::panel::Fail::Servfail),
+                true,
+            );
             if let Some(bytes) = servfail_from_query(&item.original) {
                 let mut one = Vec::new();
                 one.push((bytes, item.client_ip, item.client_port));
@@ -668,6 +738,7 @@ fn take_upstream(
     health: &mut crate::health::Health,
     probes: &mut [ProbeSlot],
     replies: &mut Vec<(Vec<u8>, [u8; 4], u16)>,
+    book: &mut version::panel::QueryBook,
 ) {
     if !crate::health::is_dns_response(packet, from_port) {
         return;
@@ -692,9 +763,10 @@ fn take_upstream(
         }
         return;
     }
-    let Some(pos) = pending.iter().position(|item| {
-        item.upstream_id == id && item.walk.current_ip() == Some(from_ip)
-    }) else {
+    let Some(pos) = pending
+        .iter()
+        .position(|item| item.upstream_id == id && item.walk.current_ip() == Some(from_ip))
+    else {
         return;
     };
     let item = pending.remove(pos);
@@ -719,6 +791,17 @@ fn take_upstream(
             post_upstream(b"dns upstream ", ip, b"");
         }
     }
+    let rcode = if packet.len() >= 4 {
+        packet[3] & 0x0f
+    } else {
+        2
+    };
+    book.note(
+        time_ms(),
+        item.client_ip,
+        version::panel::kind_from_rcode(rcode),
+        true,
+    );
     let mut one = Vec::new();
     one.push((packet, item.client_ip, item.client_port));
     queue_replies(replies, one);
@@ -762,7 +845,12 @@ fn parse_rdata(kind: &str, value: &str) -> RData {
         "A" => {
             let mut parts = value.split('.');
             let parse = |text: Option<&str>| text.and_then(|part| part.parse().ok()).unwrap_or(0);
-            RData::A([parse(parts.next()), parse(parts.next()), parse(parts.next()), parse(parts.next())])
+            RData::A([
+                parse(parts.next()),
+                parse(parts.next()),
+                parse(parts.next()),
+                parse(parts.next()),
+            ])
         }
         "AAAA" => RData::AAAA([0; 16]),
         "CNAME" => RData::CNAME(value.to_string()),
@@ -823,6 +911,7 @@ extern "C" fn cache_reaper(_arg: u64) {
                     &mut shared.health,
                     &mut shared.out_replies,
                     &mut shared.out_forwards,
+                    &mut shared.book,
                 ) {
                     poke_send();
                     queued = true;
@@ -837,18 +926,25 @@ extern "C" fn cache_reaper(_arg: u64) {
         let now_ms = time_ms();
         if last_top == 0 || now_ms.saturating_sub(last_top) >= 200 {
             let mut raw = [0u8; 576];
+            let mut book_raw = [0u8; version::panel::BOOK_LEN];
             let mut n = 0;
+            let mut book_n = 0;
             let mut jobs = [None; crate::health::MAX];
             crate::thread::mutex_lock(&STATE_LOCK);
             unsafe {
                 if let Some(shared) = SHARED.as_mut() {
                     n = shared.traffic.write(now_ms, &mut raw);
+                    shared.book.roll(now_ms);
+                    book_n = shared.book.write_book(&mut book_raw);
                     plan_probes(shared, now_ms, &mut jobs);
                 }
             }
             crate::thread::mutex_unlock(&STATE_LOCK);
             if n > 0 {
                 let _ = sys(SET_DNS_TOP, raw.as_ptr() as u64, n as u64, 0, 0, 0, 0);
+            }
+            if book_n == version::panel::BOOK_LEN {
+                let _ = sys(PANEL, 1, book_raw.as_ptr() as u64, book_n as u64, 0, 0, 0);
             }
             let fd = UPSTREAM_FD.load(Ordering::Acquire);
             let mut failed = [false; crate::health::MAX];
@@ -965,7 +1061,11 @@ fn plan_probes(shared: &mut Shared, now: u64, jobs: &mut [Option<ProbeJob>; crat
     publish_health(&shared.health, &upstreams);
 }
 
-fn clear_unsent(shared: &mut Shared, jobs: &[Option<ProbeJob>; crate::health::MAX], failed: &[bool; crate::health::MAX]) {
+fn clear_unsent(
+    shared: &mut Shared,
+    jobs: &[Option<ProbeJob>; crate::health::MAX],
+    failed: &[bool; crate::health::MAX],
+) {
     let mut i = 0;
     while i < crate::health::MAX {
         if failed[i] {
@@ -1017,7 +1117,11 @@ fn set_id(packet: &mut [u8], id: u16) {
 fn normalize_name(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for byte in name.bytes() {
-        let lower = if byte.is_ascii_uppercase() { byte + 32 } else { byte };
+        let lower = if byte.is_ascii_uppercase() {
+            byte + 32
+        } else {
+            byte
+        };
         out.push(lower as char);
     }
     if out.ends_with('.') {
@@ -1031,7 +1135,11 @@ fn block_decision(name: &str) -> i64 {
         return 0;
     }
     let rc = sys(80, 3, name.as_ptr() as u64, name.len() as u64, 0, 0, 0);
-    if rc < 0 { 0 } else { rc }
+    if rc < 0 {
+        0
+    } else {
+        rc
+    }
 }
 
 fn sink_response(query: &DnsPacket) -> Option<Vec<u8>> {
@@ -1080,7 +1188,10 @@ fn load_records() -> Vec<Record> {
         let Some(name) = parts.next() else { continue };
         let Some(kind) = parts.next() else { continue };
         let Some(value) = parts.next() else { continue };
-        let ttl = parts.next().and_then(|text| text.parse().ok()).unwrap_or(300);
+        let ttl = parts
+            .next()
+            .and_then(|text| text.parse().ok())
+            .unwrap_or(300);
         records.push(Record {
             name: name.to_string(),
             kind: kind.to_string(),
@@ -1122,7 +1233,9 @@ fn read_config(num: u64) -> Option<String> {
     if n < 0 {
         return None;
     }
-    core::str::from_utf8(&buf[..n as usize]).ok().map(|text| text.to_string())
+    core::str::from_utf8(&buf[..n as usize])
+        .ok()
+        .map(|text| text.to_string())
 }
 
 fn publish(cache: &DnsCache) {
@@ -1192,7 +1305,11 @@ fn udp_recv_mode(fd: i64, try_once: bool) -> Option<(Vec<u8>, [u8; 4], u16)> {
         return None;
     }
     let port = u16::from_be_bytes([addr[4], addr[5]]);
-    Some((buf[..n as usize].to_vec(), [addr[0], addr[1], addr[2], addr[3]], port))
+    Some((
+        buf[..n as usize].to_vec(),
+        [addr[0], addr[1], addr[2], addr[3]],
+        port,
+    ))
 }
 
 fn udp_send(fd: i64, bytes: &[u8], ip: [u8; 4], port: u16) -> bool {
@@ -1200,7 +1317,15 @@ fn udp_send(fd: i64, bytes: &[u8], ip: [u8; 4], port: u16) -> bool {
         return false;
     }
     let packed = u32::from_be_bytes(ip);
-    sys(UDP_SEND, fd as u64, bytes.as_ptr() as u64, bytes.len() as u64, packed as u64, port as u64, 0) == 0
+    sys(
+        UDP_SEND,
+        fd as u64,
+        bytes.as_ptr() as u64,
+        bytes.len() as u64,
+        packed as u64,
+        port as u64,
+        0,
+    ) == 0
 }
 
 fn time_ms() -> u64 {

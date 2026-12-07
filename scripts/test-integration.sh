@@ -17,7 +17,7 @@ set -e
 # The script first builds the release image and checks that
 # `/debug/fault/guard` is not in it, then rebuilds with PI_DNS_LAB=1.
 # The guests boot that lab image. Pi 4 and Pi 5 builds stay release.
-# A range cannot cross the gap: the numbers are 1-31 and 52-72.
+# A range cannot cross the gap: the numbers are 1-31 and 52-73.
 #
 # Three guests are shared. The guest is booted when any of its tests is
 # selected, and a test that was not selected does not count.
@@ -36,9 +36,9 @@ set -e
 # lines below are how that skip works. With no arguments they are all
 # entered, so the suite order and the pass/fail counts stay the same.
 
-ALL_TESTS="1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72"
+ALL_TESTS="1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73"
 # The order the bodies below already run in. A selector keeps this order.
-SUITE_ORDER="1 2 18 3 4 5 55 62 56 6 7 8 15 17 22 23 24 25 52 58 59 65 66 29 9 10 30 53 54 57 12 13 16 14 11 19 21 20 26 27 28 31 60 61 63 64 67 68 69 70 71 72"
+SUITE_ORDER="1 2 18 3 4 5 55 62 56 6 7 8 15 17 22 23 24 25 52 58 59 65 66 29 9 10 30 53 54 57 12 13 16 14 11 19 21 20 26 27 28 31 60 61 63 64 67 68 69 70 71 72 73"
 TEST_GROUPS="boot dns http telnet sched dhcp fat config hdmi upstream firmware fault pi4 pi5 smp vnc display crash watchdog ntp block load"
 FIRST_GUEST="1 2 3 4 5 6 7 8 15 17 18 19 22 23 24 25 52 55 56 58 59 62 65"
 FIRST_NET="2 3 4 5 6 7 8 15 17 18 22 23 24 25 55 56 58 59 62 65"
@@ -91,8 +91,8 @@ add_id() {
 group_tests() {
     case "$1" in
         boot) echo "1 14 19" ;;
-        dns) echo "2 3 4 8 18 52 58 59" ;;
-        http) echo "5 6 7 55 56 62 65 66" ;;
+        dns) echo "2 3 4 8 18 52 58 59 73" ;;
+        http) echo "5 6 7 55 56 62 65 66 73" ;;
         telnet) echo "22 23 24 25" ;;
         sched) echo "15 17 29" ;;
         dhcp) echo "9" ;;
@@ -185,6 +185,7 @@ test_title() {
         70) echo "Missing BLOCK.JSN is visible, and the first list creates it" ;;
         71) echo "BLOCK.DB is saved, loaded at boot, and a bad image is not published" ;;
         72) echo "Redirected block list, chunked body, failed fetch keeps the cache" ;;
+        73) echo "Shared state panel on the console model and /status" ;;
         *) echo "" ; return 1 ;;
     esac
 }
@@ -202,7 +203,7 @@ print_list() {
     echo "  ./scripts/test-integration.sh block"
     echo "  ./scripts/test-integration.sh firmware hdmi"
     echo ""
-    echo "Ranges stay inside 1-31 or 52-72. There is no test 32 through 51."
+    echo "Ranges stay inside 1-31 or 52-73. There is no test 32 through 51."
     echo "The virt image is built either way."
     echo ""
     echo "Shared guests. That boot is kept if any of its tests is selected."
@@ -254,8 +255,8 @@ parse_token() {
         local lo hi n
         lo="${BASH_REMATCH[1]}"
         hi="${BASH_REMATCH[2]}"
-        if [ "$lo" -gt "$hi" ] || [ "$lo" -lt 1 ] || [ "$hi" -gt 72 ]; then
-            echo "bad range ${tok} (tests are 1-31 and 52-72)" >&2
+        if [ "$lo" -gt "$hi" ] || [ "$lo" -lt 1 ] || [ "$hi" -gt 73 ]; then
+            echo "bad range ${tok} (tests are 1-31 and 52-73)" >&2
             exit 2
         fi
         n="$lo"
@@ -388,7 +389,7 @@ if grep -q "DNS Server ready" qemu/boot-output.txt && \
    grep -q "MMU and caches enabled" qemu/boot-output.txt && \
    grep -q "Entered at EL1" qemu/boot-output.txt && \
    grep -q "Running at EL1" qemu/boot-output.txt && \
-   grep -q "version 0.5.3" qemu/boot-output.txt && \
+   grep -q "version 0.5.4" qemu/boot-output.txt && \
    grep -q "boot unknown" qemu/boot-output.txt; then
     echo "✓ Kernel booted successfully"
     TESTS_PASSED=$((TESTS_PASSED + 1))
@@ -502,7 +503,7 @@ echo "Test 5: HTTP GET /status"
 if command -v curl &> /dev/null; then
     if timeout 5 curl -s -u admin:admin http://127.0.0.1:${HTTP_HOST_PORT}/status > qemu/http-status.txt 2>&1; then
         RESULT=$(cat qemu/http-status.txt)
-        if echo "$RESULT" | grep -q '"status":"running"' && echo "$RESULT" | grep -q '"version":"0.5.3"'; then
+        if echo "$RESULT" | grep -q '"status":"running"' && echo "$RESULT" | grep -q '"version":"0.5.4"'; then
             echo "✓ HTTP request successful, server is running"
             TESTS_PASSED=$((TESTS_PASSED + 1))
         else
@@ -703,7 +704,7 @@ if html.lstrip().startswith("{"):
 if forced.get("status") != "running" or plain.get("status") != "running":
     print("json", forced.get("status"), plain.get("status"))
     sys.exit(1)
-if forced.get("version") != plain.get("version") or "0.5.3" not in html:
+if forced.get("version") != plain.get("version") or "0.5.4" not in html:
     print("version", forced.get("version"), plain.get("version"))
     sys.exit(1)
 if "<pre>" not in dns_page or "&quot;upstreams&quot;: [" not in dns_page:
@@ -3298,12 +3299,12 @@ def uptime():
     return json.loads(page)
 
 status, home, _ = req("GET", "/")
-if status != 200 or b'href="/firmware"' not in home or b"0.5.3" not in home:
+if status != 200 or b'href="/firmware"' not in home or b"0.5.4" not in home:
     fail("home missing firmware link %s" % home[:300])
 status, page, _ = req("GET", "/firmware")
 if status != 200 or b"Firmware update" not in page or b"FWTEST.BIN" not in page:
     fail("firmware page %s %s" % (status, page[:300]))
-if b"tryboot flag: no" not in page or b"confirm('Reboot this machine?')" not in page or b"0.5.3" not in page or b"Promote" not in page or b"Rollback" not in page or b'name="csrf" value="' not in page:
+if b"tryboot flag: no" not in page or b"confirm('Reboot this machine?')" not in page or b"0.5.4" not in page or b"Promote" not in page or b"Rollback" not in page or b'name="csrf" value="' not in page:
     fail("firmware page flags %s" % page[:400])
 mark = b'name="csrf" value="'
 TOKEN = page[page.find(mark) + len(mark):].split(b'"', 1)[0].decode()
@@ -3326,7 +3327,7 @@ doc = uptime()
 for key in ("version", "fw_staged", "fw_bytes", "fw_backup", "fw_tryboot", "fw_tryboot_hw", "fw_tryboot_file", "fw_temp", "fw_sha256", "fw_result", "fw_phase", "fw_progress", "fw_total", "fw_booted", "fw_boot_sha256", "fw_bak"):
     if key not in doc:
         fail("status missing %s" % key)
-if doc["fw_backup"] != 1 or doc["fw_tryboot_hw"] != 0 or doc["fw_tryboot"] != 0 or doc["fw_tryboot_file"] != 0 or doc["fw_staged"] != 0 or doc["version"] != "0.5.3" or doc["fw_booted"] != "unknown":
+if doc["fw_backup"] != 1 or doc["fw_tryboot_hw"] != 0 or doc["fw_tryboot"] != 0 or doc["fw_tryboot_file"] != 0 or doc["fw_staged"] != 0 or doc["version"] != "0.5.4" or doc["fw_booted"] != "unknown":
     fail("initial firmware status %s" % doc)
 if doc.get("fs_mounted") != 1 or doc.get("sd_state") != "virtio" or doc.get("sd_blocks", 0) < 1 or doc.get("sd_error") != "" or doc.get("sd_mode") != "none" or doc.get("sd_clock_hz") != 0:
     fail("sd status %s" % {k: doc.get(k) for k in ("sd_state", "sd_error", "sd_blocks", "fs_mounted", "sd_mode", "sd_clock_hz")})
@@ -3578,12 +3579,12 @@ while time.time() < deadline:
         serial = open(serial_path, "rb").read()
         if b"power: reboot" not in serial or b"power: psci reset" not in serial:
             fail("firmware reboot did not log the reset")
-        if doc.get("fw_booted") != "unknown" or doc.get("fw_result") == "reboot requested" or doc.get("version") != "0.5.3":
+        if doc.get("fw_booted") != "unknown" or doc.get("fw_result") == "reboot requested" or doc.get("version") != "0.5.4":
             fail("boot report %s" % {k: doc.get(k) for k in ("fw_booted", "fw_result", "version")})
         if doc.get("fw_result") != "normal boot":
             fail("stale reboot result %s" % doc.get("fw_result"))
         serial_now = open(serial_path, "rb").read()
-        if b"version 0.5.3" not in serial_now or b"boot unknown" not in serial_now:
+        if b"version 0.5.4" not in serial_now or b"boot unknown" not in serial_now:
             fail("boot log missing version")
         print("reboot", before, doc["uptime"], "banners", old_n, new_n)
         break
@@ -7351,6 +7352,169 @@ else
     echo "✗ Redirected block list failed"
     tail -30 qemu/redir-serial.txt 2>/dev/null || true
     tail -20 /tmp/redir-hits.txt 2>/dev/null || true
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
+fi # selector
+
+if want 73; then # selector
+echo ""
+echo "Test 73: shared state panel"
+PANEL_HTTP_PORT=18098
+PANEL_DNS_PORT=18099
+rm -f qemu/panel-disk.img qemu/panel-serial.txt
+dd if=/dev/zero of=qemu/panel-disk.img bs=1M count=8 status=none
+sfdisk --quiet qemu/panel-disk.img <<'EOF'
+label: dos
+start=2048, type=c
+EOF
+mkfs.vfat -F 32 -n PI4DNS --offset 2048 qemu/panel-disk.img >/dev/null
+PANEL_OFF=$((2048 * 512))
+cat > /tmp/panel-config.json <<'EOF'
+{"version":1,"network":{"mode":"dhcp","ip":"10.0.2.15","netmask":"255.255.255.0","gateway":"10.0.2.2","timeout_ms":3000},"dns":{"cache_size":1024,"cache_reap_interval_secs":300,"upstreams":["8.8.8.8"],"blocklist":["ads.example"],"records":[{"name":"test.local","type":"A","value":"192.168.1.100","ttl":300}]},"http":{"port":80,"username":"admin","password":"admin"},"display":{"vnc":0,"vnc_port":5900,"vnc_password":"","hdmi":0},"ntp":{"servers":["10.0.2.2"],"interval_secs":86400,"serve":0},"block":{"enabled":0,"refresh_secs":86400,"urls":[],"allow":[]}}
+EOF
+mcopy -i qemu/panel-disk.img@@${PANEL_OFF} /tmp/panel-config.json ::CONFIG.JSN
+PANEL_FWD="hostfwd=udp::${PANEL_DNS_PORT}-:53,hostfwd=tcp::${PANEL_HTTP_PORT}-:80"
+timeout 90 qemu-system-aarch64 \
+    -M virt,gic-version=2 -cpu cortex-a72 -smp 4 -m 512M \
+    -kernel boot/kernel8.img \
+    -serial file:qemu/panel-serial.txt \
+    -display none -monitor none -nographic \
+    -netdev user,id=net0,${PANEL_FWD} \
+    -device virtio-net-device,netdev=net0 \
+    -drive file=qemu/panel-disk.img,if=none,format=raw,id=hd0,cache=writethrough \
+    -device virtio-blk-device,drive=hd0 \
+    >/tmp/qemu-panel.txt 2>&1 &
+PANEL_PID=$!
+PANEL_RC=0
+python3 - "$PANEL_HTTP_PORT" "$PANEL_DNS_PORT" <<'PY' || PANEL_RC=$?
+import json, subprocess, sys, time
+http, dns = sys.argv[1:]
+
+def fail(msg):
+    print(msg, file=sys.stderr)
+    sys.exit(1)
+
+def fetch(path, html=False):
+    cmd = ["curl", "-sf", "-u", "admin:admin", "--max-time", "5",
+           "http://127.0.0.1:%s%s" % (http, path)]
+    if html:
+        cmd[1:1] = ["-H", "Accept: text/html"]
+    raw = subprocess.check_output(cmd, stderr=subprocess.DEVNULL)
+    return raw
+
+def status():
+    return json.loads(fetch("/json/status"))
+
+deadline = time.time() + 25
+base = None
+while time.time() < deadline and base is None:
+    try:
+        base = status()
+    except Exception:
+        time.sleep(0.4)
+if base is None:
+    fail("no /json/status")
+dig_local = subprocess.run(
+    ["dig", "@127.0.0.1", "-p", dns, "test.local", "A", "+short", "+time=3", "+tries=1"],
+    text=True, capture_output=True,
+)
+dig_block = subprocess.run(
+    ["dig", "@127.0.0.1", "-p", dns, "ads.example", "A", "+time=3", "+tries=1"],
+    text=True, capture_output=True,
+)
+if "192.168.1.100" not in dig_local.stdout:
+    fail("answered query %s" % dig_local.stdout.strip())
+if "NXDOMAIN" not in dig_block.stdout and "NXDOMAIN" not in dig_block.stderr:
+    fail("blocked query %s" % (dig_block.stderr or dig_block.stdout)[:200])
+doc = None
+end = time.time() + 5
+while time.time() < end:
+    time.sleep(0.25)
+    try:
+        doc = status()
+    except Exception as exc:
+        fail("status %s" % exc)
+    if doc["dns_answered"] > base["dns_answered"] and doc["dns_blocked"] > base["dns_blocked"]:
+        break
+if doc is None:
+    fail("no second status")
+need = (
+    "rx_bytes", "tx_bytes", "dns_answered", "dns_blocked", "dns_failed",
+    "dns_servfail", "dns_refused", "dns_formerr", "dns_nxdomain", "dns_other",
+    "dns_clients", "dns_clients_cap", "dns_clients_overflow", "dns_top", "dns_graph",
+    "nic_irqs", "blk_irqs", "rx_packets", "tx_packets", "uptime", "version", "block_queries",
+)
+for key in need:
+    if key not in doc or key not in base:
+        fail("missing %s" % key)
+for key in (
+    "rx_bytes", "tx_bytes", "dns_answered", "dns_blocked", "dns_failed",
+    "dns_servfail", "dns_refused", "dns_formerr", "dns_nxdomain", "dns_other",
+    "dns_clients", "dns_clients_overflow", "nic_irqs", "blk_irqs",
+):
+    if not isinstance(doc[key], int) or isinstance(doc[key], bool) or doc[key] < 0:
+        fail("bad %s %s" % (key, doc[key]))
+if doc["dns_answered"] <= base["dns_answered"] or doc["dns_blocked"] <= base["dns_blocked"]:
+    fail("counts did not move %s -> %s" % (base["dns_answered"], doc["dns_answered"]))
+if doc["dns_clients"] < 1 or doc["dns_clients"] > doc["dns_clients_cap"]:
+    fail("clients %s cap %s" % (doc["dns_clients"], doc["dns_clients_cap"]))
+if doc["dns_clients_cap"] != 64:
+    fail("cap %s" % doc["dns_clients_cap"])
+parts = doc["dns_servfail"] + doc["dns_refused"] + doc["dns_formerr"] + doc["dns_other"]
+if parts != doc["dns_failed"] or doc["dns_nxdomain"] > doc["dns_answered"]:
+    fail("breakout %s" % doc["dns_failed"])
+if not isinstance(doc["dns_top"], list) or not doc["dns_top"]:
+    fail("top %s" % doc["dns_top"])
+top0 = doc["dns_top"][0]
+if not isinstance(top0.get("queries"), int) or top0["queries"] < 1 or "." not in str(top0.get("ip", "")):
+    fail("top row %s" % top0)
+graph = doc["dns_graph"]
+buckets = graph.get("buckets")
+if graph.get("bucket_secs") != 5 or graph.get("window_secs") != 300:
+    fail("window %s" % graph)
+if graph.get("series") != ["answered", "blocked", "failed"] or not isinstance(buckets, list) or len(buckets) != 60:
+    fail("buckets %s" % (len(buckets) if isinstance(buckets, list) else buckets))
+sums = [0, 0, 0]
+for row in buckets:
+    if not isinstance(row, list) or len(row) != 3:
+        fail("bucket %s" % row)
+    for i, value in enumerate(row):
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            fail("bucket value %s" % row)
+        sums[i] += value
+if sums[0] != doc["dns_answered"] or sums[1] != doc["dns_blocked"] or sums[2] != doc["dns_failed"]:
+    fail("graph %s totals %s %s %s" % (sums, doc["dns_answered"], doc["dns_blocked"], doc["dns_failed"]))
+if doc["rx_bytes"] < 1 or doc["tx_bytes"] < 1 or doc["version"] != "0.5.4":
+    fail("net %s %s %s" % (doc["rx_bytes"], doc["tx_bytes"], doc["version"]))
+page = json.loads(fetch("/status"))
+for key in ("dns_answered", "dns_blocked", "dns_clients"):
+    if page.get(key) != doc.get(key):
+        fail("/status %s %s %s" % (key, page.get(key), doc.get(key)))
+if page["dns_graph"]["bucket_secs"] != 5 or len(page["dns_graph"]["buckets"]) != 60:
+    fail("/status graph")
+html = fetch("/status", html=True).decode("utf-8", "replace")
+for bit in (
+    'id="state-panel"', "<svg", "answered", "blocked", "failed", "boot_good",
+    "/json/status", 'id="status_json"', "loadPanel",
+):
+    if bit not in html:
+        fail("html missing %s" % bit)
+if html.lstrip().startswith("{"):
+    fail("html was json")
+print(
+    "answered", base["dns_answered"], "->", doc["dns_answered"],
+    "blocked", base["dns_blocked"], "->", doc["dns_blocked"],
+    "clients", doc["dns_clients"], "rx", doc["rx_bytes"], "tx", doc["tx_bytes"],
+)
+PY
+kill $PANEL_PID 2>/dev/null || true
+wait $PANEL_PID 2>/dev/null || true
+if [ "$PANEL_RC" -eq 0 ]; then
+    echo "✓ /status and /json/status share the query panel"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    echo "✗ shared state panel"
+    tail -20 qemu/panel-serial.txt 2>/dev/null || true
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
 fi # selector

@@ -42,6 +42,7 @@ mod memory;
 mod mmu;
 mod net;
 mod ntp_client;
+mod panel;
 mod panic;
 mod percpu;
 mod power;

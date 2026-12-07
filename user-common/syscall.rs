@@ -88,6 +88,8 @@ pub const TCP_CONNECT: u64 = 79;
 pub const BLOCK: u64 = 80;
 pub const LOG_FILE: u64 = 81;
 pub const HTTP_HOLD: u64 = 82;
+/// 83 panel(op, ptr, len). Op 0 reads the snapshot. Op 1 publishes the query book.
+pub const PANEL: u64 = 83;
 
 /// Job ring full. `TCP_CLOSE` restores the previous descriptor kind.
 pub const EAGAIN: i64 = -11;

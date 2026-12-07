@@ -254,10 +254,14 @@ const VCLOG_PRE_FILE: &str = "VCLOGPRE.TXT";
 static FROZEN: AtomicBool = AtomicBool::new(false);
 
 const HEADER_CAP: usize = 640;
-/// NIC status uses the first three rows. The fourth is the per-core
-/// heartbeat, painted without clearing the rows above.
+/// NIC status uses the first three rows. Row 3 is the per-core heartbeat,
+/// painted without clearing the rows above. The shared state panel occupies
+/// the rows under that, including the query graph, and does not scroll.
+const PANEL_ROW: u32 = 4;
+const PANEL_TEXT_ROWS: u32 = version::panel::LINES as u32;
+const GRAPH_ROWS: u32 = (version::panel::GRAPH_PX + CELL_H - 1) / CELL_H;
 const STATUS_ROWS: u32 = 3;
-const PINNED_ROWS: u32 = 4;
+const PINNED_ROWS: u32 = PANEL_ROW + PANEL_TEXT_ROWS + GRAPH_ROWS;
 static mut HEADER: [u8; HEADER_CAP] = [0; HEADER_CAP];
 static mut HEADER_LEN: usize = 0;
 
@@ -1340,6 +1344,76 @@ pub fn push(text: &str) {
         crate::act::note_core(crate::percpu::id());
     }
     unlock(held);
+}
+
+/// Paint the shared state panel under the heartbeat row. The NIC banner and
+/// the heartbeat stay put. A refused lock skips this update.
+pub fn paint_panel(model: &version::panel::Model) {
+    if FROZEN.load(Ordering::Relaxed) || !READY.load(Ordering::Relaxed) {
+        return;
+    }
+    let held = lock();
+    if !held {
+        return;
+    }
+    unsafe {
+        let screen = &mut *addr_of_mut!(SCREEN);
+        if !screen.ptr.is_null() {
+            draw_panel(screen, model);
+        }
+    }
+    unlock(held);
+}
+
+fn draw_panel(screen: &mut Screen, model: &version::panel::Model) {
+    let mut row = PANEL_ROW;
+    while row < PINNED_ROWS {
+        clear_row(screen, row);
+        row += 1;
+    }
+    let color = ink(b"", screen.bgr);
+    let cols = columns(screen);
+    let mut i = 0;
+    while i < model.lens.len() && i < PANEL_TEXT_ROWS as usize {
+        let bytes = &model.lines[i][..model.lens[i]];
+        let mut col = 0usize;
+        let mut b = 0;
+        while b < bytes.len() && col < cols {
+            draw_glyph(screen, col as u32, PANEL_ROW + i as u32, bytes[b], color);
+            col += 1;
+            b += 1;
+        }
+        i += 1;
+    }
+    let y0 = (PANEL_ROW + PANEL_TEXT_ROWS) * CELL_H;
+    let bgr = screen.bgr;
+    let width = screen.width;
+    let limit = screen.bytes;
+    let pitch = screen.pitch as u64;
+    version::panel::paint_graph(
+        &model.graph,
+        width,
+        y0,
+        version::panel::GRAPH_PX,
+        |x, y, logical| {
+            if x >= width || y >= screen.height {
+                return;
+            }
+            let off = u64::from(y) * pitch + u64::from(x) * 4;
+            if off + 4 > limit {
+                return;
+            }
+            let color = if bgr {
+                let r = logical & 0xff;
+                let g = (logical >> 8) & 0xff;
+                let b = (logical >> 16) & 0xff;
+                (r << 16) | (g << 8) | b
+            } else {
+                logical
+            };
+            put_px(screen, x, y, color);
+        },
+    );
 }
 
 /// Draw `text` on one pinned row. The scrolling log is left alone. A refused
