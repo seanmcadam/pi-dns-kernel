@@ -24,6 +24,11 @@ use syscall::{sys, BLOCK, EXIT, LOG, NET_READY, TIME_MS, UDP_BIND, YIELD};
 const INDEX: &str = "BLOCK.IDX";
 const TEMP: &str = "BLOCK.TMP";
 
+/// Milliseconds before the downloader tries one list again. The unix
+/// timer and the fetch log use the same count in seconds.
+const FETCH_RETRY_MS: u64 = 60_000;
+const FETCH_RETRY_SECS: u64 = FETCH_RETRY_MS / 1_000;
+
 pub(crate) const HEAP_VA: usize = 0x1_000A_0000;
 pub(crate) const ALLOC_SIZE: usize = 1536 * 1024;
 
@@ -39,6 +44,10 @@ fn panic(_info: &PanicInfo) -> ! {
 
 fn log(text: &str) {
     let _ = sys(LOG, text.as_ptr() as u64, text.len() as u64, 0, 0, 0, 0);
+}
+
+fn log_fetch(url: &str, reason: Option<&str>) {
+    blocklist::fetch_log::write_fetch_log(url, reason, FETCH_RETRY_SECS, log);
 }
 
 fn time_ms() -> u64 {
@@ -635,7 +644,7 @@ pub extern "C" fn rust_main() -> ! {
                 seen = [false; NLIST];
                 fresh = [false; NLIST];
                 stamp = [0; NLIST];
-                // The 60s hold belongs to the previous URL. A new list should
+                // The retry hold belongs to the previous URL. A new list should
                 // download on this pass, not after that timer.
                 hold = [0; NLIST];
                 pending = false;
@@ -677,19 +686,19 @@ pub extern "C" fn rust_main() -> ! {
                         errors[i] = "";
                         changed = true;
                         next[i] = 0;
-                        hold[i] = now.saturating_add(60_000);
+                        hold[i] = now.saturating_add(FETCH_RETRY_MS);
                         stamp[i] = file_mtime(&name);
                         fresh[i] = true;
                         seen[i] = true;
-                        log("block fetched\n");
+                        log_fetch(url, None);
                     }
                     Err(err) => {
                         errors[i] = err;
                         if unix > 0 {
-                            next[i] = unix.saturating_add(60);
+                            next[i] = unix.saturating_add(FETCH_RETRY_SECS as i64);
                         }
-                        hold[i] = now.saturating_add(60_000);
-                        log("block fetch failed\n");
+                        hold[i] = now.saturating_add(FETCH_RETRY_MS);
+                        log_fetch(url, Some(err));
                     }
                 }
             }
