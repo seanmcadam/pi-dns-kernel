@@ -14,6 +14,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 pub mod compact;
+pub mod fetch_log;
 pub mod http;
 
 pub const URL_MAX: usize = 8;
