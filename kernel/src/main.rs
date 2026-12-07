@@ -37,6 +37,7 @@ mod hdmi_apply;
 mod hdmi_hw;
 mod http;
 mod interrupts;
+mod log_text;
 mod logger;
 mod memory;
 mod mmu;
