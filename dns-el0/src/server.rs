@@ -6,11 +6,14 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 use dns_cache::DnsCache;
-use dns_protocol::{DnsPacket, QueryType, RData, RecordClass, RecordType, ResourceRecord};
+use dns_protocol::{
+    choose_upstream_id, normalize_name, reply_question_matches, DnsPacket, QueryType, RData,
+    RecordClass, RecordType, ResourceRecord,
+};
 
 use crate::syscall::{
     sys, CACHE_PLANT, CONFIG_BLOCKLIST, CONFIG_CACHE_REAP, CONFIG_CACHE_SIZE, CONFIG_PROBE_SECS,
-    CONFIG_RECORDS, CONFIG_UPSTREAMS, EXIT, LOG, LOG_POST, NET_READY, PANEL, SET_CACHE_STATS,
+    CONFIG_RECORDS, CONFIG_UPSTREAMS, EXIT, LOG, LOG_POST, NET_READY, PANEL, RANDOM, SET_CACHE_STATS,
     SET_DNS_LOAD, SET_DNS_TOP, SET_UPSTREAM_HEALTH, TCP_ACCEPT, TCP_LISTEN, TCP_RECV, TCP_SEND,
     TIMER_FREQ, TIMER_TICKS, TIME_MS, UDP_BIND, UDP_RECV, UDP_SEND, YIELD,
 };
@@ -88,7 +91,6 @@ pub fn run() -> ! {
     let cache = DnsCache::new(cache_size);
     publish(&cache);
     let mut pending: Vec<PendingQuery> = Vec::new();
-    let mut next_id: u16 = 1;
     let mut tcp_fd: i64 = -1;
     let mut tcp_buf: Vec<u8> = Vec::new();
     // Socket calls sleep until the NIC has data, so this thread cannot
@@ -101,7 +103,6 @@ pub fn run() -> ! {
     let shared = Box::new(Shared {
         cache,
         pending,
-        next_id,
         dns,
         upstream,
         tcp,
@@ -151,7 +152,6 @@ pub fn run() -> ! {
                         port,
                         &mut shared.cache,
                         &mut shared.pending,
-                        &mut shared.next_id,
                         &mut shared.out_replies,
                         &mut shared.out_forwards,
                         &mut shared.traffic,
@@ -175,7 +175,6 @@ pub fn run() -> ! {
 struct Shared {
     cache: DnsCache,
     pending: Vec<PendingQuery>,
-    next_id: u16,
     dns: i64,
     upstream: i64,
     tcp: i64,
@@ -389,7 +388,6 @@ fn take_tcp_query(shared: &mut Shared) -> Option<Vec<u8>> {
         0,
         &mut shared.cache,
         &mut shared.pending,
-        &mut shared.next_id,
         &mut replies,
         &mut forwards,
         false,
@@ -442,7 +440,6 @@ fn handle_client(
     port: u16,
     cache: &mut DnsCache,
     pending: &mut Vec<PendingQuery>,
-    next_id: &mut u16,
     replies: &mut Vec<(Vec<u8>, [u8; 4], u16)>,
     forwards: &mut Vec<(Vec<u8>, [u8; 4])>,
     traffic: &mut dns_cache::top::Traffic,
@@ -457,7 +454,6 @@ fn handle_client(
         port,
         cache,
         pending,
-        next_id,
         &mut one_reply,
         &mut one_forward,
         true,
@@ -493,7 +489,6 @@ fn handle_bytes(
     port: u16,
     cache: &mut DnsCache,
     pending: &mut Vec<PendingQuery>,
-    next_id: &mut u16,
     replies: &mut Vec<(Vec<u8>, [u8; 4], u16)>,
     forwards: &mut Vec<(Vec<u8>, [u8; 4])>,
     remember_client: bool,
@@ -634,7 +629,7 @@ fn handle_bytes(
         return;
     }
 
-    let upstream_id = next_upstream_id(next_id);
+    let upstream_id = next_upstream_id(pending);
     let mut forwarded = packet.to_vec();
     set_id(&mut forwarded, upstream_id);
     let upstream_idx = upstreams.iter().position(|ip| *ip == dest).unwrap_or(0);
@@ -659,7 +654,6 @@ fn handle_bytes(
 /// queued.
 fn retry_expired(
     pending: &mut Vec<PendingQuery>,
-    next_id: &mut u16,
     health: &mut crate::health::Health,
     replies: &mut Vec<(Vec<u8>, [u8; 4], u16)>,
     forwards: &mut Vec<(Vec<u8>, [u8; 4])>,
@@ -696,7 +690,7 @@ fn retry_expired(
             note_state(false, step.failed);
         }
         if let Some(dest) = step.next {
-            let id = next_upstream_id(next_id);
+            let id = next_upstream_id(pending);
             let mut forwarded = pending[index].original.clone();
             set_id(&mut forwarded, id);
             note_failover(Some(step.failed), dest);
@@ -769,6 +763,15 @@ fn take_upstream(
     else {
         return;
     };
+    let matched = {
+        let item = &pending[pos];
+        reply_question_matches(packet, &item.name, item.qtype, item.qclass)
+    };
+    if !matched {
+        // A wrong question is dropped. The pending slot stays, so the
+        // real reply can still arrive and be cached and returned.
+        return;
+    }
     let item = pending.remove(pos);
     let upstreams = load_upstreams();
     health.sync(&upstreams);
@@ -907,7 +910,6 @@ extern "C" fn cache_reaper(_arg: u64) {
             if let Some(shared) = SHARED.as_mut() {
                 if retry_expired(
                     &mut shared.pending,
-                    &mut shared.next_id,
                     &mut shared.health,
                     &mut shared.out_replies,
                     &mut shared.out_forwards,
@@ -1098,8 +1100,21 @@ fn error_response(query: &DnsPacket, rcode: u8) -> Option<Vec<u8>> {
     response.to_bytes().ok()
 }
 
-fn next_upstream_id(next: &mut u16) -> u16 {
-    crate::health::next_client_id(next)
+fn next_upstream_id(pending: &[PendingQuery]) -> u16 {
+    choose_upstream_id(|| random_sample(), |id| {
+        pending.iter().any(|item| item.upstream_id == id)
+    })
+}
+
+fn random_sample() -> u16 {
+    let mut buf = [0u8; 2];
+    let n = sys(RANDOM, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0, 0, 0);
+    if n == 2 {
+        return u16::from_le_bytes(buf);
+    }
+    let ticks = timer_ticks();
+    let ms = time_ms();
+    (ticks ^ ms.rotate_left(16) ^ ticks.rotate_left(9)) as u16
 }
 
 fn packet_id(packet: &[u8]) -> u16 {
@@ -1112,22 +1127,6 @@ fn set_id(packet: &mut [u8], id: u16) {
         packet[0] = bytes[0];
         packet[1] = bytes[1];
     }
-}
-
-fn normalize_name(name: &str) -> String {
-    let mut out = String::with_capacity(name.len());
-    for byte in name.bytes() {
-        let lower = if byte.is_ascii_uppercase() {
-            byte + 32
-        } else {
-            byte
-        };
-        out.push(lower as char);
-    }
-    if out.ends_with('.') {
-        out.pop();
-    }
-    out
 }
 
 fn block_decision(name: &str) -> i64 {

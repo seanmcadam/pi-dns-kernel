@@ -70,6 +70,13 @@ impl Board for Pi5 {
         DEVICE_RANGES
     }
 
+    fn rng_phys() -> Option<u64> {
+        // bcm2712 `rng@7d208000` (`brcm,bcm2711-rng200`). The SoC ranges add
+        // `0x10_0000_0000`, the same translation as the debug UART.
+        // `0x107d208000` is inside the `0x10_0000_0000` device window.
+        Some(0x1_07d2_08000)
+    }
+
     fn early_init() {
         uart::init_pi5();
     }

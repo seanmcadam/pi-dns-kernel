@@ -71,6 +71,12 @@ impl Board for Pi4 {
         DEVICE_RANGES
     }
 
+    fn rng_phys() -> Option<u64> {
+        // `rng@7e104000` (`brcm,bcm2711-rng200`). Low peripheral mode adds
+        // `0xFE000000 - 0x7E000000`. Inside the `0xFC000000` device window.
+        Some(0xFE10_4000)
+    }
+
     fn early_init() {
         uart::init_pi4();
     }

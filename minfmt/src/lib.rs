@@ -71,6 +71,16 @@ pub fn hex_digit(nibble: u8) -> u8 {
     }
 }
 
+/// Sixteen lowercase hex digits of `value` in big-endian order.
+///
+/// The per-boot CSRF token is this encoding of an 8-byte sample, so a
+/// non-zero high byte shows up in the first digits.
+pub fn hex_u64(value: u64) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    let _ = hex_encode(&value.to_be_bytes(), &mut out);
+    out
+}
+
 /// Lowercase hex of `src`. Stops before a partial byte when `out` is short.
 pub fn hex_encode(src: &[u8], out: &mut [u8]) -> usize {
     let mut n = 0;
@@ -172,6 +182,18 @@ mod tests {
         assert_eq!(hex_digit(0), b'0');
         assert_eq!(hex_digit(10), b'a');
         assert_eq!(hex_digit(0x1f), b'f');
+    }
+
+    #[test]
+    fn eight_byte_token_uses_all_sixteen_hex_digits() {
+        assert_eq!(&hex_u64(0x0123_4567_89ab_cdef), b"0123456789abcdef");
+        let wide = hex_u64(0xff00_0000_0000_00a5);
+        assert_eq!(&wide, b"ff000000000000a5");
+        assert_eq!(wide.len(), 16);
+        assert!(wide
+            .iter()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')));
+        assert_ne!(&wide[..8], b"00000000");
     }
 
     #[test]
