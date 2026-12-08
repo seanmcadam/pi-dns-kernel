@@ -502,7 +502,7 @@ fn names_in_temp() -> Result<u32, &'static str> {
         off += n as u64;
         split.push(&chunk[..n as usize], |line| {
             count = count.saturating_add(names_in_line(line));
-            if count > blocklist::LIST_MAX_ENTRIES as u32 {
+            if blocklist::list_refusal(0, count).is_some() {
                 failed = true;
             }
         });
@@ -551,7 +551,7 @@ fn refresh_one(url: &str, dns: &[[u8; 4]], unix: i64) -> Result<(), &'static str
         if chunk.is_empty() {
             return Ok(());
         }
-        if total.saturating_add(chunk.len()) > blocklist::LIST_MAX_BYTES {
+        if blocklist::list_refusal(total.saturating_add(chunk.len()), 0).is_some() {
             return Err("size");
         }
         if !file_write(TEMP, chunk, !started) {
@@ -566,8 +566,8 @@ fn refresh_one(url: &str, dns: &[[u8; 4]], unix: i64) -> Result<(), &'static str
         return Err(if total == 0 { "empty" } else { "disk" });
     }
     let names = names_in_temp()?;
-    if names > blocklist::LIST_MAX_ENTRIES as u32 {
-        return Err("full");
+    if let Some(err) = blocklist::list_refusal(total, names) {
+        return Err(err);
     }
     let name = list_name(url);
     // Drop any previous marker before the file moves, so a crash cannot
@@ -588,6 +588,115 @@ fn refresh_one(url: &str, dns: &[[u8; 4]], unix: i64) -> Result<(), &'static str
     Ok(())
 }
 
+/// Directory time and sidecar completeness for lists not yet seen.
+/// A present file with no complete sidecar is `stale`. Missing files stay
+/// at mtime 0 with an empty error. Each list yields so a query is not stuck
+/// behind a full set of FAT stats.
+fn stat_lists(
+    cfg: &Cfg,
+    seen: &mut [bool; NLIST],
+    fresh: &mut [bool; NLIST],
+    stamp: &mut [i64; NLIST],
+    errors: &mut [&str; NLIST],
+) {
+    if !cfg.enabled {
+        return;
+    }
+    for (i, list) in cfg.lists.iter().enumerate() {
+        if i >= NLIST || !list.enabled || seen[i] {
+            continue;
+        }
+        let url = list.url.as_str();
+        stamp[i] = file_mtime(&list_name(url));
+        fresh[i] = cache_complete(url);
+        seen[i] = true;
+        if stamp[i] > 0 && !fresh[i] && errors[i].is_empty() {
+            errors[i] = "stale";
+        }
+        let _ = sys(YIELD, 0, 0, 0, 0, 0, 0);
+    }
+}
+
+/// Configured lists, from the cache files, before a table rebuild. Entry
+/// counts that the sidecar does not know are 0. mtime and the next due time
+/// come from the list file; a missing file stays at 0.
+fn note_from_files(cfg: &Cfg) {
+    if !cfg.enabled {
+        let _ = block(14, 0, 0, 0, 0, 0);
+        return;
+    }
+    let mut slot = 0usize;
+    for (i, list) in cfg.lists.iter().enumerate() {
+        if i >= NLIST || !list.enabled {
+            continue;
+        }
+        if slot >= blocklist::URL_MAX {
+            break;
+        }
+        let url = list.url.as_str();
+        let name = list_name(url);
+        let mtime = file_mtime(&name);
+        let entries = cache_entries(url).unwrap_or(0);
+        let err = if mtime > 0 && entries == 0 {
+            "stale"
+        } else {
+            ""
+        };
+        let due = if mtime > 0 {
+            mtime.saturating_add(cfg.refresh)
+        } else {
+            0
+        };
+        note(slot as u8, &name, url, err, entries, mtime, due);
+        slot += 1;
+        let _ = sys(YIELD, 0, 0, 0, 0, 0, 0);
+    }
+    let _ = block(14, slot as u64, 0, 0, 0, 0);
+}
+
+fn note_lists(
+    cfg: &Cfg,
+    counts: &[u32; NLIST],
+    errors: &[&str; NLIST],
+    retry_at: &[i64; NLIST],
+    stamp: &[i64; NLIST],
+) {
+    if !cfg.enabled {
+        let _ = block(14, 0, 0, 0, 0, 0);
+        return;
+    }
+    let mut slot = 0usize;
+    for (i, list) in cfg.lists.iter().enumerate() {
+        if i >= NLIST || !list.enabled {
+            continue;
+        }
+        if slot >= blocklist::URL_MAX {
+            break;
+        }
+        let url = list.url.as_str();
+        let name = list_name(url);
+        let mtime = stamp[i];
+        let due = if mtime > 0 {
+            mtime.saturating_add(cfg.refresh)
+        } else if retry_at[i] != 0 {
+            retry_at[i]
+        } else {
+            0
+        };
+        note(
+            slot as u8,
+            &name,
+            url,
+            errors[i],
+            counts[i],
+            mtime,
+            due,
+        );
+        slot += 1;
+    }
+    let _ = block(14, slot as u64, 0, 0, 0, 0);
+}
+
 #[no_mangle]
 pub extern "C" fn rust_main() -> ! {
     log("block start\n");
@@ -596,11 +705,6 @@ pub extern "C" fn rust_main() -> ! {
     let mut cfg = load_cfg();
     let mut applied: Option<u64> = None;
     let mut counts = [0u32; NLIST];
-    if let Some(next) = publish(&cfg) {
-        counts = next;
-        applied = Some(cfg.epoch);
-        let _ = block(13, 2, 0, 0, 0, 0);
-    }
     let mut errors = [""; NLIST];
     let mut next = [0i64; NLIST];
     let mut hold = [0u64; NLIST];
@@ -612,6 +716,14 @@ pub extern "C" fn rust_main() -> ! {
     // A download that could not commit the table has to be published on a
     // later pass. The config epoch does not change for that case.
     let mut pending = false;
+    // The cached-table read and sort runs for minutes. Publish the configured
+    // rows first so /status is not an empty list for that whole pass.
+    note_from_files(&cfg);
+    if let Some(published) = publish(&cfg) {
+        counts = published;
+        applied = Some(cfg.epoch);
+        let _ = block(13, 2, 0, 0, 0, 0);
+    }
     loop {
         let now = time_ms();
         let unix = unix_now();
@@ -634,6 +746,8 @@ pub extern "C" fn rust_main() -> ! {
             if active_changed(&loaded, &cfg) || loaded.enabled != cfg.enabled {
                 write_index(&loaded);
             }
+            // Same early rows as boot: the rebuild below can take minutes.
+            note_from_files(&loaded);
             if let Some(published) = publish(&loaded) {
                 cfg = loaded;
                 applied = Some(cfg.epoch);
@@ -650,6 +764,7 @@ pub extern "C" fn rust_main() -> ! {
                 pending = false;
             }
         }
+        stat_lists(&cfg, &mut seen, &mut fresh, &mut stamp, &mut errors);
         if cfg.enabled && sys(NET_READY, 0, 0, 0, 0, 0, 0) == 1 {
             let mut servers = [[0u8; 4]; 16];
             let servers_n = resolvers(&mut servers);
@@ -660,14 +775,6 @@ pub extern "C" fn rust_main() -> ! {
                 }
                 let url = list.url.as_str();
                 let name = list_name(url);
-                if !seen[i] {
-                    stamp[i] = file_mtime(&name);
-                    fresh[i] = cache_complete(url);
-                    seen[i] = true;
-                    if stamp[i] > 0 && !fresh[i] && errors[i].is_empty() {
-                        errors[i] = "stale";
-                    }
-                }
                 let aged =
                     stamp[i] <= 0 || (unix > 0 && unix >= stamp[i].saturating_add(cfg.refresh));
                 // A truncated cache is due even when its directory time is
@@ -717,32 +824,7 @@ pub extern "C" fn rust_main() -> ! {
                 let _ = block(13, 2, 0, 0, 0, 0);
             }
         }
-        if cfg.enabled {
-            let mut slot = 0usize;
-            for (i, list) in cfg.lists.iter().enumerate() {
-                if i >= NLIST || !list.enabled {
-                    continue;
-                }
-                if slot >= blocklist::URL_MAX {
-                    break;
-                }
-                let url = list.url.as_str();
-                let name = list_name(url);
-                let mtime = stamp[i];
-                let due = if mtime > 0 {
-                    mtime.saturating_add(cfg.refresh)
-                } else if next[i] != 0 {
-                    next[i]
-                } else {
-                    0
-                };
-                note(slot as u8, &name, url, errors[i], counts[i], mtime, due);
-                slot += 1;
-            }
-            let _ = block(14, slot as u64, 0, 0, 0, 0);
-        } else {
-            let _ = block(14, 0, 0, 0, 0, 0);
-        }
+        note_lists(&cfg, &counts, &errors, &next, &stamp);
         let _ = now;
         sleep_ms(1000);
     }
