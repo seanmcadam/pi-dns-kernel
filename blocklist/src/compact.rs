@@ -158,7 +158,7 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// Parse `text` with [`feed`] (hosts lines and plain domains) and store
+    /// Parse `text` with [`feed`] (hosts lines, plain domains, `||domain^`) and store
     /// every name. `false` means a name did not fit; earlier names stay.
     pub fn push_list(&mut self, text: &str) -> bool {
         let mut fit = true;

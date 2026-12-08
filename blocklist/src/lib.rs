@@ -25,10 +25,12 @@ pub const LIST_CAP: usize = 64;
 /// A full list set is larger than that, so the read is offset and length.
 pub const HANDOFF_MAX: usize = 24 * 1024;
 pub const URL_LEN_MAX: usize = 160;
-/// One downloaded list. Larger bodies are refused and the old file is kept.
-pub const LIST_MAX_BYTES: usize = 4 * 1024 * 1024;
-/// Names taken from one list. The table's own load cap still applies.
-pub const LIST_MAX_ENTRIES: usize = 400_000;
+/// One downloaded list. A larger body is refused and the old file is kept.
+/// The live table, not this cap, bounds the sum of every list.
+pub const LIST_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Names taken from one list. More than this is refused. Names that do not
+/// fit in the published half are dropped by the table, not by this cap.
+pub const LIST_MAX_ENTRIES: usize = 1_000_000;
 pub const ALLOW_MAX: usize = 32;
 pub const REFRESH_DEFAULT: u64 = 86_400;
 pub const REFRESH_MIN: u64 = 3_600;
@@ -259,17 +261,56 @@ fn is_sink(token: &str) -> bool {
     )
 }
 
-/// Hosts-file lines and plain domain lines. `#` comments are ignored.
+/// Host from an Adblock Plus rule `||example.com^` or `||example.com^$opts`.
+/// An exception (`@@||...`), a path, or a wildcard is not a domain hash.
+fn adblock_host(line: &str) -> Option<&str> {
+    if line.starts_with("@@") {
+        return None;
+    }
+    let rest = line.strip_prefix("||")?;
+    let host = rest.split_once('^')?.0;
+    if host.is_empty()
+        || host
+            .bytes()
+            .any(|byte| matches!(byte, b'/' | b'*' | b'?' | b':' | b'|' | b' ' | b'\t'))
+    {
+        return None;
+    }
+    Some(host)
+}
+
+/// `None` when `bytes` and `entries` fit in one list. `"size"` and `"full"`
+/// are the downloader's errors. Exactly the cap is accepted.
+pub fn list_refusal(bytes: usize, entries: u32) -> Option<&'static str> {
+    if bytes > LIST_MAX_BYTES {
+        Some("size")
+    } else if entries > LIST_MAX_ENTRIES as u32 {
+        Some("full")
+    } else {
+        None
+    }
+}
+
+/// Hosts-file lines, plain domains, and Adblock Plus `||domain^` rules.
+/// `#` comments are ignored. An `@@` exception is not a block.
 pub fn parse_line(line: &str, mut emit: impl FnMut(&str)) {
     let line = line.split('#').next().unwrap_or("").trim();
     if line.is_empty() {
+        return;
+    }
+    let mut buf = [0u8; 253];
+    if let Some(host) = adblock_host(line) {
+        if let Some(len) = normalize_into(host, &mut buf) {
+            if let Ok(text) = core::str::from_utf8(&buf[..len]) {
+                emit(text);
+            }
+        }
         return;
     }
     let mut parts = line.split_whitespace();
     let Some(first) = parts.next() else {
         return;
     };
-    let mut buf = [0u8; 253];
     if is_sink(first) {
         for name in parts {
             if let Some(len) = normalize_into(name, &mut buf) {
@@ -1125,9 +1166,105 @@ not a domain line
         assert!(a[..8].iter().all(|byte| byte.is_ascii_hexdigit()));
         assert_eq!(a.len(), 12);
         const { assert!(URL_MAX <= 8) };
-        const { assert!(LIST_MAX_BYTES >= 4 * 1024 * 1024) };
-        const { assert!(LIST_MAX_BYTES <= 8 * 1024 * 1024) };
-        const { assert!(LIST_MAX_ENTRIES <= 400_000) };
+        const { assert!(LIST_MAX_BYTES == 16 * 1024 * 1024) };
+        const { assert!(LIST_MAX_ENTRIES == 1_000_000) };
+    }
+
+    #[test]
+    fn parses_adblock_domain_rules() {
+        let text = "\
+[Adblock Plus 2.0]
+! Title: example
+||Ads.Example^
+||sub.example.com^$third-party
+@@||allowed.example^
+||not a domain^
+||*.wild.example^
+||path.example/ads^
+plain.example
+0.0.0.0 hosts.example
+";
+        let mut names = std::vec::Vec::new();
+        let n = feed(text, |name| names.push(name.to_string()));
+        assert_eq!(n, 4);
+        assert_eq!(
+            names,
+            [
+                "ads.example",
+                "sub.example.com",
+                "plain.example",
+                "hosts.example"
+            ]
+        );
+    }
+
+    fn write_rule(n: u32, out: &mut [u8; 19]) {
+        out[..3].copy_from_slice(b"||h");
+        let mut value = n;
+        let mut i = 6;
+        while i > 0 {
+            i -= 1;
+            out[3 + i] = b'0' + (value % 10) as u8;
+            value /= 10;
+        }
+        out[9..].copy_from_slice(b".example^\n");
+    }
+
+    fn count_names(line: &[u8]) -> u32 {
+        let Ok(text) = core::str::from_utf8(line) else {
+            return 0;
+        };
+        let mut n = 0u32;
+        parse_line(text, |_| n = n.saturating_add(1));
+        n
+    }
+
+    #[test]
+    fn a_list_past_the_old_caps_is_accepted_and_past_the_new_caps_is_refused() {
+        // `||hNNNNNN.example^\n` is 19 bytes. 400_001 of them is past the old
+        // 4 MiB and 400_000 caps, and still inside 16 MiB and 1_000_000.
+        const LINES: u32 = 400_001;
+        let mut split = LineSplit::new();
+        let mut hold = [0u8; 1024];
+        let mut filled = 0usize;
+        let mut bytes = 0usize;
+        let mut parsed = 0u32;
+        let mut n = 0u32;
+        while n < LINES {
+            let mut rule = [0u8; 19];
+            write_rule(n, &mut rule);
+            if filled + rule.len() > hold.len() {
+                split.push(&hold[..filled], |line| {
+                    parsed = parsed.saturating_add(count_names(line));
+                });
+                filled = 0;
+            }
+            hold[filled..filled + rule.len()].copy_from_slice(&rule);
+            filled += rule.len();
+            bytes += rule.len();
+            n += 1;
+        }
+        if filled > 0 {
+            split.push(&hold[..filled], |line| {
+                parsed = parsed.saturating_add(count_names(line));
+            });
+        }
+        split.finish(|line| {
+            parsed = parsed.saturating_add(count_names(line));
+        });
+        assert!(bytes > 4 * 1024 * 1024, "bytes {bytes}");
+        assert!(bytes <= LIST_MAX_BYTES, "bytes {bytes}");
+        assert!(parsed > 400_000, "parsed {parsed}");
+        assert!(parsed <= LIST_MAX_ENTRIES as u32, "parsed {parsed}");
+        assert_eq!(parsed, LINES);
+        assert_eq!(list_refusal(bytes, parsed), None);
+        assert_eq!(list_refusal(LIST_MAX_BYTES, LIST_MAX_ENTRIES as u32), None);
+        assert_eq!(list_refusal(LIST_MAX_BYTES + 1, 1), Some("size"));
+        assert_eq!(list_refusal(1, LIST_MAX_ENTRIES as u32 + 1), Some("full"));
+        assert_eq!(
+            list_refusal(LIST_MAX_BYTES + 1, LIST_MAX_ENTRIES as u32 + 1),
+            Some("size")
+        );
     }
 
     #[test]
