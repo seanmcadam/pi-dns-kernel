@@ -175,6 +175,39 @@ pub fn read_u32_catching(addr: *const u32) -> Option<u32> {
     }
 }
 
+/// Store one word. An external abort returns `false` instead of halting.
+///
+/// Same window as [`read_u32_catching`]: the boot core, before other cores
+/// run device code.
+pub fn write_u32_catching(addr: *mut u32, value: u32) -> bool {
+    let failed: u64;
+    let recover: u64;
+    let value = u64::from(value);
+    unsafe {
+        core::arch::asm!(
+            "adr {recover}, 1f",
+            "str {recover}, [{slot}]",
+            "str {value:w}, [{addr}]",
+            "str xzr, [{slot}]",
+            "mov {failed}, xzr",
+            "b 2f",
+            "1:",
+            "mov {failed}, #1",
+            "2:",
+            addr = in(reg) addr,
+            value = in(reg) value,
+            slot = in(reg) core::ptr::addr_of_mut!(PROBE_RECOVER),
+            recover = out(reg) recover,
+            failed = out(reg) failed,
+            out("x16") _,
+            out("x17") _,
+            options(nostack),
+        );
+    }
+    let _ = recover;
+    failed == 0
+}
+
 /// Print the fault and stop. Called from `exception.s` with a saved frame.
 #[no_mangle]
 pub extern "C" fn exception_handler(frame: *const u64, kind: u64) -> ! {

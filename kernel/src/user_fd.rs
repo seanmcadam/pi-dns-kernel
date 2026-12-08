@@ -170,6 +170,11 @@ const HTTP_HOLD: u64 = 82;
 /// 83 panel(op, ptr, len). Op 0 copies the gathered snapshot (`SNAP_LEN`
 /// bytes). Op 1 is the DNS task publishing the query book.
 const PANEL: u64 = 83;
+/// 84 random(ptr, cap) -> n. DNS task only. Fills 1..=32 bytes. Any other
+/// task gets -4 and the generator is not read, so it cannot drain the
+/// block or observe the stream the DNS ids and the CSRF token use.
+const RANDOM: u64 = 84;
+const RANDOM_MAX: u64 = 32;
 
 const EFAULT: i64 = -2;
 const EBADF: i64 = -3;
@@ -304,6 +309,7 @@ pub fn call(num: u64, args: [u64; 6]) -> u64 {
         LOG_FILE => log_file(args),
         HTTP_HOLD => http_hold(args[0]),
         PANEL => panel_call(args[0], args[1], args[2]),
+        RANDOM => random_bytes(args[0], args[1]),
         _ => -1,
     };
     value as u64
@@ -2259,6 +2265,26 @@ fn block_config_write(ptr: u64, len: u64, err: u64, err_cap: u64) -> i64 {
             let _ = write_err(err, err_cap, &message);
             EINVAL
         }
+    }
+}
+
+fn random_bytes(ptr: u64, cap: u64) -> i64 {
+    if slot() != crate::task::DNS_SLOT {
+        return EINVAL;
+    }
+    if cap == 0 || cap > RANDOM_MAX {
+        return EINVAL;
+    }
+    if !crate::mmu::user_write_ok(ptr, cap) {
+        return EFAULT;
+    }
+    let mut raw = [0u8; RANDOM_MAX as usize];
+    let n = cap as usize;
+    crate::rng::fill(&mut raw[..n]);
+    if write_user(ptr, &raw[..n]) {
+        cap as i64
+    } else {
+        EFAULT
     }
 }
 

@@ -181,6 +181,25 @@ fn parse_question(data: &[u8], offset: usize) -> Result<(Question, usize), Parse
     ))
 }
 
+/// First question as raw type and class. Answers are not parsed, so an
+/// unfamiliar record later in the packet does not hide the question.
+pub(crate) fn read_question(data: &[u8]) -> Result<(String, u16, u16), ParseError> {
+    if data.len() < 12 {
+        return Err(ParseError::TooShort);
+    }
+    let qdcount = u16::from_be_bytes([data[4], data[5]]);
+    if qdcount == 0 {
+        return Err(ParseError::InvalidFormat);
+    }
+    let (name, offset) = parse_name(data, 12)?;
+    if offset + 4 > data.len() {
+        return Err(ParseError::TooShort);
+    }
+    let qtype = u16::from_be_bytes([data[offset], data[offset + 1]]);
+    let qclass = u16::from_be_bytes([data[offset + 2], data[offset + 3]]);
+    Ok((name, qtype, qclass))
+}
+
 fn skip_resource_record(data: &[u8], offset: usize) -> Result<usize, ParseError> {
     let (_, mut offset) = parse_name(data, offset)?;
     if offset + 10 > data.len() {

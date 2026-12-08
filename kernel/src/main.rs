@@ -47,6 +47,7 @@ mod panel;
 mod panic;
 mod percpu;
 mod power;
+mod rng;
 mod smp;
 mod spin;
 mod supervisor;
@@ -167,6 +168,9 @@ pub extern "C" fn kernel_main(entry_el: u64) -> ! {
     timer::init();
     boot::stage(boot_rec::STAGE_TIMER);
     uart_write("[OK] Timer initialized\r\n");
+    // Before secondaries. A missing RNG register is one caught external
+    // abort on this core, not a fault on a core that did not ask for it.
+    rng::init();
 
     uart_write("[4] Initializing interrupts...\r\n");
     interrupts::init();

@@ -412,20 +412,6 @@ pub fn is_dns_response(packet: &[u8], from_port: u16) -> bool {
     packet.len() >= 12 && from_port == 53 && packet[2] & 0x80 != 0
 }
 
-/// Forwarded client queries never use an id a probe would use.
-pub fn next_client_id(next: &mut u16) -> u16 {
-    let mut id = *next & 0x7fff;
-    if id == 0 {
-        id = 1;
-    }
-    let mut following = id.wrapping_add(1) & 0x7fff;
-    if following == 0 {
-        following = 1;
-    }
-    *next = following;
-    id
-}
-
 /// A recursive A query for `health.invalid`. Any reply, including
 /// NXDOMAIN or REFUSED, means the server is up. The name is reserved, so
 /// the answer is a short packet instead of a root-NS referral.
@@ -579,10 +565,7 @@ mod tests {
 
     #[test]
     fn probe_ids_stay_out_of_the_client_space() {
-        let mut next = 0x7fff;
-        assert_eq!(next_client_id(&mut next), 0x7fff);
-        assert_eq!(next, 1);
-        assert_eq!(next_client_id(&mut next), 1);
+        assert!(!is_probe_id(0));
         assert!(!is_probe_id(0x7fff));
         assert!(is_probe_id(probe_id(0)));
         assert_eq!(probe_id(3), 0x8003);

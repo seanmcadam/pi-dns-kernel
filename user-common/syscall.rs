@@ -90,6 +90,9 @@ pub const LOG_FILE: u64 = 81;
 pub const HTTP_HOLD: u64 = 82;
 /// 83 panel(op, ptr, len). Op 0 reads the snapshot. Op 1 publishes the query book.
 pub const PANEL: u64 = 83;
+/// 84 random(ptr, cap) -> n. DNS task only. `cap` is 1..=32. Any other task
+/// gets -4 and the generator is not read.
+pub const RANDOM: u64 = 84;
 
 /// Job ring full. `TCP_CLOSE` restores the previous descriptor kind.
 pub const EAGAIN: i64 = -11;

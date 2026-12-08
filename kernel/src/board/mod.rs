@@ -80,6 +80,13 @@ pub trait Board {
     type Disk: embedded_sdmmc::BlockDevice<Error = &'static str>;
 
     fn device_ranges() -> &'static [(u64, u64)];
+
+    /// Physical base of the Broadcom RNG200 (`brcm,bcm2711-rng200`).
+    /// `None` on a board with no such block. The address is inside
+    /// [`Self::device_ranges`], so the page is already mapped.
+    fn rng_phys() -> Option<u64> {
+        None
+    }
     fn early_init();
     fn start_secondary(cpu: usize, entry: u64, entry_el: u64);
     fn el2_blocks_secondaries() -> bool;
@@ -276,6 +283,10 @@ pub type DiskDev = <Active as Board>::Disk;
 
 pub fn device_ranges() -> &'static [(u64, u64)] {
     <Active as Board>::device_ranges()
+}
+
+pub fn rng_phys() -> Option<u64> {
+    <Active as Board>::rng_phys()
 }
 
 pub fn early_init() {

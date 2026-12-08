@@ -10,10 +10,12 @@ extern crate alloc;
 use alloc::{string::String, vec::Vec};
 
 mod builder;
+mod check;
 mod packet;
 mod parser;
 
 pub use builder::*;
+pub use check::{choose_upstream_id, normalize_name, reply_question_matches};
 pub use packet::*;
 pub use parser::*;
 
