@@ -588,25 +588,36 @@ fn restore_config_backup() {
 static NET_LOOK: AtomicU8 = AtomicU8::new(0);
 static NET_AT: AtomicU64 = AtomicU64::new(0);
 static CSRF_WORD: AtomicU64 = AtomicU64::new(0);
+/// 0 empty, 1 being written, 2 published. Zero is a legal token, so the
+/// word itself cannot be the "not yet" flag.
+static CSRF_STATE: AtomicU8 = AtomicU8::new(0);
 
+/// Sixteen lowercase hex digits, chosen once per boot and kept until reboot.
+///
+/// The eight bytes come from [`crate::rng`]. On Pi 4 and Pi 5 that is the
+/// RNG200 block, so every digit can change. On virt there is no such block;
+/// the timer ChaCha20 stream documented on `rng` is used instead. The token
+/// is not logged.
 pub fn csrf_bytes() -> [u8; 16] {
-    let mut token = CSRF_WORD.load(Ordering::Acquire);
-    if token == 0 {
-        let mixed = crate::timer::millis() ^ (u64::from(version::BOOT_ID[20]) << 32) ^ 0xC5F5_001D;
-        let mixed = if mixed == 0 { 1 } else { mixed };
-        let _ = CSRF_WORD.compare_exchange(0, mixed, Ordering::AcqRel, Ordering::Acquire);
-        token = CSRF_WORD.load(Ordering::Acquire);
+    loop {
+        match CSRF_STATE.load(Ordering::Acquire) {
+            2 => return minfmt::hex_u64(CSRF_WORD.load(Ordering::Acquire)),
+            0 => {
+                if CSRF_STATE
+                    .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    let mut raw = [0u8; 8];
+                    crate::rng::fill(&mut raw);
+                    let token = u64::from_be_bytes(raw);
+                    CSRF_WORD.store(token, Ordering::Release);
+                    CSRF_STATE.store(2, Ordering::Release);
+                    return minfmt::hex_u64(token);
+                }
+            }
+            _ => core::hint::spin_loop(),
+        }
     }
-    let mut out = [0u8; 16];
-    let hex = b"0123456789abcdef";
-    let bytes = token.to_be_bytes();
-    let mut i = 0;
-    while i < 8 {
-        out[i * 2] = hex[(bytes[i] >> 4) as usize];
-        out[i * 2 + 1] = hex[(bytes[i] & 0xf) as usize];
-        i += 1;
-    }
-    out
 }
 
 /// Arm the static-address watchdog. A later boot that never installs an
