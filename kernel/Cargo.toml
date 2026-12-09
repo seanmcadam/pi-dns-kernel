@@ -26,11 +26,9 @@ phy-100 = []
 [dependencies]
 cortex-a = { workspace = true }
 smoltcp = { workspace = true }
-heapless = { workspace = true }
 spin = { workspace = true }
 log = { workspace = true }
 embedded-sdmmc = { path = "../vendor/embedded-sdmmc", default-features = false }
-embedded-hal = { workspace = true }
 
 kalloc = { path = "../kalloc" }
 minfmt = { path = "../minfmt" }

@@ -914,13 +914,9 @@ fn udp_recv_job(id: usize, stack: &mut crate::net::NetworkStack) -> service::Ste
             let n = data.len().min(cap);
             service::body(id).buf[..n].copy_from_slice(&data[..n]);
             service::body(id).copy_len = n as u32;
-            let ip = match meta.endpoint.addr {
-                IpAddress::Ipv4(ip) => {
-                    let bytes = ip.as_bytes();
-                    [bytes[0], bytes[1], bytes[2], bytes[3]]
-                }
-                _ => [0, 0, 0, 0],
-            };
+            let IpAddress::Ipv4(ip) = meta.endpoint.addr;
+            let bytes = ip.as_bytes();
+            let ip = [bytes[0], bytes[1], bytes[2], bytes[3]];
             let port = meta.endpoint.port.to_be_bytes();
             service::body(id).addr = [ip[0], ip[1], ip[2], ip[3], port[0], port[1], 0, 0];
             service::body(id).aux_len = 8;
