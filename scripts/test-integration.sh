@@ -959,7 +959,7 @@ fi
 fi # selector
 
 if want 23; then # selector
-# Test 25: a client that never reads must not stop another client or the console.
+# Test 23: a client that never reads must not stop another client or the console.
 echo ""
 echo "Test 23: Stalled telnet client does not block the others"
 rm -f qemu/telnet-console.txt qemu/telnet-stall-name.txt
@@ -1030,7 +1030,7 @@ fi
 fi # selector
 
 if need 24 25; then # selector
-# Tests 23 and 24: 16 clients, the 17th is refused, and a disconnect frees a slot.
+# Tests 24 and 25: 16 clients, the 17th is refused, and a disconnect frees a slot.
 echo ""
 echo "Test 24: Sixteen telnet clients, the seventeenth is refused"
 echo "Test 25: Disconnecting a telnet client frees its slot"
@@ -1412,7 +1412,7 @@ fi # selector
 
 if want 29; then # selector
 # Supervisor checks use their own guest so a crash loop cannot eat the
-# first QEMU's 120s budget or the 26 tests above.
+# first QEMU's budget or the tests above.
 echo ""
 echo "Test 29: User-task supervisor"
 rm -f qemu/supervisor-console.txt
@@ -4119,7 +4119,7 @@ fi # selector
 
 if want 27; then # selector
 # raspi4b is optional. QEMU 8.2 has no such machine. A skip is not a failure
-# and does not change the 26 virt results. QEMU 9.0 or newer is required
+# and does not change the virt results. QEMU 9.0 or newer is required
 # to actually run it. The machine has no GENET, so DNS, HTTP, and telnet
 # are not required.
 echo ""
@@ -4141,8 +4141,6 @@ EOF
     # The guest stays up, so this budget ends the process. Exit 124 is
     # that stop. A boot that already printed every expected line is a
     # pass. A missing line or a kernel panic is not.
-    # Stages 1 through 13 are 250 ms flashes with a 1.5 s gap, so the
-    # serial lines land well after the old 45 s budget.
     RASPI_STOP=0
     timeout 180 qemu-system-aarch64 \
         -M raspi4b \
@@ -4197,7 +4195,7 @@ if want 28; then # selector
 # link address, then boots the virt image on cortex-a76. That second step
 # runs the shared kernel on the Pi 5 CPU. It does not execute the Pi 5
 # UART, GIC, SDHCI, or PSCI code. A failure here fails the suite. A pass
-# does not change the 26 virt results.
+# does not change the other virt results.
 echo ""
 echo "Test 28: Pi 5 image build, and shared code on cortex-a76"
 PI5_OK=1
