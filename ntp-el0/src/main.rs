@@ -25,8 +25,8 @@ const CLIENT_PORT: u16 = 12300;
 const SERVER_PORT: u16 = 123;
 const STEP_MS: u64 = 2_000;
 const RETRY_MS: u64 = 30_000;
-/// Socket jobs wake the network owner. Polling every turn keeps it out of
-/// `wfi`. The LAN server and the 2 second query timeout both tolerate this gap.
+/// How long the kernel leaves this task parked after one poll. Socket jobs
+/// wake the network owner, so a poll on every turn keeps it out of `wfi`.
 const POLL_GAP_MS: u64 = 50;
 const TARGETS: usize = 8;
 
@@ -76,7 +76,6 @@ struct Client {
     token: u64,
     seen: bool,
     next_ms: u64,
-    last_io: u64,
     interval_ms: u64,
     client: i64,
     server: i64,
@@ -102,7 +101,6 @@ fn run() -> ! {
         token: 0,
         seen: false,
         next_ms: 0,
-        last_io: 0,
         interval_ms: 3_600_000,
         client: -1,
         server: -1,
@@ -115,26 +113,24 @@ fn run() -> ! {
     };
     loop {
         let now = time_ms();
-        if client.last_io == 0 || now.saturating_sub(client.last_io) >= POLL_GAP_MS {
-            ensure_sockets(&mut client);
-            if let Some(view) = load_view() {
-                if net_ready() {
-                    if !client.seen || view.token != client.token {
-                        load_targets(&mut client, &view);
-                        client.token = view.token;
-                        client.seen = true;
-                        client.interval_ms = view.interval_secs.saturating_mul(1000);
-                        client.step = Step::Idle;
-                        client.index = 0;
-                        client.next_ms = now;
-                        client.failed = false;
-                    }
-                    serve(&mut client, &view, now);
-                    step(&mut client, &view, now);
+        ensure_sockets(&mut client);
+        if let Some(view) = load_view() {
+            if net_ready() {
+                if !client.seen || view.token != client.token {
+                    load_targets(&mut client, &view);
+                    client.token = view.token;
+                    client.seen = true;
+                    client.interval_ms = view.interval_secs.saturating_mul(1000);
+                    client.step = Step::Idle;
+                    client.index = 0;
+                    client.next_ms = now;
+                    client.failed = false;
                 }
+                serve(&mut client, &view, now);
+                step(&mut client, &view, now);
             }
-            client.last_io = now;
         }
+        let _ = sys(NTP, 2, now.saturating_add(POLL_GAP_MS), 0, 0, 0, 0);
         let _ = sys(YIELD, 0, 0, 0, 0, 0, 0);
     }
 }

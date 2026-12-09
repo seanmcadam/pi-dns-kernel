@@ -322,10 +322,21 @@ fn ntp_call(op: u64, ptr: u64, len: u64) -> i64 {
     match op {
         0 => ntp_view(ptr, len),
         1 => ntp_set(ptr, len),
+        2 => ntp_wake(ptr),
         _ => EINVAL,
     }
 }
 
+/// Op 2. The NTP task asks not to be entered again until this `time_ms`.
+fn ntp_wake(deadline_ms: u64) -> i64 {
+    if slot() != crate::task::NTP_SLOT {
+        return EINVAL;
+    }
+    crate::task::note_ntp_wake(deadline_ms);
+    0
+}
+
+#[inline(never)]
 fn ntp_view(ptr: u64, len: u64) -> i64 {
     if len < ntp::VIEW_LEN as u64 || !crate::mmu::user_write_ok(ptr, ntp::VIEW_LEN as u64) {
         return EFAULT;
@@ -337,6 +348,7 @@ fn ntp_view(ptr: u64, len: u64) -> i64 {
     ntp::VIEW_LEN as i64
 }
 
+#[inline(never)]
 fn gather_ntp() -> ntp::View {
     let cfg = crate::config_manager::ntp_view();
     let mut view = ntp::View::empty();
@@ -363,6 +375,7 @@ fn gather_ntp() -> ntp::View {
     view
 }
 
+#[inline(never)]
 fn ntp_set(ptr: u64, len: u64) -> i64 {
     if slot() != crate::task::NTP_SLOT {
         return EINVAL;

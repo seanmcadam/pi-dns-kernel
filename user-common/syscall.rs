@@ -96,6 +96,8 @@ pub const RANDOM: u64 = 84;
 /// 85 ntp(op, ptr, len). Op 0 copies the 360-byte NTP view (servers, DHCP
 /// option 42, resolvers, clock). Any task. Op 1 installs one 66-byte sample.
 /// The NTP task only. Any other task gets -4 and the clock is not written.
+/// Op 2 is `ntp(2, deadline_ms)`: the NTP task is not entered again until
+/// `time_ms` reaches that value.
 pub const NTP: u64 = 85;
 
 /// Job ring full. `TCP_CLOSE` restores the previous descriptor kind.

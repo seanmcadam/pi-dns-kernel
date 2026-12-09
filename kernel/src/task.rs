@@ -1191,6 +1191,21 @@ pub fn start_ntp() -> Result<(), ()> {
     }
 }
 
+static NTP_PARKED: AtomicBool = AtomicBool::new(false);
+static NTP_NEXT: AtomicU64 = AtomicU64::new(0);
+
+/// The NTP task yields after asking to run again at `ms`. `poll_ntp` stays
+/// out of EL0 until then, so an idle clock does not post a socket job on
+/// every trip through the poll loop.
+pub fn note_ntp_wake(ms: u64) {
+    NTP_NEXT.store(ms, Ordering::Release);
+}
+
+fn clear_ntp_park() {
+    NTP_PARKED.store(false, Ordering::Release);
+    NTP_NEXT.store(0, Ordering::Release);
+}
+
 pub fn poll_ntp() {
     if !unsafe { NTP_LIVE } {
         return;
@@ -1198,6 +1213,12 @@ pub fn poll_ntp() {
     if main_blocked(NTP_SLOT) {
         return;
     }
+    if NTP_PARKED.load(Ordering::Acquire)
+        && crate::timer::millis() < NTP_NEXT.load(Ordering::Acquire)
+    {
+        return;
+    }
+    NTP_PARKED.store(false, Ordering::Release);
     crate::user_fd::set_task(NTP_SLOT);
     crate::mmu::use_user_slot(NTP_SLOT, crate::supervisor::asid(NTP_SLOT));
     unsafe {
@@ -1206,9 +1227,14 @@ pub fn poll_ntp() {
         let ctx = addr_of_mut!(NTP_TASK.ctx);
         let ksp = addr_of!(NTP_TASK.kstack) as u64 + KSTACK_BYTES as u64;
         let action = enter(ctx, ksp);
+        if action == YIELD {
+            NTP_PARKED.store(true, Ordering::Release);
+            return;
+        }
         if action == BLOCK || still_scheduled(action) {
             return;
         }
+        clear_ntp_park();
         crate::supervisor::died(NTP_SLOT);
     }
 }
@@ -1651,7 +1677,10 @@ pub fn clear_live(slot: usize) {
             VNC_SLOT => VNC_LIVE = false,
             HDMI_SLOT => HDMI_LIVE = false,
             BLOCK_SLOT => BLOCK_LIVE = false,
-            NTP_SLOT => NTP_LIVE = false,
+            NTP_SLOT => {
+                NTP_LIVE = false;
+                clear_ntp_park();
+            }
             _ => {}
         }
     }
