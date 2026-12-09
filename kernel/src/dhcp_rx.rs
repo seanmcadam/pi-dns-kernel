@@ -5,7 +5,7 @@
 //! claim, and patching the live DMA buffer is what the old path did before
 //! handing the frame to the stack.
 
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 /// Ethernet source on the frozen Pi 4 frame. A VRRP gateway.
 pub const VRRP_MAC: [u8; 6] = [0x00, 0x00, 0x5e, 0x00, 0x01, 0x01];
@@ -312,14 +312,51 @@ pub fn self_check_line() -> &'static str {
     }
 }
 
+const NTP_SLOTS: usize = 4;
+static NTP_N: AtomicU8 = AtomicU8::new(0);
+static NTP_IP: [AtomicU32; NTP_SLOTS] = [
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+];
+
+/// Option 42 from a BOOTREPLY whose `chaddr` matched. A later reply replaces
+/// the list. A timeout clears it.
+pub fn note_ntp(frame: &[u8]) {
+    let mut found = [[0u8; 4]; NTP_SLOTS];
+    let n = ntp::ntp_from_bootreply(frame, &mut found);
+    let mut i = 0;
+    while i < NTP_SLOTS {
+        let ip = if i < n { found[i] } else { [0, 0, 0, 0] };
+        NTP_IP[i].store(u32::from_be_bytes(ip), Ordering::Relaxed);
+        i += 1;
+    }
+    NTP_N.store(n as u8, Ordering::Release);
+}
+
+pub fn clear_ntp() {
+    NTP_N.store(0, Ordering::Release);
+}
+
+pub fn copy_ntp(out: &mut [[u8; 4]]) -> usize {
+    let n = (NTP_N.load(Ordering::Acquire) as usize)
+        .min(out.len())
+        .min(NTP_SLOTS);
+    let mut i = 0;
+    while i < n {
+        out[i] = NTP_IP[i].load(Ordering::Relaxed).to_be_bytes();
+        i += 1;
+    }
+    n
+}
+
 pub fn verdict(frame: &[u8], mac: &[u8; 6]) -> Verdict {
     if !boot_reply(frame) {
         return Verdict::Ignore;
     }
     if frame[70..76] == *mac {
-        // The host fault-log crate compiles this file without the client.
-        #[cfg(target_os = "none")]
-        crate::ntp_client::note_bootreply(frame);
+        note_ntp(frame);
         Verdict::Pass
     } else {
         Verdict::DropChaddr

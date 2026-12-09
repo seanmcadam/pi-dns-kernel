@@ -144,7 +144,7 @@ struct Tables {
     user_l1: [Table; USER_SLOTS],
 }
 
-pub const USER_SLOTS: usize = 8;
+pub const USER_SLOTS: usize = 9;
 
 /// Level-2 tables for physical addresses at 4 GiB and above. The BCM2712
 /// device window needs two of these (gigabytes 0x40 and 0x41). Pi 4 uses
@@ -290,7 +290,7 @@ fn pan_supported() -> bool {
 
 /// Map one task's EL0 code, data, heap, and stack.
 ///
-/// `slot` is 0 through 6. The arguments are kernel virtual addresses of that
+/// `slot` is 0 through 8. The arguments are kernel virtual addresses of that
 /// task's backing pages. Descriptors store physical addresses. TTBR0 is
 /// pointed at this slot with ASID slot+1, which is the id `claim_asid`
 /// prefers. The old ASID is invalidated before the new root is used.

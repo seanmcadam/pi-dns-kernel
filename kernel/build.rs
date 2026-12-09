@@ -61,6 +61,7 @@ fn main() {
     build_block(&out_dir, &manifest_dir);
     build_log(&out_dir, &manifest_dir);
     build_telnet(&out_dir, &manifest_dir);
+    build_ntp(&out_dir, &manifest_dir);
     let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
     let rfb = out_dir.join("librfb.rlib");
     let edid = out_dir.join("libedid.rlib");
@@ -284,6 +285,41 @@ fn build_telnet(out_dir: &Path, manifest_dir: &Path) {
         &manifest_dir.join("../user-common/link.ld"),
         "telnet",
         &[
+            format!("panic_rt={}", panic_rt.display()),
+            format!("minfmt={}", minfmt.display()),
+        ],
+        0x1_0002_0000,
+        0x1_0009_1000,
+    );
+}
+
+fn build_ntp(out_dir: &Path, manifest_dir: &Path) {
+    let dir = manifest_dir.join("../ntp-el0");
+    println!(
+        "cargo:rerun-if-changed={}",
+        dir.join("src/main.rs").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        manifest_dir.join("../ntp/src/lib.rs").display()
+    );
+    let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+    let (panic_rt, minfmt) = compile_panic_rt(out_dir, manifest_dir, &rustc);
+    let ntp_rlib = out_dir.join("libntp_el0.rlib");
+    compile_rlib(
+        &rustc,
+        &manifest_dir.join("../ntp/src/lib.rs"),
+        "ntp",
+        &ntp_rlib,
+    );
+    link_el0(
+        out_dir,
+        &rustc,
+        &dir.join("src/main.rs"),
+        &manifest_dir.join("../user-common/link.ld"),
+        "ntp",
+        &[
+            format!("ntp={}", ntp_rlib.display()),
             format!("panic_rt={}", panic_rt.display()),
             format!("minfmt={}", minfmt.display()),
         ],

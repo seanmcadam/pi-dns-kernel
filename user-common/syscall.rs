@@ -93,6 +93,10 @@ pub const PANEL: u64 = 83;
 /// 84 random(ptr, cap) -> n. DNS task only. `cap` is 1..=32. Any other task
 /// gets -4 and the generator is not read.
 pub const RANDOM: u64 = 84;
+/// 85 ntp(op, ptr, len). Op 0 copies the 360-byte NTP view (servers, DHCP
+/// option 42, resolvers, clock). Any task. Op 1 installs one 66-byte sample.
+/// The NTP task only. Any other task gets -4 and the clock is not written.
+pub const NTP: u64 = 85;
 
 /// Job ring full. `TCP_CLOSE` restores the previous descriptor kind.
 pub const EAGAIN: i64 = -11;

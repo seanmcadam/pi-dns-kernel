@@ -46,12 +46,14 @@ const BLOCK_BIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/block.bin"));
 const LOG_BIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/log.bin"));
 const TELNET_BIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/telnet.bin"));
 const VNC_BIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vnc.bin"));
+const NTP_BIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ntp.bin"));
 include!(concat!(env!("OUT_DIR"), "/dns_meta.rs"));
 include!(concat!(env!("OUT_DIR"), "/block_meta.rs"));
 include!(concat!(env!("OUT_DIR"), "/http_meta.rs"));
 include!(concat!(env!("OUT_DIR"), "/log_meta.rs"));
 include!(concat!(env!("OUT_DIR"), "/telnet_meta.rs"));
 include!(concat!(env!("OUT_DIR"), "/vnc_meta.rs"));
+include!(concat!(env!("OUT_DIR"), "/ntp_meta.rs"));
 
 const RESUME: u64 = 0;
 const YIELD: u64 = 1;
@@ -182,6 +184,7 @@ pub fn is_kstack_guard_va(va: u64) -> bool {
             || task_guard(addr_of!(VNC_TASK), page)
             || task_guard(addr_of!(HDMI_TASK), page)
             || task_guard(addr_of!(BLOCK_TASK), page)
+            || task_guard(addr_of!(NTP_TASK), page)
         {
             return true;
         }
@@ -241,6 +244,7 @@ static mut TELNET_LIVE: bool = false;
 static mut VNC_LIVE: bool = false;
 static mut HDMI_LIVE: bool = false;
 static mut BLOCK_LIVE: bool = false;
+static mut NTP_LIVE: bool = false;
 
 pub const DNS_SLOT: usize = 0;
 pub const HTTP_SLOT: usize = 1;
@@ -250,7 +254,8 @@ pub const TELNET_SLOT: usize = 4;
 pub const VNC_SLOT: usize = 5;
 pub const HDMI_SLOT: usize = 6;
 pub const BLOCK_SLOT: usize = 7;
-const TASK_SLOTS: usize = 8;
+pub const NTP_SLOT: usize = 8;
+const TASK_SLOTS: usize = 9;
 
 const LOG_CODE_BYTES: usize = 128 * 1024;
 const LOG_DATA_BYTES: usize = 4096;
@@ -263,6 +268,9 @@ const VNC_CODE_BYTES: usize = 128 * 1024;
 const VNC_DATA_BYTES: usize = 4096;
 const VNC_HEAP_BYTES: usize = 1280 * 1024;
 const VNC_STACK_BYTES: usize = 64 * 1024;
+const NTP_CODE_BYTES: usize = 128 * 1024;
+const NTP_DATA_BYTES: usize = 4096;
+const NTP_STACK_BYTES: usize = 64 * 1024;
 
 /// `b .` — a task that never makes a syscall. Preemption is the only way out.
 const SPIN_CODE: [u8; 4] = [0x00, 0x00, 0x00, 0x14];
@@ -547,7 +555,7 @@ fn syscall() -> u64 {
         | DISPLAY_IO | DISPLAY_SET | SET_DNS_TOP | SET_UPSTREAM_HEALTH | UPSTREAM_HEALTH
         | CONFIG_PROBE_SECS | NET_READY | NET_COUNTERS | SET_DNS_LOAD | NET_EXTRA | FW
         | SD_STATUS | HDMI_CONSOLE | CRASH | BOOT | BOARD | 74 | 75 | 76 | 77 | 78 | 80 | 81
-        | 82 | 83 | 84 => {
+        | 82 | 83 | 84 | 85 => {
             let args = [ctx.x[0], ctx.x[1], ctx.x[2], ctx.x[3], ctx.x[4], ctx.x[5]];
             ctx.x[0] = crate::user_fd::call(num, args);
             RESUME
@@ -828,6 +836,21 @@ static mut HDMI_TASK: Task = blank_task();
 static mut BLOCK_TASK: Task = blank_task();
 
 static mut TELNET_TASK: Task = blank_task();
+
+static mut NTP_TASK: Task = blank_task();
+
+#[repr(C, align(4096))]
+struct NtpMem {
+    code: [u8; NTP_CODE_BYTES],
+    data: [u8; NTP_DATA_BYTES],
+    stack: [u8; NTP_STACK_BYTES],
+}
+
+static mut NTP_MEM: NtpMem = NtpMem {
+    code: [0; NTP_CODE_BYTES],
+    data: [0; NTP_DATA_BYTES],
+    stack: [0; NTP_STACK_BYTES],
+};
 
 static mut SPIN_MEM: SpinMem = SpinMem {
     code: [0; 4096],
@@ -1118,6 +1141,75 @@ pub fn poll_telnet() {
             return;
         }
         crate::supervisor::died(TELNET_SLOT);
+    }
+}
+
+pub fn start_ntp() -> Result<(), ()> {
+    if NTP_BIN.len() > NTP_CODE_BYTES {
+        put("EL0 ntp: program does not fit\r\n");
+        return Err(());
+    }
+    unsafe {
+        let code = addr_of_mut!(NTP_MEM.code) as *mut u8;
+        core::ptr::write_bytes(code, 0, NTP_CODE_BYTES);
+        core::ptr::write_bytes(addr_of_mut!(NTP_MEM.data).cast::<u8>(), 0, NTP_DATA_BYTES);
+        core::ptr::write_bytes(addr_of_mut!(NTP_MEM.stack).cast::<u8>(), 0, NTP_STACK_BYTES);
+        core::ptr::copy_nonoverlapping(NTP_BIN.as_ptr(), code, NTP_BIN.len());
+        if NTP_DATA_LEN > 0
+            && NTP_DATA_OFF + NTP_DATA_LEN <= NTP_BIN.len()
+            && NTP_DATA_PLACE + NTP_DATA_LEN <= NTP_DATA_BYTES
+        {
+            core::ptr::copy_nonoverlapping(
+                NTP_BIN.as_ptr().add(NTP_DATA_OFF),
+                addr_of_mut!(NTP_MEM.data).cast(),
+                NTP_DATA_LEN,
+            );
+        }
+        crate::mmu::map_user_sized(
+            NTP_SLOT,
+            addr_of!(NTP_MEM.code) as u64,
+            NTP_CODE_BYTES as u64,
+            addr_of!(NTP_MEM.data) as u64,
+            NTP_DATA_BYTES as u64,
+            addr_of!(NTP_MEM.stack) as u64,
+            NTP_STACK_BYTES as u64,
+            0,
+            0,
+        );
+        maintain_code(code, NTP_CODE_BYTES);
+        let ctx = addr_of_mut!(NTP_TASK.ctx);
+        core::ptr::write_bytes(ctx, 0, 1);
+        (*ctx).elr = crate::mmu::USER_CODE_VA;
+        (*ctx).spsr = 0;
+        (*ctx).sp_el0 = crate::mmu::USER_STACK_VA + NTP_STACK_BYTES as u64;
+        crate::user_fd::set_task(NTP_SLOT);
+        let ksp = addr_of!(NTP_TASK.kstack) as u64 + KSTACK_BYTES as u64;
+        crate::percpu::set_slot(NTP_SLOT);
+        crate::percpu::set_thread_index(0);
+        NTP_LIVE = true;
+        run_until_yield(NTP_SLOT, ctx, ksp)
+    }
+}
+
+pub fn poll_ntp() {
+    if !unsafe { NTP_LIVE } {
+        return;
+    }
+    if main_blocked(NTP_SLOT) {
+        return;
+    }
+    crate::user_fd::set_task(NTP_SLOT);
+    crate::mmu::use_user_slot(NTP_SLOT, crate::supervisor::asid(NTP_SLOT));
+    unsafe {
+        crate::percpu::set_slot(NTP_SLOT);
+        crate::percpu::set_thread_index(0);
+        let ctx = addr_of_mut!(NTP_TASK.ctx);
+        let ksp = addr_of!(NTP_TASK.kstack) as u64 + KSTACK_BYTES as u64;
+        let action = enter(ctx, ksp);
+        if action == BLOCK || still_scheduled(action) {
+            return;
+        }
+        crate::supervisor::died(NTP_SLOT);
     }
 }
 
@@ -1559,6 +1651,7 @@ pub fn clear_live(slot: usize) {
             VNC_SLOT => VNC_LIVE = false,
             HDMI_SLOT => HDMI_LIVE = false,
             BLOCK_SLOT => BLOCK_LIVE = false,
+            NTP_SLOT => NTP_LIVE = false,
             _ => {}
         }
     }
@@ -1829,6 +1922,7 @@ fn code_bytes(slot: usize) -> usize {
         VNC_SLOT => VNC_CODE_BYTES,
         HDMI_SLOT => crate::board::hdmi_code_bytes(),
         SPIN_SLOT => 4096,
+        NTP_SLOT => NTP_CODE_BYTES,
         _ => crate::mmu::USER_CODE_BYTES as usize,
     }
 }
@@ -1843,6 +1937,7 @@ fn code_ptr(slot: usize) -> *mut u8 {
             VNC_SLOT => addr_of_mut!(VNC_MEM.code).cast(),
             HDMI_SLOT => crate::board::hdmi_code_ptr(),
             BLOCK_SLOT => addr_of_mut!(BLOCK_MEM.code).cast(),
+            NTP_SLOT => addr_of_mut!(NTP_MEM.code).cast(),
             _ => addr_of_mut!(USER_MEM.code).cast(),
         }
     }
@@ -2018,6 +2113,7 @@ fn main_ctx(slot: usize) -> *mut TaskContext {
             VNC_SLOT => addr_of_mut!(VNC_TASK.ctx),
             HDMI_SLOT => addr_of_mut!(HDMI_TASK.ctx),
             BLOCK_SLOT => addr_of_mut!(BLOCK_TASK.ctx),
+            NTP_SLOT => addr_of_mut!(NTP_TASK.ctx),
             _ => addr_of_mut!(TASK.ctx),
         }
     }

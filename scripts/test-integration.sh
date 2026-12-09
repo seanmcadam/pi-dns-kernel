@@ -389,7 +389,7 @@ if grep -q "DNS Server ready" qemu/boot-output.txt && \
    grep -q "MMU and caches enabled" qemu/boot-output.txt && \
    grep -q "Entered at EL1" qemu/boot-output.txt && \
    grep -q "Running at EL1" qemu/boot-output.txt && \
-   grep -q "version 0.5.9" qemu/boot-output.txt && \
+   grep -q "version 0.5.10" qemu/boot-output.txt && \
    grep -q "boot unknown" qemu/boot-output.txt; then
     echo "✓ Kernel booted successfully"
     TESTS_PASSED=$((TESTS_PASSED + 1))
@@ -503,7 +503,7 @@ echo "Test 5: HTTP GET /status"
 if command -v curl &> /dev/null; then
     if timeout 5 curl -s -u admin:admin http://127.0.0.1:${HTTP_HOST_PORT}/status > qemu/http-status.txt 2>&1; then
         RESULT=$(cat qemu/http-status.txt)
-        if echo "$RESULT" | grep -q '"status":"running"' && echo "$RESULT" | grep -q '"version":"0.5.9"'; then
+        if echo "$RESULT" | grep -q '"status":"running"' && echo "$RESULT" | grep -q '"version":"0.5.10"'; then
             echo "✓ HTTP request successful, server is running"
             TESTS_PASSED=$((TESTS_PASSED + 1))
         else
@@ -704,7 +704,7 @@ if html.lstrip().startswith("{"):
 if forced.get("status") != "running" or plain.get("status") != "running":
     print("json", forced.get("status"), plain.get("status"))
     sys.exit(1)
-if forced.get("version") != plain.get("version") or "0.5.9" not in html:
+if forced.get("version") != plain.get("version") or "0.5.10" not in html:
     print("version", forced.get("version"), plain.get("version"))
     sys.exit(1)
 if "<pre>" not in dns_page or "&quot;upstreams&quot;: [" not in dns_page:
@@ -3299,12 +3299,12 @@ def uptime():
     return json.loads(page)
 
 status, home, _ = req("GET", "/")
-if status != 200 or b'href="/firmware"' not in home or b"0.5.9" not in home:
+if status != 200 or b'href="/firmware"' not in home or b"0.5.10" not in home:
     fail("home missing firmware link %s" % home[:300])
 status, page, _ = req("GET", "/firmware")
 if status != 200 or b"Firmware update" not in page or b"FWTEST.BIN" not in page:
     fail("firmware page %s %s" % (status, page[:300]))
-if b"tryboot flag: no" not in page or b"confirm('Reboot this machine?')" not in page or b"0.5.9" not in page or b"Promote" not in page or b"Rollback" not in page or b'name="csrf" value="' not in page:
+if b"tryboot flag: no" not in page or b"confirm('Reboot this machine?')" not in page or b"0.5.10" not in page or b"Promote" not in page or b"Rollback" not in page or b'name="csrf" value="' not in page:
     fail("firmware page flags %s" % page[:400])
 mark = b'name="csrf" value="'
 TOKEN = page[page.find(mark) + len(mark):].split(b'"', 1)[0].decode()
@@ -3327,7 +3327,7 @@ doc = uptime()
 for key in ("version", "fw_staged", "fw_bytes", "fw_backup", "fw_tryboot", "fw_tryboot_hw", "fw_tryboot_file", "fw_temp", "fw_sha256", "fw_result", "fw_phase", "fw_progress", "fw_total", "fw_booted", "fw_boot_sha256", "fw_bak"):
     if key not in doc:
         fail("status missing %s" % key)
-if doc["fw_backup"] != 1 or doc["fw_tryboot_hw"] != 0 or doc["fw_tryboot"] != 0 or doc["fw_tryboot_file"] != 0 or doc["fw_staged"] != 0 or doc["version"] != "0.5.9" or doc["fw_booted"] != "unknown":
+if doc["fw_backup"] != 1 or doc["fw_tryboot_hw"] != 0 or doc["fw_tryboot"] != 0 or doc["fw_tryboot_file"] != 0 or doc["fw_staged"] != 0 or doc["version"] != "0.5.10" or doc["fw_booted"] != "unknown":
     fail("initial firmware status %s" % doc)
 if doc.get("fs_mounted") != 1 or doc.get("sd_state") != "virtio" or doc.get("sd_blocks", 0) < 1 or doc.get("sd_error") != "" or doc.get("sd_mode") != "none" or doc.get("sd_clock_hz") != 0:
     fail("sd status %s" % {k: doc.get(k) for k in ("sd_state", "sd_error", "sd_blocks", "fs_mounted", "sd_mode", "sd_clock_hz")})
@@ -3579,12 +3579,12 @@ while time.time() < deadline:
         serial = open(serial_path, "rb").read()
         if b"power: reboot" not in serial or b"power: psci reset" not in serial:
             fail("firmware reboot did not log the reset")
-        if doc.get("fw_booted") != "unknown" or doc.get("fw_result") == "reboot requested" or doc.get("version") != "0.5.9":
+        if doc.get("fw_booted") != "unknown" or doc.get("fw_result") == "reboot requested" or doc.get("version") != "0.5.10":
             fail("boot report %s" % {k: doc.get(k) for k in ("fw_booted", "fw_result", "version")})
         if doc.get("fw_result") != "normal boot":
             fail("stale reboot result %s" % doc.get("fw_result"))
         serial_now = open(serial_path, "rb").read()
-        if b"version 0.5.9" not in serial_now or b"boot unknown" not in serial_now:
+        if b"version 0.5.10" not in serial_now or b"boot unknown" not in serial_now:
             fail("boot log missing version")
         print("reboot", before, doc["uptime"], "banners", old_n, new_n)
         break
@@ -5086,6 +5086,84 @@ if once(query, 0.6) is not None:
     print("rate limit answered")
     sys.exit(1)
 print("synced", doc.get("utc"), "stratum", doc.get("stratum"), "offset", doc.get("offset_ms"))
+
+def debug_page():
+    try:
+        return subprocess.check_output(
+            ["curl", "-sf", "-u", "admin:admin", "--max-time", "3",
+             "http://127.0.0.1:%s/debug" % http],
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        return b""
+
+def ntp_line(page):
+    for line in page.splitlines():
+        if line.startswith(b"ntp "):
+            return line
+    return b""
+
+def restarts_of(line):
+    key = b"restarts="
+    at = line.find(key)
+    if at < 0:
+        return -1
+    raw = line[at + len(key):].split(b" ", 1)[0]
+    try:
+        return int(raw)
+    except Exception:
+        return -1
+
+before = ntp_line(debug_page())
+if not before.startswith(b"ntp running "):
+    print("ntp not running", before[:80])
+    sys.exit(1)
+home = subprocess.check_output(
+    ["curl", "-sf", "-u", "admin:admin", "--max-time", "3",
+     "http://127.0.0.1:%s/" % http],
+    stderr=subprocess.DEVNULL,
+)
+mark = b'name="csrf" value="'
+at = home.find(mark)
+if at < 0:
+    print("csrf", home[:120])
+    sys.exit(1)
+token = home[at + len(mark):].split(b'"', 1)[0].decode()
+armed = subprocess.run(
+    ["curl", "-s", "-u", "admin:admin", "--max-time", "3",
+     "-o", "/tmp/ntp-crash.txt", "-w", "%{http_code}",
+     "-X", "POST", "-d", "csrf=%s&confirm=crash" % token,
+     "http://127.0.0.1:%s/debug/crash/ntp" % http],
+    capture_output=True,
+)
+if armed.stdout.decode().strip() != "200" or open("/tmp/ntp-crash.txt", "rb").read() != b"armed\n":
+    print("arm", armed.stdout, open("/tmp/ntp-crash.txt", "rb").read()[:80])
+    sys.exit(1)
+base_restarts = restarts_of(before)
+came_back = b""
+for _ in range(40):
+    time.sleep(0.25)
+    came_back = ntp_line(debug_page())
+    if came_back.startswith(b"ntp running ") and restarts_of(came_back) > base_restarts:
+        break
+else:
+    print("ntp restart", came_back[:120])
+    sys.exit(1)
+if "192.168.1.100" not in dig():
+    print("dns after ntp fault")
+    sys.exit(1)
+held = status()
+if held is None or held.get("time_synced") != 1 or held.get("stratum") != 2:
+    print("clock after restart", None if held is None else (held.get("time_synced"), held.get("stratum")))
+    sys.exit(1)
+again = bytearray(48)
+again[0] = (4 << 3) | 3
+again[40:44] = struct.pack(">I", 9)
+reply = once(again, 2)
+if reply is None or (reply[0] & 7) != 4 or reply[1] != 3:
+    print("serve after restart", None if reply is None else reply[:16].hex())
+    sys.exit(1)
+print("ntp restarted", restarts_of(came_back), "clock still", held.get("utc"))
 sys.exit(0)
 PY
 then
@@ -7484,7 +7562,7 @@ for row in buckets:
         sums[i] += value
 if sums[0] != doc["dns_answered"] or sums[1] != doc["dns_blocked"] or sums[2] != doc["dns_failed"]:
     fail("graph %s totals %s %s %s" % (sums, doc["dns_answered"], doc["dns_blocked"], doc["dns_failed"]))
-if doc["rx_bytes"] < 1 or doc["tx_bytes"] < 1 or doc["version"] != "0.5.9":
+if doc["rx_bytes"] < 1 or doc["tx_bytes"] < 1 or doc["version"] != "0.5.10":
     fail("net %s %s %s" % (doc["rx_bytes"], doc["tx_bytes"], doc["version"]))
 page = json.loads(fetch("/status"))
 for key in ("dns_answered", "dns_blocked", "dns_clients"):

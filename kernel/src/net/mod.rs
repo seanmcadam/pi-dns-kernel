@@ -192,8 +192,6 @@ pub fn polling_here() -> bool {
 
 pub(crate) fn poll_device(state: &mut NetworkState) {
     poll_device_inner(state);
-    // After the stack has taken frames. One SNTP step, then the line is armed.
-    crate::ntp_client::drive(&mut state.stack, &mut state.device);
     crate::board::arm_nic();
 }
 
@@ -328,7 +326,7 @@ fn poll_device_inner(state: &mut NetworkState) {
             console_line_ip("[OK] DHCP gateway", gateway);
         }
         DhcpAction::Timeout => {
-            crate::ntp_client::clear_dhcp();
+            crate::dhcp_rx::clear_ntp();
             crate::config_manager::note_dhcp_dns(&[]);
             state.stack.sockets_mut().remove(handle);
             state

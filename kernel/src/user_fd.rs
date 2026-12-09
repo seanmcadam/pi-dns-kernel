@@ -175,6 +175,8 @@ const PANEL: u64 = 83;
 /// block or observe the stream the DNS ids and the CSRF token use.
 const RANDOM: u64 = 84;
 const RANDOM_MAX: u64 = 32;
+/// 85 ntp(op, ptr, len). Op 0 reads the view. Op 1 sets the clock, NTP task only.
+const NTP_CALL: u64 = 85;
 
 const EFAULT: i64 = -2;
 const EBADF: i64 = -3;
@@ -206,7 +208,7 @@ enum Kind {
     Closing(SocketHandle),
 }
 
-const TASKS: usize = 8;
+const TASKS: usize = 9;
 
 static mut FDS: [[Kind; MAX_FD]; TASKS] = [[Kind::Empty; MAX_FD]; TASKS];
 static mut TASK_SLOT: [usize; 4] = [0; 4];
@@ -310,9 +312,88 @@ pub fn call(num: u64, args: [u64; 6]) -> u64 {
         HTTP_HOLD => http_hold(args[0]),
         PANEL => panel_call(args[0], args[1], args[2]),
         RANDOM => random_bytes(args[0], args[1]),
+        NTP_CALL => ntp_call(args[0], args[1], args[2]),
         _ => -1,
     };
     value as u64
+}
+
+fn ntp_call(op: u64, ptr: u64, len: u64) -> i64 {
+    match op {
+        0 => ntp_view(ptr, len),
+        1 => ntp_set(ptr, len),
+        _ => EINVAL,
+    }
+}
+
+fn ntp_view(ptr: u64, len: u64) -> i64 {
+    if len < ntp::VIEW_LEN as u64 || !crate::mmu::user_write_ok(ptr, ntp::VIEW_LEN as u64) {
+        return EFAULT;
+    }
+    let mut raw = [0u8; ntp::VIEW_LEN];
+    if !ntp::write_view(&mut raw, &gather_ntp()) || !write_user(ptr, &raw) {
+        return EFAULT;
+    }
+    ntp::VIEW_LEN as i64
+}
+
+fn gather_ntp() -> ntp::View {
+    let cfg = crate::config_manager::ntp_view();
+    let mut view = ntp::View::empty();
+    view.token = cfg.token;
+    view.interval_secs = cfg.interval_secs;
+    view.serve = cfg.serve;
+    view.synced = crate::clock::synced();
+    view.stratum = crate::clock::stratum();
+    view.unix_ms = crate::clock::unix_ms().unwrap_or(0);
+    view.timer_ms = crate::timer::millis();
+    let mut i = 0;
+    while i < cfg.count as usize && i < ntp::HOSTS {
+        let n = (cfg.lens[i] as usize).min(ntp::HOST_CAP);
+        view.hosts[i].name[..n].copy_from_slice(&cfg.servers[i][..n]);
+        view.hosts[i].name_len = n as u8;
+        view.hosts[i].port = cfg.ports[i];
+        view.hosts[i].ip = cfg.ips[i];
+        view.hosts[i].have_ip = cfg.have_ip[i];
+        i += 1;
+    }
+    view.host_n = i as u8;
+    view.dhcp_n = crate::dhcp_rx::copy_ntp(&mut view.dhcp) as u8;
+    view.resolver_n = crate::config_manager::copy_resolvers(&mut view.resolvers) as u8;
+    view
+}
+
+fn ntp_set(ptr: u64, len: u64) -> i64 {
+    if slot() != crate::task::NTP_SLOT {
+        return EINVAL;
+    }
+    if len != ntp::SAMPLE_LEN as u64 {
+        return EINVAL;
+    }
+    if !crate::mmu::user_slice_ok(ptr, len) {
+        return EFAULT;
+    }
+    let mut raw = [0u8; ntp::SAMPLE_LEN];
+    if !copy_user(ptr, &mut raw) {
+        return EFAULT;
+    }
+    let Some(sample) = ntp::read_sample(&raw) else {
+        return EINVAL;
+    };
+    let synced = crate::clock::synced();
+    let current = crate::clock::unix_ms().unwrap_or(0);
+    if !ntp::accept_sample(synced, current, &sample) {
+        return EINVAL;
+    }
+    let name = &sample.name[..sample.name_len as usize];
+    crate::clock::sync(
+        sample.unix_ms,
+        sample.offset_ms,
+        sample.stratum,
+        name,
+        crate::timer::millis(),
+    );
+    0
 }
 
 fn clock_status(ptr: u64, cap: u64) -> i64 {

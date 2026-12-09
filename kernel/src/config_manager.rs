@@ -207,7 +207,6 @@ fn publish(config: &Config) {
         }
     }
     BOARD_DETECT.store(config.board_detect, Ordering::Relaxed);
-    NTP_SERVE.store(config.ntp.serve, Ordering::Relaxed);
     NTP_TOKEN.store(ntp_hash(&config.ntp), Ordering::Relaxed);
     #[cfg(feature = "board-pi4")]
     {
@@ -222,16 +221,11 @@ fn publish(config: &Config) {
     }
 }
 
-static NTP_SERVE: AtomicBool = AtomicBool::new(true);
 static NTP_TOKEN: AtomicU64 = AtomicU64::new(0);
 /// Bumped when the set of enabled block URLs or the master switch changes.
 /// The blocker publishes until it has applied this value. An allow-list
 /// edit does not bump it, and neither does a note.
 static BLOCK_EPOCH: AtomicU64 = AtomicU64::new(0);
-
-pub fn ntp_serve() -> bool {
-    NTP_SERVE.load(Ordering::Relaxed)
-}
 
 pub struct NtpView {
     pub servers: [[u8; 64]; 4],

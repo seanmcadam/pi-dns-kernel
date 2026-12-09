@@ -51,6 +51,7 @@ pub fn task_name(slot: usize) -> &'static str {
         5 => "vnc",
         6 => "hdmi",
         7 => "block",
+        8 => "ntp",
         _ => "task",
     }
 }
@@ -383,6 +384,7 @@ mod tests {
         );
         assert_eq!(task_name(0), "dns");
         assert_eq!(task_name(4), "telnet");
+        assert_eq!(task_name(8), "ntp");
         assert_eq!(task_name(6), "hdmi");
         assert_eq!(task_name(9), "task");
     }
