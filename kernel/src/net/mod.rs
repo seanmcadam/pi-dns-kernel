@@ -192,8 +192,6 @@ pub fn polling_here() -> bool {
 
 pub(crate) fn poll_device(state: &mut NetworkState) {
     poll_device_inner(state);
-    // After the stack has taken frames. One SNTP step, then the line is armed.
-    crate::ntp_client::drive(&mut state.stack, &mut state.device);
     crate::board::arm_nic();
 }
 
@@ -328,7 +326,7 @@ fn poll_device_inner(state: &mut NetworkState) {
             console_line_ip("[OK] DHCP gateway", gateway);
         }
         DhcpAction::Timeout => {
-            crate::ntp_client::clear_dhcp();
+            crate::dhcp_rx::clear_ntp();
             crate::config_manager::note_dhcp_dns(&[]);
             state.stack.sockets_mut().remove(handle);
             state
@@ -337,6 +335,10 @@ fn poll_device_inner(state: &mut NetworkState) {
             crate::config_manager::note_lease(fallback_ip);
             DHCP_PHASE.store(3, Ordering::Relaxed);
             DHCP_IP.store(u32::from_be_bytes(fallback_ip), Ordering::Relaxed);
+            // The console line is written here, before the log task prints
+            // the same address. The two writers share the UART, and a
+            // concurrent copy splits the octets the boot log is parsed for.
+            console_line_ip("[INFO ] DHCP timeout, using static", fallback_ip);
             log::info!(
                 "DHCP timeout, using static {}.{}.{}.{}",
                 fallback_ip[0],
@@ -344,7 +346,6 @@ fn poll_device_inner(state: &mut NetworkState) {
                 fallback_ip[2],
                 fallback_ip[3]
             );
-            console_line_ip("[WARN] DHCP timeout, static", fallback_ip);
         }
     }
     if let Some(dhcp) = state.dhcp.as_mut() {

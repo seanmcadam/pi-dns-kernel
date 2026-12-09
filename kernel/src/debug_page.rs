@@ -14,7 +14,7 @@ pub const WARM_LINE: usize = 80;
 /// Bytes `copy_warm_debug` can append.
 pub const WARM_BYTES: usize = WARM_SLOTS * (WARM_LINE + 1);
 
-const SLOTS: usize = 8;
+const SLOTS: usize = 9;
 const CPUS: usize = 4;
 /// `write_cache_stats` is copied through a 192-byte buffer.
 const CACHE_CAP: usize = 192;
@@ -22,10 +22,11 @@ const CACHE_CAP: usize = 192;
 const TOP_CAP: usize = 768;
 
 const NAMES: [&str; SLOTS] = [
-    "dns", "http", "spin", "log", "telnet", "vnc", "hdmi", "block",
+    "dns", "http", "spin", "log", "telnet", "vnc", "hdmi", "block", "ntp",
 ];
-/// `pages()` for slots 0..=7. HDMI is `HDMI_PAGES` (41).
-const PAGES: [u64; SLOTS] = [544, 544, 2, 37, 101, 357, 41, 544];
+/// `pages()` for slots 0..=8. HDMI is `HDMI_PAGES` (41). NTP is code 128 KiB,
+/// data 4 KiB, and stack 64 KiB.
+const PAGES: [u64; SLOTS] = [544, 544, 2, 37, 101, 357, 41, 544, 49];
 
 pub const fn debug_page_worst_case() -> usize {
     let mut n = shut_bytes();
@@ -39,7 +40,7 @@ pub const fn debug_page_worst_case() -> usize {
     }
     n += "free_pages=".len() + dec_digits(4096);
     n += "\nasids=".len() + dec_digits(31);
-    n += "\nfds=".len() + dec_digits(8 * 24);
+    n += "\nfds=".len() + dec_digits(9 * 24);
     n += "\nlimit=".len() + dec_digits(5);
     n += "\n".len();
     n += "up=".len() + dec_digits(u64::MAX) + 1;
@@ -62,7 +63,7 @@ pub const fn debug_page_worst_case() -> usize {
 /// Buffer that holds [`debug_page_worst_case`] with nothing dropped.
 pub const DEBUG_PAGE_CAP: usize = debug_page_worst_case();
 
-const _: () = assert!(DEBUG_PAGE_CAP == 4914);
+const _: () = assert!(DEBUG_PAGE_CAP == 5106);
 
 const fn shut_bytes() -> usize {
     // `get_prev_shutdown_status`, every integer at its type maximum.
@@ -170,7 +171,7 @@ mod tests {
         let n = debug_page_worst_case();
         assert!(n > 2048, "worst case {n}");
         assert!(n > 4096, "syscall cap must rise with the page");
-        assert_eq!(n, 4914);
+        assert_eq!(n, 5106);
         assert_eq!(n, DEBUG_PAGE_CAP);
         assert_eq!(WARM_BYTES, 1701);
     }
@@ -235,9 +236,9 @@ mod tests {
             page.push('\n');
         }
         let names = [
-            "dns", "http", "spin", "log", "telnet", "vnc", "hdmi", "block",
+            "dns", "http", "spin", "log", "telnet", "vnc", "hdmi", "block", "ntp",
         ];
-        let pages = [544u64, 544, 2, 37, 101, 357, 41, 544];
+        let pages = [544u64, 544, 2, 37, 101, 357, 41, 544, 49];
         for (name, pages) in names.iter().zip(pages) {
             page.push_str(&format!(
                 "{name} draining restarts={} ec=0x{:x} elr=0x{:x} far=0x{:x} at={} uptime_ms={} ticks={} pages={pages}\n",
@@ -251,7 +252,7 @@ mod tests {
             ));
         }
         page.push_str(&format!(
-            "free_pages=4096\nasids=31\nfds=192\nlimit=5\nup={}\n",
+            "free_pages=4096\nasids=31\nfds=216\nlimit=5\nup={}\n",
             u64::MAX
         ));
         for cpu in 0..CPUS {

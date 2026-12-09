@@ -42,7 +42,6 @@ mod logger;
 mod memory;
 mod mmu;
 mod net;
-mod ntp_client;
 mod panel;
 mod panic;
 mod percpu;
@@ -321,6 +320,10 @@ pub extern "C" fn kernel_main(entry_el: u64) -> ! {
             Ok(()) => uart_write("[OK] Telnet log listening on port 23\r\n"),
             Err(()) => uart_write("[ERROR] Telnet log failed\r\n"),
         }
+        match supervisor::launch(task::NTP_SLOT) {
+            Ok(()) => uart_write("[OK] NTP user program running\r\n"),
+            Err(()) => uart_write("[WARN] NTP user program failed\r\n"),
+        }
         if config.display.vnc {
             match supervisor::launch(task::VNC_SLOT) {
                 Ok(()) => uart_write("[OK] VNC task running\r\n"),
@@ -376,6 +379,7 @@ pub extern "C" fn kernel_main(entry_el: u64) -> ! {
         task::poll_block();
         task::poll_log();
         task::poll_telnet();
+        task::poll_ntp();
         task::poll_spin();
         task::poll_display();
         let _ = task::schedule_one();

@@ -319,6 +319,8 @@ fn handle(request: &HttpRequest) -> HttpResponse {
         "/debug/crash/telnet" => handle_crash(request, 4, 0),
         #[cfg(lab_halt)]
         "/debug/crash/block" => handle_crash(request, 7, 0),
+        #[cfg(lab_halt)]
+        "/debug/crash/ntp" => handle_crash(request, 8, 0),
         "/blocklist" => blocklist_json(),
         #[cfg(lab_halt)]
         "/debug/crash/telnet-worker" => handle_crash(request, 4, 1),
@@ -1633,7 +1635,7 @@ fn handle_spin(request: &HttpRequest) -> HttpResponse {
 fn handle_debug() -> HttpResponse {
     // `kernel/src/debug_page.rs` `DEBUG_PAGE_CAP`. A shorter buffer drops
     // the cpu, heap, net, and cache lines after a warm reprobe.
-    let mut buf = [0u8; 4914];
+    let mut buf = [0u8; 5106];
     let n = sys(
         DEBUG_STATUS,
         buf.as_mut_ptr() as u64,

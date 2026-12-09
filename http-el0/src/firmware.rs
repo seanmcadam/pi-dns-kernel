@@ -420,8 +420,15 @@ fn store_chunk(
         return fw_error(rc);
     }
     if rc == 1 {
-        let view = view();
-        let (progress, total) = match view {
+        // Status keeps a verify moving. A short file can finish inside that
+        // read, after this syscall already returned "still working".
+        let seen = view();
+        if seen.as_ref().is_some_and(|view| view.phase == "staged") {
+            let mut response = HttpResponse::ok("{\"status\":\"staged\"}\n");
+            response.add_header("Content-Type", "application/json");
+            return response;
+        }
+        let (progress, total) = match seen {
             Some(view) => (view.progress, view.total),
             None => (0, 0),
         };

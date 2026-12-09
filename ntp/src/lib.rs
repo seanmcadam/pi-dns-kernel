@@ -5,7 +5,8 @@
 //! passes its monotonic clock in milliseconds; a caller that is synced
 //! passes NTP milliseconds (Unix milliseconds plus [`NTP_UNIX_DELTA`]
 //! seconds). Server timestamps are real NTP time. The offset formula is
-//! the same in both cases.
+//! the same in both cases. [`accept_sample`] is the check the kernel applies
+//! before it installs a sample an EL0 task reported.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -627,6 +628,271 @@ fn write_u8(out: &mut [u8], value: u8) {
     out[1] = b'0' + value % 10;
 }
 
+/// Configured names carried in one NTP view. DHCP addresses are separate.
+pub const HOSTS: usize = 4;
+pub const HOST_CAP: usize = 64;
+pub const DHCP_SLOTS: usize = 4;
+pub const RESOLVER_SLOTS: usize = 4;
+/// Bytes of the server name stored on the clock.
+pub const NAME_CAP: usize = 48;
+
+pub const VIEW_TOKEN: usize = 0;
+pub const VIEW_INTERVAL: usize = 8;
+pub const VIEW_SERVE: usize = 16;
+pub const VIEW_HOST_N: usize = 17;
+pub const VIEW_DHCP_N: usize = 18;
+pub const VIEW_RESOLVER_N: usize = 19;
+pub const VIEW_SYNCED: usize = 20;
+pub const VIEW_STRATUM: usize = 21;
+pub const VIEW_UNIX: usize = 24;
+pub const VIEW_TIMER: usize = 32;
+pub const VIEW_HOST_BASE: usize = 40;
+pub const HOST_STRIDE: usize = 72;
+pub const VIEW_DHCP_IP: usize = VIEW_HOST_BASE + HOSTS * HOST_STRIDE;
+pub const VIEW_RESOLVER_IP: usize = VIEW_DHCP_IP + DHCP_SLOTS * 4;
+pub const VIEW_LEN: usize = VIEW_RESOLVER_IP + RESOLVER_SLOTS * 4;
+
+pub const SAMPLE_UNIX: usize = 0;
+pub const SAMPLE_OFFSET: usize = 8;
+pub const SAMPLE_STRATUM: usize = 16;
+pub const SAMPLE_NAME_LEN: usize = 17;
+pub const SAMPLE_NAME: usize = 18;
+pub const SAMPLE_LEN: usize = SAMPLE_NAME + NAME_CAP;
+
+const _: () = assert!(VIEW_LEN == 360);
+const _: () = assert!(SAMPLE_LEN == 66);
+const _: () = assert!(HOST_STRIDE == HOST_CAP + 8);
+
+#[derive(Clone, Copy)]
+pub struct Host {
+    pub name: [u8; HOST_CAP],
+    pub name_len: u8,
+    pub port: u16,
+    pub ip: [u8; 4],
+    pub have_ip: bool,
+}
+
+impl Host {
+    pub const fn empty() -> Self {
+        Self {
+            name: [0; HOST_CAP],
+            name_len: 0,
+            port: 123,
+            ip: [0; 4],
+            have_ip: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct View {
+    pub token: u64,
+    pub interval_secs: u64,
+    pub serve: bool,
+    pub host_n: u8,
+    pub dhcp_n: u8,
+    pub resolver_n: u8,
+    pub synced: bool,
+    pub stratum: u8,
+    pub unix_ms: i64,
+    pub timer_ms: u64,
+    pub hosts: [Host; HOSTS],
+    pub dhcp: [[u8; 4]; DHCP_SLOTS],
+    pub resolvers: [[u8; 4]; RESOLVER_SLOTS],
+}
+
+impl View {
+    pub const fn empty() -> Self {
+        Self {
+            token: 0,
+            interval_secs: 3_600,
+            serve: true,
+            host_n: 0,
+            dhcp_n: 0,
+            resolver_n: 0,
+            synced: false,
+            stratum: 0,
+            unix_ms: 0,
+            timer_ms: 0,
+            hosts: [Host::empty(); HOSTS],
+            dhcp: [[0; 4]; DHCP_SLOTS],
+            resolvers: [[0; 4]; RESOLVER_SLOTS],
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Sample {
+    pub unix_ms: i64,
+    pub offset_ms: i64,
+    pub stratum: u8,
+    pub name: [u8; NAME_CAP],
+    pub name_len: u8,
+}
+
+pub fn write_view(out: &mut [u8], view: &View) -> bool {
+    if out.len() < VIEW_LEN {
+        return false;
+    }
+    out[..VIEW_LEN].fill(0);
+    out[VIEW_TOKEN..VIEW_TOKEN + 8].copy_from_slice(&view.token.to_le_bytes());
+    out[VIEW_INTERVAL..VIEW_INTERVAL + 8].copy_from_slice(&view.interval_secs.to_le_bytes());
+    out[VIEW_SERVE] = u8::from(view.serve);
+    out[VIEW_HOST_N] = view.host_n.min(HOSTS as u8);
+    out[VIEW_DHCP_N] = view.dhcp_n.min(DHCP_SLOTS as u8);
+    out[VIEW_RESOLVER_N] = view.resolver_n.min(RESOLVER_SLOTS as u8);
+    out[VIEW_SYNCED] = u8::from(view.synced);
+    out[VIEW_STRATUM] = view.stratum;
+    out[VIEW_UNIX..VIEW_UNIX + 8].copy_from_slice(&view.unix_ms.to_le_bytes());
+    out[VIEW_TIMER..VIEW_TIMER + 8].copy_from_slice(&view.timer_ms.to_le_bytes());
+    let mut i = 0;
+    while i < HOSTS {
+        let base = VIEW_HOST_BASE + i * HOST_STRIDE;
+        let host = &view.hosts[i];
+        let n = (host.name_len as usize).min(HOST_CAP);
+        out[base..base + n].copy_from_slice(&host.name[..n]);
+        out[base + 64] = n as u8;
+        out[base + 65] = u8::from(host.have_ip);
+        out[base + 66..base + 68].copy_from_slice(&host.port.to_le_bytes());
+        out[base + 68..base + 72].copy_from_slice(&host.ip);
+        i += 1;
+    }
+    copy_rows(out, VIEW_DHCP_IP, &view.dhcp);
+    copy_rows(out, VIEW_RESOLVER_IP, &view.resolvers);
+    true
+}
+
+fn copy_rows(out: &mut [u8], base: usize, rows: &[[u8; 4]; 4]) {
+    let mut i = 0;
+    while i < 4 {
+        let at = base + i * 4;
+        out[at..at + 4].copy_from_slice(&rows[i]);
+        i += 1;
+    }
+}
+
+pub fn read_view(buf: &[u8]) -> Option<View> {
+    if buf.len() < VIEW_LEN {
+        return None;
+    }
+    let host_n = buf[VIEW_HOST_N];
+    let dhcp_n = buf[VIEW_DHCP_N];
+    let resolver_n = buf[VIEW_RESOLVER_N];
+    if host_n as usize > HOSTS
+        || dhcp_n as usize > DHCP_SLOTS
+        || resolver_n as usize > RESOLVER_SLOTS
+    {
+        return None;
+    }
+    let mut view = View::empty();
+    view.token = u64::from_le_bytes(buf[VIEW_TOKEN..VIEW_TOKEN + 8].try_into().ok()?);
+    view.interval_secs = u64::from_le_bytes(buf[VIEW_INTERVAL..VIEW_INTERVAL + 8].try_into().ok()?);
+    view.serve = buf[VIEW_SERVE] != 0;
+    view.host_n = host_n;
+    view.dhcp_n = dhcp_n;
+    view.resolver_n = resolver_n;
+    view.synced = buf[VIEW_SYNCED] != 0;
+    view.stratum = buf[VIEW_STRATUM];
+    view.unix_ms = i64::from_le_bytes(buf[VIEW_UNIX..VIEW_UNIX + 8].try_into().ok()?);
+    view.timer_ms = u64::from_le_bytes(buf[VIEW_TIMER..VIEW_TIMER + 8].try_into().ok()?);
+    let mut i = 0;
+    while i < HOSTS {
+        let base = VIEW_HOST_BASE + i * HOST_STRIDE;
+        let n = (buf[base + 64] as usize).min(HOST_CAP);
+        view.hosts[i].name[..n].copy_from_slice(&buf[base..base + n]);
+        view.hosts[i].name_len = n as u8;
+        view.hosts[i].have_ip = buf[base + 65] != 0;
+        view.hosts[i].port = u16::from_le_bytes([buf[base + 66], buf[base + 67]]);
+        view.hosts[i].ip = [
+            buf[base + 68],
+            buf[base + 69],
+            buf[base + 70],
+            buf[base + 71],
+        ];
+        i += 1;
+    }
+    let mut i = 0;
+    while i < DHCP_SLOTS {
+        let base = VIEW_DHCP_IP + i * 4;
+        view.dhcp[i] = [buf[base], buf[base + 1], buf[base + 2], buf[base + 3]];
+        i += 1;
+    }
+    let mut i = 0;
+    while i < RESOLVER_SLOTS {
+        let base = VIEW_RESOLVER_IP + i * 4;
+        view.resolvers[i] = [buf[base], buf[base + 1], buf[base + 2], buf[base + 3]];
+        i += 1;
+    }
+    Some(view)
+}
+
+pub fn write_sample(out: &mut [u8], sample: &Sample) -> bool {
+    if out.len() < SAMPLE_LEN {
+        return false;
+    }
+    out[..SAMPLE_LEN].fill(0);
+    out[SAMPLE_UNIX..SAMPLE_UNIX + 8].copy_from_slice(&sample.unix_ms.to_le_bytes());
+    out[SAMPLE_OFFSET..SAMPLE_OFFSET + 8].copy_from_slice(&sample.offset_ms.to_le_bytes());
+    out[SAMPLE_STRATUM] = sample.stratum;
+    let n = (sample.name_len as usize).min(NAME_CAP);
+    out[SAMPLE_NAME_LEN] = n as u8;
+    out[SAMPLE_NAME..SAMPLE_NAME + n].copy_from_slice(&sample.name[..n]);
+    true
+}
+
+pub fn read_sample(buf: &[u8]) -> Option<Sample> {
+    if buf.len() < SAMPLE_LEN {
+        return None;
+    }
+    let n = buf[SAMPLE_NAME_LEN] as usize;
+    if n > NAME_CAP {
+        return None;
+    }
+    let mut sample = Sample {
+        unix_ms: i64::from_le_bytes(buf[SAMPLE_UNIX..SAMPLE_UNIX + 8].try_into().ok()?),
+        offset_ms: i64::from_le_bytes(buf[SAMPLE_OFFSET..SAMPLE_OFFSET + 8].try_into().ok()?),
+        stratum: buf[SAMPLE_STRATUM],
+        name: [0; NAME_CAP],
+        name_len: n as u8,
+    };
+    sample.name[..n].copy_from_slice(&buf[SAMPLE_NAME..SAMPLE_NAME + n]);
+    Some(sample)
+}
+
+/// True when a reported sample may update the kernel clock.
+///
+/// The first sample must report offset 0. A later sample must stay within
+/// one day of the running clock, and its displayed offset has the same cap.
+/// The name is printable ASCII, stratum is 1..=15, and the unix second is
+/// inside [`UNIX_MIN`]..=[`UNIX_MAX`].
+pub fn accept_sample(synced: bool, current_unix_ms: i64, sample: &Sample) -> bool {
+    if !(1..=15).contains(&sample.stratum) {
+        return false;
+    }
+    let n = sample.name_len as usize;
+    if n == 0 || n > NAME_CAP {
+        return false;
+    }
+    if sample.name[..n]
+        .iter()
+        .any(|byte| !(0x21..=0x7e).contains(byte))
+    {
+        return false;
+    }
+    let unix_sec = sample.unix_ms.div_euclid(1000);
+    if !(UNIX_MIN..=UNIX_MAX).contains(&unix_sec) {
+        return false;
+    }
+    if !synced {
+        return sample.offset_ms == 0;
+    }
+    if !(-MAX_STEP_MS..=MAX_STEP_MS).contains(&sample.offset_ms) {
+        return false;
+    }
+    let step = sample.unix_ms.wrapping_sub(current_unix_ms);
+    (-MAX_STEP_MS..=MAX_STEP_MS).contains(&step)
+}
+
 fn push_u64(out: &mut [u8], mut n: usize, mut value: u64) -> usize {
     let mut tmp = [0u8; 20];
     let mut i = tmp.len();
@@ -912,5 +1178,102 @@ mod tests {
         let commas = b"1.1.1.1, 9.9.9.9";
         assert_eq!(parse_resolvers(commas, &mut out), 2);
         assert_eq!(out[1], [9, 9, 9, 9]);
+    }
+
+    fn sample(unix_ms: i64, offset_ms: i64, stratum: u8, name: &[u8]) -> Sample {
+        let mut out = Sample {
+            unix_ms,
+            offset_ms,
+            stratum,
+            name: [0; NAME_CAP],
+            name_len: name.len() as u8,
+        };
+        out.name[..name.len()].copy_from_slice(name);
+        out
+    }
+
+    #[test]
+    fn view_bytes_round_trip() {
+        let mut view = View::empty();
+        view.token = 0x1122_3344_5566_7788;
+        view.interval_secs = 30;
+        view.serve = false;
+        view.host_n = 1;
+        view.dhcp_n = 1;
+        view.resolver_n = 2;
+        view.synced = true;
+        view.stratum = 2;
+        view.unix_ms = UNIX_MIN * 1000 + 50;
+        view.timer_ms = 9_000;
+        view.hosts[0].name[..10].copy_from_slice(b"10.0.2.2:x");
+        view.hosts[0].name_len = 8;
+        view.hosts[0].port = 18123;
+        view.hosts[0].ip = [10, 0, 2, 2];
+        view.hosts[0].have_ip = true;
+        view.dhcp[0] = [192, 168, 1, 1];
+        view.resolvers[0] = [8, 8, 8, 8];
+        view.resolvers[1] = [1, 1, 1, 1];
+        let mut raw = [0u8; VIEW_LEN];
+        assert!(write_view(&mut raw, &view));
+        let back = read_view(&raw).unwrap();
+        assert_eq!(back.token, view.token);
+        assert_eq!(back.interval_secs, 30);
+        assert!(!back.serve);
+        assert_eq!(back.host_n, 1);
+        assert_eq!(back.dhcp_n, 1);
+        assert_eq!(back.resolver_n, 2);
+        assert!(back.synced);
+        assert_eq!(back.stratum, 2);
+        assert_eq!(back.unix_ms, view.unix_ms);
+        assert_eq!(back.timer_ms, 9_000);
+        assert_eq!(&back.hosts[0].name[..8], b"10.0.2.2");
+        assert_eq!(back.hosts[0].port, 18123);
+        assert_eq!(back.hosts[0].ip, [10, 0, 2, 2]);
+        assert!(back.hosts[0].have_ip);
+        assert_eq!(back.dhcp[0], [192, 168, 1, 1]);
+        assert_eq!(back.resolvers[1], [1, 1, 1, 1]);
+        assert!(read_view(&raw[..VIEW_LEN - 1]).is_none());
+    }
+
+    #[test]
+    fn clock_sample_rejects_unchecked_input() {
+        let unix = UNIX_MIN * 1000;
+        let first = sample(unix, 0, 2, b"10.0.2.2");
+        assert!(accept_sample(false, 0, &first));
+        assert!(!accept_sample(false, 0, &sample(unix, 12, 2, b"10.0.2.2")));
+        assert!(!accept_sample(false, 0, &sample(unix, 0, 0, b"10.0.2.2")));
+        assert!(!accept_sample(false, 0, &sample(unix, 0, 16, b"10.0.2.2")));
+        assert!(!accept_sample(false, 0, &sample(unix, 0, 2, b"")));
+        assert!(!accept_sample(false, 0, &sample(unix, 0, 2, b"bad name")));
+        assert!(!accept_sample(false, 0, &sample(0, 0, 2, b"10.0.2.2")));
+        assert!(accept_sample(
+            true,
+            unix,
+            &sample(unix + 1_000, 1_000, 2, b"pool.ntp.org")
+        ));
+        assert!(accept_sample(
+            true,
+            unix,
+            &sample(unix + MAX_STEP_MS, MAX_STEP_MS, 15, b"a")
+        ));
+        assert!(!accept_sample(
+            true,
+            unix,
+            &sample(unix + MAX_STEP_MS + 1, 0, 2, b"a")
+        ));
+        assert!(!accept_sample(
+            true,
+            unix,
+            &sample(unix, MAX_STEP_MS + 1, 2, b"a")
+        ));
+        let mut raw = [0u8; SAMPLE_LEN];
+        assert!(write_sample(&mut raw, &first));
+        let back = read_sample(&raw).unwrap();
+        assert_eq!(back.unix_ms, first.unix_ms);
+        assert_eq!(back.offset_ms, 0);
+        assert_eq!(back.stratum, 2);
+        assert_eq!(&back.name[..back.name_len as usize], b"10.0.2.2");
+        raw[SAMPLE_NAME_LEN] = 49;
+        assert!(read_sample(&raw).is_none());
     }
 }
