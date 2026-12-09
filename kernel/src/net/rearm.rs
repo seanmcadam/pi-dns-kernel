@@ -3,10 +3,7 @@
 //! The handler stores `masked` and only then masks the device, so the line
 //! drops before the GIC end-of-interrupt. The poll stores `masked` clear and
 //! only then unmasks. A packet that arrives in that window runs the handler
-//! again and sets `masked`. Clearing the flag after the unmask used to forget
-//! that, and the line stayed masked for the rest of the boot. The quiet poll
-//! was then the only wake, which is why an idle ping sat in the tens of
-//! milliseconds after a load run.
+//! again and sets `masked`.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
