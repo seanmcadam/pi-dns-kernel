@@ -47,7 +47,7 @@ pub const DB_HEADER_LEN: usize = 32;
 /// Layout version stored in the header. A different value is rejected.
 pub const DB_VERSION: u32 = 1;
 
-/// Little-endian `BLKDB1` plus two NULs. The live table magic is `BLKBTH1`.
+/// Little-endian `BLKDB1` plus two NULs. Not [`HALF_MAGIC`].
 pub const DB_MAGIC: u64 = u64::from_le_bytes(*b"BLKDB1\0\0");
 
 pub const OFF_MAGIC: usize = 0;
@@ -189,9 +189,8 @@ pub fn contains_hash(entries: &[u64], hash: u64) -> bool {
 
 /// Normalize `name`, then binary-search its hash.
 ///
-/// The live [`super::lookup`] hashes the bytes it is given. The DNS path
-/// normalizes first. This function includes that step, so a mixed-case
-/// name and a trailing dot match the same sealed hash.
+/// The DNS path normalizes before hashing. This function includes that
+/// step, so a mixed-case name and a trailing dot match the same sealed hash.
 pub fn contains_name(entries: &[u64], name: &str) -> bool {
     let mut buf = [0u8; 253];
     let Some(len) = normalize_into(name, &mut buf) else {
@@ -495,8 +494,7 @@ pub const HALF_HEAD: usize = 32;
 /// Heap steps one [`live_seal`] call will take. The owner polls between calls.
 pub const SEAL_OPS: usize = 32 * 1024;
 
-/// Little-endian `BLKHS1` plus two NULs. Not [`DB_MAGIC`] and not the
-/// open-addressed table magic.
+/// Little-endian `BLKHS1` plus two NULs. Not [`DB_MAGIC`].
 pub const HALF_MAGIC: u64 = u64::from_le_bytes(*b"BLKHS1\0\0");
 
 /// MMU block. [`region_bytes`] rounds a pair up to this so the linker
@@ -714,21 +712,6 @@ pub const STAGE_EXTRACT: u8 = 3;
 pub const STAGE_DEDUP: u8 = 4;
 /// The inactive half is sorted and deduplicated. Publish follows.
 pub const STAGE_SEALED: u8 = 5;
-
-/// Stable spelling of a [`STAGE_NONE`] code or a rebuild stage.
-///
-/// Empty when `stage` is not one of those stages. The status document and
-/// the block page use these words as-is.
-pub fn rebuild_stage_name(stage: u8) -> &'static str {
-    match stage {
-        STAGE_READ => "reading cached lists",
-        STAGE_HEAPIFY => "preparing to sort",
-        STAGE_EXTRACT => "sorting",
-        STAGE_DEDUP => "removing duplicates",
-        STAGE_SEALED => "finishing",
-        _ => "",
-    }
-}
 
 /// Percent of the current stage on an open half, plus the stage code.
 ///
@@ -1034,10 +1017,7 @@ fn sift_down(slots: &mut [u64], mut root: usize, end: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{
-        begin, commit, feed, fnv1a64, insert, lookup, name_hash, normalize_into, pair_half_mut,
-        pair_inactive, PAIR_HEAD,
-    };
+    use super::super::{feed, fnv1a64, name_hash, normalize_into};
     use super::*;
 
     fn aligned(bytes: usize) -> (std::vec::Vec<u8>, usize) {
@@ -1055,21 +1035,7 @@ mod tests {
         let Ok(text) = core::str::from_utf8(&buf[..len]) else {
             return false;
         };
-        lookup(region, text)
-    }
-
-    /// Same half-load cap as the live pair: header, then slots kept at 50%.
-    fn live_pair_cap(region_len: usize) -> usize {
-        const HALF_HEAD: usize = 32;
-        if region_len < PAIR_HEAD + (HALF_HEAD + 8) * 2 {
-            return 0;
-        }
-        let half = ((region_len - PAIR_HEAD) / 2) & !7;
-        if half < HALF_HEAD + 8 {
-            return 0;
-        }
-        let slots = (half - HALF_HEAD) / 8;
-        slots / 2
+        live_contains(region, name_hash(text))
     }
 
     #[test]
@@ -1132,19 +1098,15 @@ not a domain line
 1.2.3.4
 example.com
 ";
-        let len = 32 + 4096;
-        let (mut buf, offset) = aligned(len);
+        let mut owned = std::vec::Vec::new();
+        feed(text, |name| owned.push(name.to_string()));
+        let refs: std::vec::Vec<&str> = owned.iter().map(|name| name.as_str()).collect();
+        let slot_count = refs.len().max(1);
+        let bytes = LIVE_HEAD + (HALF_HEAD + slot_count * ENTRY_BYTES) * 2;
+        let (mut buf, offset) = aligned(bytes);
         {
-            let region = &mut buf[offset..offset + len];
-            assert!(begin(region));
-            let mut missed = false;
-            feed(text, |name| {
-                if !insert(region, name_hash(name)) {
-                    missed = true;
-                }
-            });
-            assert!(!missed);
-            commit(region);
+            let region = &mut buf[offset..offset + bytes];
+            publish(region, &refs);
         }
         let mut slots = [0u64; 64];
         let n = {
@@ -1153,7 +1115,7 @@ example.com
             builder.seal()
         };
         let entries = &slots[..n];
-        let region = &buf[offset..offset + len];
+        let region = &buf[offset..offset + bytes];
         let queries = [
             "ads.example.com",
             "ADS.EXAMPLE.COM.",
@@ -1387,30 +1349,30 @@ example.com
         assert_eq!(hashes.checked_mul(2).unwrap(), 272_000_000);
         let pi = 32 * 1024 * 1024;
         let virt = 16 * 1024 * 1024;
-        assert_eq!(live_pair_cap(pi), 1_048_573);
-        assert_eq!(live_pair_cap(virt), 524_285);
-        assert_eq!(pi / live_pair_cap(pi), 32);
+        assert_eq!(live_slots(pi), 2_097_147);
+        assert_eq!(live_slots(virt), 1_048_571);
+        assert_eq!(pi / live_slots(pi), 16);
         assert!(hashes > pi as u64);
-        assert!(FULL_LIST_NAMES > live_pair_cap(pi) as u64);
+        assert!(FULL_LIST_NAMES > live_slots(pi) as u64);
 
-        let half = 32 + 64;
-        let bytes = PAIR_HEAD + half * 2;
-        assert_eq!(live_pair_cap(bytes), 4);
+        let half = HALF_HEAD + 64;
+        let bytes = LIVE_HEAD + half * 2;
+        assert_eq!(live_slots(bytes), 8);
         let (mut buf, offset) = aligned(bytes);
         let region = &mut buf[offset..offset + bytes];
-        let inactive = pair_inactive(region);
-        let half = pair_half_mut(region, inactive).unwrap();
-        assert!(begin(half));
+        let index = live_inactive(region);
+        let half = live_half_mut(region, index).unwrap();
+        assert!(live_open(half));
         let mut added = 0;
         let mut i = 0;
         while i < 20 {
             let name = format!("n{i}.example");
-            if insert(half, name_hash(&name)) {
+            if live_append(half, name_hash(&name)) {
                 added += 1;
             }
             i += 1;
         }
-        assert_eq!(added, 4);
+        assert_eq!(added, 8);
     }
 
     #[test]
@@ -1418,9 +1380,7 @@ example.com
         assert_eq!(&DB_MAGIC.to_le_bytes(), b"BLKDB1\0\0");
         assert_eq!(&HALF_MAGIC.to_le_bytes(), b"BLKHS1\0\0");
         assert_eq!(DB_NAME, "BLOCK.DB");
-        assert_ne!(DB_MAGIC, super::super::MAGIC);
         assert_ne!(HALF_MAGIC, DB_MAGIC);
-        assert_ne!(HALF_MAGIC, super::super::MAGIC);
     }
 
     fn publish(region: &mut [u8], names: &[&str]) {
@@ -1877,22 +1837,6 @@ example.com
         let left_end = left.0 + left.1;
         let right_end = right.0 + right.1;
         left_end <= right.0 || right_end <= left.0
-    }
-
-    #[test]
-    fn rebuild_stage_names_are_stable() {
-        assert_eq!(rebuild_stage_name(STAGE_NONE), "");
-        assert_eq!(rebuild_stage_name(STAGE_READ), "reading cached lists");
-        assert_eq!(rebuild_stage_name(STAGE_HEAPIFY), "preparing to sort");
-        assert_eq!(rebuild_stage_name(STAGE_EXTRACT), "sorting");
-        assert_eq!(rebuild_stage_name(STAGE_DEDUP), "removing duplicates");
-        assert_eq!(rebuild_stage_name(STAGE_SEALED), "finishing");
-        assert_eq!(rebuild_stage_name(9), "");
-        assert_eq!(STAGE_READ, 1);
-        assert_eq!(STAGE_HEAPIFY, 2);
-        assert_eq!(STAGE_EXTRACT, 3);
-        assert_eq!(STAGE_DEDUP, 4);
-        assert_eq!(STAGE_SEALED, 5);
     }
 
     #[test]

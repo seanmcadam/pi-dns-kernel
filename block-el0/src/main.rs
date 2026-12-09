@@ -21,8 +21,8 @@ mod heap {
 
 use syscall::{sys, BLOCK, EXIT, LOG, NET_READY, TIME_MS, UDP_BIND, YIELD};
 
-const INDEX: &str = "BLOCK.IDX";
-const TEMP: &str = "BLOCK.TMP";
+const INDEX: &str = blocklist::INDEX_NAME;
+const TEMP: &str = blocklist::TEMP_NAME;
 
 /// Milliseconds before the downloader tries one list again. The unix
 /// timer and the fetch log use the same count in seconds.

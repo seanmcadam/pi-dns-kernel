@@ -546,11 +546,7 @@ fn block_snapshot() -> (String, Option<Vec<Listed>>) {
         return (String::from("<p>Block status unavailable</p>"), None);
     }
     let n = n as usize;
-    let state_text = match buf[0] {
-        1 => "loading",
-        2 => "up",
-        _ => "down",
-    };
+    let state_text = block_state_name(buf[0]);
     let (stage, percent) = block_progress(&buf);
     let state_line = if stage.is_empty() {
         String::from(state_text)
@@ -1965,6 +1961,14 @@ fn blocklist_json() -> HttpResponse {
     response
 }
 
+fn block_state_name(state: u8) -> &'static str {
+    match state {
+        1 => "loading",
+        2 => "up",
+        _ => "down",
+    }
+}
+
 /// Codes match `blocklist::compact`. Reported words: 1 reading cached lists,
 /// 2 preparing to sort, 3 sorting, 4 removing duplicates, 5 finishing.
 /// Any other code is not a stage.
@@ -1994,11 +1998,7 @@ fn block_progress(buf: &[u8]) -> (&'static str, u8) {
 }
 
 fn block_json(buf: &[u8], fragment: bool) -> String {
-    let state = match buf[0] {
-        1 => "loading",
-        2 => "up",
-        _ => "down",
-    };
+    let state = block_state_name(buf[0]);
     let (stage, percent) = block_progress(buf);
     let domains = u64::from_le_bytes(buf[8..16].try_into().unwrap_or([0; 8]));
     let queries = u64::from_le_bytes(buf[16..24].try_into().unwrap_or([0; 8]));
