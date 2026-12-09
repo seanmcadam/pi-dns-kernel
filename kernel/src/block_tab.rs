@@ -496,7 +496,7 @@ fn file_name(ptr: u64, len: u64) -> Option<[u8; 16]> {
 }
 
 fn safe_name(name: &str) -> bool {
-    if name == "BLOCK.IDX" || name == "BLOCK.TMP" || name == "TESTCA.DER" {
+    if name == blocklist::INDEX_NAME || name == blocklist::TEMP_NAME || name == blocklist::CA_NAME {
         return true;
     }
     let bytes = name.as_bytes();
@@ -535,7 +535,7 @@ fn write_file(name_ptr: u64, name_len: u64, buf: u64, len: u64, flags: u64) -> i
         return -22;
     };
     let name = name.trim_end_matches('\0');
-    if name != "BLOCK.TMP" && name != "BLOCK.IDX" && !name.ends_with(".NFO") {
+    if name != blocklist::TEMP_NAME && name != blocklist::INDEX_NAME && !name.ends_with(".NFO") {
         return -22;
     }
     if len > 1024 || !crate::mmu::user_slice_ok(buf, len) {
@@ -570,7 +570,7 @@ fn swing(from_ptr: u64, from_len: u64, to_ptr: u64, to_len: u64) -> i64 {
     };
     let from = from.trim_end_matches('\0');
     let to = to.trim_end_matches('\0');
-    if from != "BLOCK.TMP" {
+    if from != blocklist::TEMP_NAME {
         return -22;
     }
     if crate::fs::swing_file(from, to).is_ok() {

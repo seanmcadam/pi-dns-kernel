@@ -1,10 +1,7 @@
-//! Block-list names, list parsing, and the open-addressed domain table.
+//! Block-list names, list parsing, and the sorted compact domain table.
 //!
-//! The table lives in a caller-provided region. A generation of 0 means
-//! nothing has been published (the blocker is down or still loading). An
-//! odd generation means a rebuild is in progress. A lookup then fails open:
-//! it does not report a hit. A published generation is even and non-zero,
-//! and a lookup still fails open when that generation changes mid-probe.
+//! Lookups read the published half in [`compact`] and fail open while a
+//! rebuild is in progress or the generation changes mid-probe.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -24,24 +21,15 @@ pub const LIST_CAP: usize = 64;
 /// Bytes of the blocker's config handoff. One syscall buffer is 2 KiB.
 /// A full list set is larger than that, so the read is offset and length.
 pub const HANDOFF_MAX: usize = 24 * 1024;
-pub const URL_LEN_MAX: usize = 160;
 /// One downloaded list. A larger body is refused and the old file is kept.
 /// The live table, not this cap, bounds the sum of every list.
 pub const LIST_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Names taken from one list. More than this is refused. Names that do not
 /// fit in the published half are dropped by the table, not by this cap.
 pub const LIST_MAX_ENTRIES: usize = 1_000_000;
-pub const ALLOW_MAX: usize = 32;
-pub const REFRESH_DEFAULT: u64 = 86_400;
-pub const REFRESH_MIN: u64 = 3_600;
-pub const REFRESH_MAX: u64 = 604_800;
-pub const PROBE_MAX: usize = 32;
 pub const INDEX_NAME: &str = "BLOCK.IDX";
 pub const TEMP_NAME: &str = "BLOCK.TMP";
 pub const CA_NAME: &str = "TESTCA.DER";
-
-const HEADER: usize = 32;
-const MAGIC: u64 = 0x0031_4854_424B_4C42;
 
 pub fn fnv1a32(data: &[u8]) -> u32 {
     let mut hash = 0x811c_9dc5u32;
@@ -195,18 +183,6 @@ pub fn retire_url(enabled: bool, new_urls: &[&str], url: &str) -> bool {
         return true;
     }
     !new_urls.contains(&url)
-}
-
-/// Clear the published half's generation so a lookup fails open and the
-/// domain count is zero. The other half is left alone.
-pub fn unpublish_active(region: &mut [u8]) {
-    let active = pair_active(region);
-    let Some(half) = pair_half_mut(region, active) else {
-        return;
-    };
-    if half.len() >= 16 {
-        half[8..16].fill(0);
-    }
 }
 
 pub fn cache_is_complete(meta: Option<CacheMeta>, file_len: u32) -> bool {
@@ -489,273 +465,6 @@ pub fn fail_open(gen_before: u64, gen_after: u64, hit: bool) -> bool {
     gen_before != 0 && gen_before.is_multiple_of(2) && gen_before == gen_after && hit
 }
 
-fn slots(region: &[u8]) -> Option<&[u64]> {
-    if region.len() < HEADER + 8 || !(region.as_ptr() as usize).is_multiple_of(8) {
-        return None;
-    }
-    let rest = &region[HEADER..];
-    let n = rest.len() / 8;
-    Some(unsafe { core::slice::from_raw_parts(rest.as_ptr() as *const u64, n) })
-}
-
-fn slots_mut(region: &mut [u8]) -> Option<&mut [u64]> {
-    if region.len() < HEADER + 8 || !(region.as_ptr() as usize).is_multiple_of(8) {
-        return None;
-    }
-    let n = (region.len() - HEADER) / 8;
-    Some(unsafe { core::slice::from_raw_parts_mut(region.as_mut_ptr().add(HEADER) as *mut u64, n) })
-}
-
-fn read_gen(region: &[u8]) -> u64 {
-    if region.len() < HEADER {
-        return 0;
-    }
-    let mut buf = [0u8; 8];
-    buf.copy_from_slice(&region[8..16]);
-    u64::from_le_bytes(buf)
-}
-
-fn write_u64(region: &mut [u8], offset: usize, value: u64) {
-    region[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
-}
-
-pub fn generation(region: &[u8]) -> u64 {
-    let magic = if region.len() >= 8 {
-        let mut buf = [0u8; 8];
-        buf.copy_from_slice(&region[..8]);
-        u64::from_le_bytes(buf)
-    } else {
-        0
-    };
-    if magic != MAGIC {
-        return 0;
-    }
-    read_gen(region)
-}
-
-pub fn count(region: &[u8]) -> u64 {
-    if generation(region) == 0 || region.len() < 24 {
-        return 0;
-    }
-    let mut buf = [0u8; 8];
-    buf.copy_from_slice(&region[16..24]);
-    u64::from_le_bytes(buf)
-}
-
-/// Mark a rebuild in progress without zeroing the slots.
-///
-/// The generation goes odd, so lookups fail open until [`commit`]. The
-/// caller zeros the slots with [`scrub`], in pieces, so a 32 MiB table
-/// does not keep the CPU inside one syscall.
-pub fn open_rebuild(region: &mut [u8]) -> bool {
-    if region.len() < HEADER + 8 || !(region.as_ptr() as usize).is_multiple_of(8) {
-        return false;
-    }
-    let next = generation(region).wrapping_add(1) | 1;
-    write_u64(region, 0, MAGIC);
-    write_u64(region, 8, next);
-    write_u64(region, 16, 0);
-    let Some(len) = slot_len(region) else {
-        return false;
-    };
-    write_u64(region, 24, len as u64);
-    true
-}
-
-fn slot_len(region: &mut [u8]) -> Option<usize> {
-    Some(slots_mut(region)?.len())
-}
-
-/// Zero `count` slots starting at `from`. Returns `(next, len)`.
-/// `next == len` means the table is clear.
-pub fn scrub(region: &mut [u8], from: usize, count: usize) -> Option<(usize, usize)> {
-    let table = slots_mut(region)?;
-    let len = table.len();
-    let start = from.min(len);
-    let end = start.saturating_add(count).min(len);
-    let ptr = table.as_mut_ptr();
-    let mut i = start;
-    while i < end {
-        unsafe {
-            *ptr.add(i) = 0;
-        }
-        i += 1;
-    }
-    Some((end, len))
-}
-
-/// Start a rebuild and zero every slot. Lookups fail open until [`commit`].
-pub fn begin(region: &mut [u8]) -> bool {
-    if !open_rebuild(region) {
-        return false;
-    }
-    scrub(region, 0, usize::MAX).is_some()
-}
-
-pub fn insert(region: &mut [u8], hash: u64) -> bool {
-    let hash = if hash == 0 { 1 } else { hash };
-    let gen = read_gen(region);
-    if gen == 0 || gen.is_multiple_of(2) {
-        return false;
-    }
-    let count = {
-        let mut buf = [0u8; 8];
-        buf.copy_from_slice(&region[16..24]);
-        u64::from_le_bytes(buf) as usize
-    };
-    let (ptr, len) = {
-        let Some(table) = slots_mut(region) else {
-            return false;
-        };
-        (table.as_mut_ptr(), table.len())
-    };
-    if count >= len / 2 {
-        return false;
-    }
-    let mut index = (hash as usize) % len;
-    let mut step = 0;
-    while step < PROBE_MAX && step < len {
-        let slot = unsafe { *ptr.add(index) };
-        if slot == 0 {
-            unsafe {
-                *ptr.add(index) = hash;
-            }
-            write_u64(region, 16, (count + 1) as u64);
-            return true;
-        }
-        if slot == hash {
-            return true;
-        }
-        index = (index + 1) % len;
-        step += 1;
-    }
-    false
-}
-
-pub fn commit(region: &mut [u8]) {
-    let gen = read_gen(region);
-    if gen == 0 {
-        return;
-    }
-    let published = gen + (gen % 2);
-    write_u64(region, 8, published);
-}
-
-/// Two block tables in one region. Lookups read the active half. A rebuild
-/// writes the other half and flips only after that half is committed, so a
-/// probe never walks a table that is being zeroed.
-pub const PAIR_HEAD: usize = 8;
-
-fn pair_half_len(region_len: usize) -> Option<usize> {
-    if region_len < PAIR_HEAD + (HEADER + 8) * 2 {
-        return None;
-    }
-    let half = ((region_len - PAIR_HEAD) / 2) & !7;
-    if half < HEADER + 8 {
-        return None;
-    }
-    Some(half)
-}
-
-fn active_word(region: &[u8]) -> Option<&core::sync::atomic::AtomicU64> {
-    if region.len() < PAIR_HEAD || !(region.as_ptr() as usize).is_multiple_of(8) {
-        return None;
-    }
-    Some(unsafe { &*region.as_ptr().cast::<core::sync::atomic::AtomicU64>() })
-}
-
-pub fn pair_active(region: &[u8]) -> u64 {
-    active_word(region)
-        .map(|word| word.load(core::sync::atomic::Ordering::Acquire) & 1)
-        .unwrap_or(0)
-}
-
-pub fn pair_inactive(region: &[u8]) -> u64 {
-    1 - pair_active(region)
-}
-
-pub fn pair_set_active(region: &mut [u8], index: u64) {
-    if region.len() < PAIR_HEAD || !(region.as_ptr() as usize).is_multiple_of(8) {
-        return;
-    }
-    unsafe {
-        (*region.as_mut_ptr().cast::<core::sync::atomic::AtomicU64>())
-            .store(index & 1, core::sync::atomic::Ordering::Release);
-    }
-}
-
-pub fn pair_half(region: &[u8], index: u64) -> Option<&[u8]> {
-    let half = pair_half_len(region.len())?;
-    let start = PAIR_HEAD + (index as usize & 1) * half;
-    region.get(start..start + half)
-}
-
-pub fn pair_half_mut(region: &mut [u8], index: u64) -> Option<&mut [u8]> {
-    let half = pair_half_len(region.len())?;
-    let start = PAIR_HEAD + (index as usize & 1) * half;
-    region.get_mut(start..start + half)
-}
-
-/// Probe the published half. A flip during the probe fails open.
-pub fn pair_lookup(region: &[u8], name: &str) -> bool {
-    let active = pair_active(region);
-    let Some(half) = pair_half(region, active) else {
-        return false;
-    };
-    let hit = lookup(half, name);
-    if pair_active(region) != active {
-        return false;
-    }
-    hit
-}
-
-pub fn pair_count(region: &[u8]) -> u64 {
-    let active = pair_active(region);
-    let Some(half) = pair_half(region, active) else {
-        return 0;
-    };
-    let n = count(half);
-    if pair_active(region) != active {
-        return 0;
-    }
-    n
-}
-
-pub fn lookup(region: &[u8], name: &str) -> bool {
-    let before = generation(region);
-    if before == 0 || !before.is_multiple_of(2) {
-        return false;
-    }
-    let Some(table) = slots(region) else {
-        return false;
-    };
-    let hash = name_hash(name);
-    let mut index = (hash as usize) % table.len();
-    let mut step = 0;
-    let mut hit = false;
-    while step < PROBE_MAX && step < table.len() {
-        let slot = table[index];
-        if slot == 0 {
-            break;
-        }
-        if slot == hash {
-            hit = true;
-            break;
-        }
-        index = (index + 1) % table.len();
-        step += 1;
-    }
-    fail_open(before, generation(region), hit)
-}
-
-pub fn used_bytes(region: &[u8]) -> usize {
-    count(region) as usize * 8
-}
-
-pub fn region_size(region: &[u8]) -> usize {
-    region.len()
-}
-
 fn read_tlv(input: &[u8]) -> Option<(u8, usize, usize)> {
     if input.len() < 2 {
         return None;
@@ -944,14 +653,6 @@ fn push_u64(out: &mut String, mut value: u64) {
 mod tests {
     use super::*;
 
-    fn aligned(bytes: usize) -> (Vec<u8>, usize) {
-        let mut buf = std::vec![0u8; bytes + 16];
-        let addr = buf.as_mut_ptr() as usize;
-        let aligned = (addr + 7) & !7;
-        let offset = aligned - addr;
-        (buf, offset)
-    }
-
     #[test]
     fn parses_hosts_and_plain_domains() {
         let text = "\
@@ -1103,41 +804,6 @@ not a domain line
     }
 
     #[test]
-    fn unpublish_active_drops_the_live_half_only() {
-        let half = HEADER + 64;
-        let bytes = PAIR_HEAD + half * 2;
-        let (mut buf, offset) = aligned(bytes);
-        let region = &mut buf[offset..offset + bytes];
-        region.fill(0);
-        let inactive = pair_inactive(region);
-        {
-            let half = pair_half_mut(region, inactive).unwrap();
-            assert!(begin(half));
-            assert!(insert(half, name_hash("ads.example")));
-            commit(half);
-        }
-        pair_set_active(region, inactive);
-        assert!(pair_lookup(region, "ads.example"));
-        assert_eq!(pair_count(region), 1);
-        let other = pair_inactive(region);
-        let other_gen = {
-            let half = pair_half_mut(region, other).unwrap();
-            assert!(begin(half));
-            assert!(insert(half, name_hash("other.example")));
-            commit(half);
-            generation(half)
-        };
-        unpublish_active(region);
-        assert!(!pair_lookup(region, "ads.example"));
-        assert_eq!(pair_count(region), 0);
-        {
-            let half = pair_half_mut(region, other).unwrap();
-            assert_eq!(generation(half), other_gen);
-            assert!(lookup(half, "other.example"));
-        }
-    }
-
-    #[test]
     fn a_short_body_is_not_a_complete_download() {
         assert_eq!(
             content_length(b"HTTP/1.1 200 OK\r\nContent-Length: 2505650\r\n\r\n"),
@@ -1274,122 +940,6 @@ plain.example
         let issuer = cert_name(yr, false).expect("issuer");
         assert_eq!(subject, issuer);
         assert!(subject.windows(7).any(|window| window == b"Root YR"));
-    }
-
-    #[test]
-    fn a_rebuild_does_not_hide_the_published_half() {
-        let half = HEADER + 64;
-        let bytes = PAIR_HEAD + half * 2;
-        let (mut buf, offset) = aligned(bytes);
-        let region = &mut buf[offset..offset + bytes];
-        region.fill(0);
-        let inactive = pair_inactive(region);
-        {
-            let half = pair_half_mut(region, inactive).unwrap();
-            assert!(open_rebuild(half));
-            assert!(scrub(half, 0, usize::MAX).is_some());
-            assert!(insert(half, name_hash("ads.example")));
-            commit(half);
-        }
-        pair_set_active(region, inactive);
-        assert!(pair_lookup(region, "ads.example"));
-        assert_eq!(pair_count(region), 1);
-        let other = pair_inactive(region);
-        {
-            let half = pair_half_mut(region, other).unwrap();
-            assert!(open_rebuild(half));
-        }
-        let mut at = 0;
-        loop {
-            let (next, len) = {
-                let half = pair_half_mut(region, other).unwrap();
-                scrub(half, at, 3).unwrap()
-            };
-            assert!(
-                pair_lookup(region, "ads.example"),
-                "live half stays published"
-            );
-            if next >= len {
-                break;
-            }
-            at = next;
-        }
-        {
-            let half = pair_half_mut(region, other).unwrap();
-            assert!(insert(half, name_hash("other.example")));
-        }
-        assert!(pair_lookup(region, "ads.example"));
-        assert!(!pair_lookup(region, "other.example"));
-        {
-            let half = pair_half_mut(region, other).unwrap();
-            commit(half);
-        }
-        pair_set_active(region, other);
-        assert!(pair_lookup(region, "other.example"));
-        assert!(!pair_lookup(region, "ads.example"));
-        assert_eq!(pair_count(region), 1);
-    }
-
-    #[test]
-    fn scrub_in_slices_matches_a_full_begin() {
-        let (mut buf, offset) = aligned(HEADER + 64);
-        let region = &mut buf[offset..offset + HEADER + 64];
-        region.fill(0x5a);
-        assert!(open_rebuild(region));
-        assert_eq!(generation(region) % 2, 1);
-        let mut at = 0;
-        let mut steps = 0;
-        loop {
-            let (next, len) = scrub(region, at, 3).unwrap();
-            steps += 1;
-            if next >= len {
-                break;
-            }
-            at = next;
-            assert!(steps < 8);
-        }
-        let slots =
-            unsafe { core::slice::from_raw_parts(region[HEADER..].as_ptr() as *const u64, 8) };
-        assert!(slots.iter().all(|slot| *slot == 0));
-        assert!(insert(region, name_hash("ads.example")));
-        assert!(!lookup(region, "ads.example"));
-        commit(region);
-        assert!(lookup(region, "ads.example"));
-    }
-
-    #[test]
-    fn lookup_fails_open_until_a_stable_publish() {
-        let (mut buf, offset) = aligned(4096 + HEADER);
-        let region = &mut buf[offset..offset + 4096 + HEADER];
-        assert!(!lookup(region, "ads.example"));
-        assert!(begin(region));
-        assert!(insert(region, name_hash("ads.example")));
-        assert!(!lookup(region, "ads.example"), "odd generation is loading");
-        assert!(!fail_open(0, 0, true), "unpublished");
-        assert!(!fail_open(1, 1, true), "writing");
-        assert!(!fail_open(2, 4, true), "generation moved");
-        commit(region);
-        assert!(lookup(region, "ads.example"));
-        assert!(!lookup(region, "other.example"));
-        assert_eq!(count(region), 1);
-    }
-
-    #[test]
-    fn insert_stops_at_half_load() {
-        let (mut buf, offset) = aligned(HEADER + 64);
-        let region = &mut buf[offset..offset + HEADER + 64];
-        assert!(begin(region));
-        let mut added = 0;
-        let mut n = 0;
-        while n < 20 {
-            let name = format!("n{n}.example");
-            if insert(region, name_hash(&name)) {
-                added += 1;
-            }
-            n += 1;
-        }
-        assert_eq!(added, 4);
-        assert_eq!(count(region), 4);
     }
 
     #[test]
