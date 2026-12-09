@@ -335,6 +335,10 @@ fn poll_device_inner(state: &mut NetworkState) {
             crate::config_manager::note_lease(fallback_ip);
             DHCP_PHASE.store(3, Ordering::Relaxed);
             DHCP_IP.store(u32::from_be_bytes(fallback_ip), Ordering::Relaxed);
+            // The console line is written here, before the log task prints
+            // the same address. The two writers share the UART, and a
+            // concurrent copy splits the octets the boot log is parsed for.
+            console_line_ip("[INFO ] DHCP timeout, using static", fallback_ip);
             log::info!(
                 "DHCP timeout, using static {}.{}.{}.{}",
                 fallback_ip[0],
@@ -342,7 +346,6 @@ fn poll_device_inner(state: &mut NetworkState) {
                 fallback_ip[2],
                 fallback_ip[3]
             );
-            console_line_ip("[WARN] DHCP timeout, static", fallback_ip);
         }
     }
     if let Some(dhcp) = state.dhcp.as_mut() {
