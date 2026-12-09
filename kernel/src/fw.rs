@@ -580,7 +580,7 @@ fn commit_verified(kind: u8, names: &Names) -> i64 {
         }
     }
     *JOB.lock() = None;
-    if image && io(|| write_kstat(total, &expect)).is_err() {
+    if image && io(|| write_stat("KSTAT.TXT", total, &expect)).is_err() {
         io(|| {
             let _ = crate::fs::delete_file(names.dest);
         });
@@ -604,7 +604,7 @@ fn staged_match(names: &Names, expect: Option<[u8; 32]>) -> bool {
         return false;
     }
     if names.dest == kernel_names().dest {
-        let Some((klen, sha)) = io(read_kstat) else {
+        let Some((klen, sha)) = io(|| read_stat("KSTAT.TXT")) else {
             return false;
         };
         if klen != len {
@@ -671,7 +671,7 @@ fn fill_status(out: &mut [u8]) {
     put_u32(out, 16, u32::from(HW_TRY.load(Ordering::Relaxed)));
     put_u32(out, 20, u32::from(temp));
     if staged {
-        if let Some((len, sha)) = read_kstat() {
+        if let Some((len, sha)) = read_stat("KSTAT.TXT") {
             if len == bytes {
                 out[24..56].copy_from_slice(&sha);
                 out[104] = 1;
@@ -770,7 +770,7 @@ fn hash_out(kind: u64, ptr: u64) -> i64 {
         return -4;
     };
     if kind == KIND_KERNEL || kind == KIND_LIVE {
-        if let Some((len, sha)) = read_kstat() {
+        if let Some((len, sha)) = read_stat("KSTAT.TXT") {
             if crate::fs::file_len(name).ok() == Some(len) {
                 return if copy_out(ptr, &sha) { len as i64 } else { -2 };
             }
@@ -936,7 +936,7 @@ fn tryboot_ready() -> bool {
     if len < 4096 {
         return false;
     }
-    let Some((klen, _)) = read_kstat() else {
+    let Some((klen, _)) = read_stat("KSTAT.TXT") else {
         return false;
     };
     if klen != len {
@@ -959,32 +959,6 @@ fn points_at(text: &str, kernel: &str) -> bool {
         }
     }
     false
-}
-
-fn write_kstat(len: u32, sha: &[u8; 32]) -> Result<(), ()> {
-    let mut line = [0u8; 74];
-    fwupd::hex_encode(&len.to_be_bytes(), &mut line[..8]).ok_or(())?;
-    line[8] = b' ';
-    fwupd::hex_encode(sha, &mut line[9..73]).ok_or(())?;
-    line[73] = b'\n';
-    crate::fs::write_named("KSTAT.TXT", &line, false).map_err(|_| ())
-}
-
-fn read_kstat() -> Option<(u32, [u8; 32])> {
-    let mut buf = [0u8; 80];
-    let n = crate::fs::read_at("KSTAT.TXT", 0, &mut buf).ok()?;
-    if n < 73 || buf[8] != b' ' {
-        return None;
-    }
-    let mut lenb = [0u8; 4];
-    let mut sha = [0u8; 32];
-    if fwupd::hex_decode(&buf[..8], &mut lenb)? != 4 {
-        return None;
-    }
-    if fwupd::hex_decode(&buf[9..73], &mut sha)? != 32 {
-        return None;
-    }
-    Some((u32::from_be_bytes(lenb), sha))
 }
 
 fn upload_kind(kind: u64) -> Option<u8> {
@@ -1210,17 +1184,15 @@ pub fn booted_name() -> &'static str {
 pub fn dtb_bytes() -> Option<&'static [u8]> {
     let pa = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(BOOT_DTB)) };
     dtb_slice(pa).or_else(|| {
-        if cfg!(feature = "board-pi4") {
-            const PROBE: u64 = 0x80000 + 0x800000;
-            if pa != PROBE {
-                return dtb_slice(PROBE);
-            }
+        const PROBE: u64 = 0x80000 + 0x800000;
+        if pa != PROBE {
+            dtb_slice(PROBE)
+        } else {
+            None
         }
-        None
     })
 }
 
-#[cfg(feature = "board-pi4")]
 fn dtb_slice(pa: u64) -> Option<&'static [u8]> {
     if pa == 0 || pa & 3 != 0 {
         return None;
@@ -1269,25 +1241,7 @@ fn dtb_tryboot() -> Option<bool> {
 }
 
 fn parse_dtb_at(pa: u64) -> Option<bool> {
-    if pa == 0 || pa & 3 != 0 {
-        return None;
-    }
-    let ram0 = crate::board::RAM_START;
-    let ram1 = crate::board::RAM_END;
-    if pa < ram0 || pa.saturating_add(40) > ram1 {
-        return None;
-    }
-    let ptr = crate::addr::phys_to_virt(pa) as *const u8;
-    let hdr = unsafe { core::slice::from_raw_parts(ptr, 40) };
-    if hdr[0..4] != [0xd0, 0x0d, 0xfe, 0xed] {
-        return None;
-    }
-    let total = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64;
-    if total < 40 || total > 256 * 1024 || pa.saturating_add(total) > ram1 {
-        return None;
-    }
-    let blob = unsafe { core::slice::from_raw_parts(ptr, total as usize) };
-    fwupd::bootloader_tryboot(blob)
+    fwupd::bootloader_tryboot(dtb_slice(pa)?)
 }
 
 fn magic_at(pa: u64) -> Option<u32> {
@@ -1674,7 +1628,7 @@ fn finish_copy(job: CopyJob) {
             });
         }
         OP_INSTALL => {
-            let _ = io(|| write_kstat(job.total, &job.expect));
+            let _ = io(|| write_stat("KSTAT.TXT", job.total, &job.expect));
             io(|| {
                 let _ = install_safe_tryboot();
                 let _ = crate::fs::delete_file(kernel_names().dest);
@@ -1684,7 +1638,7 @@ fn finish_copy(job: CopyJob) {
             note("promoted");
         }
         OP_ROLLBACK => {
-            let _ = io(|| write_kstat(job.total, &job.expect));
+            let _ = io(|| write_stat("KSTAT.TXT", job.total, &job.expect));
             *COPY.lock() = None;
             publish(PH_IDLE, job.total, job.total);
             note("rolled back");

@@ -137,9 +137,6 @@ pub fn init(config: &crate::config_manager::NetworkConfig) -> Result<(), Network
             console_line("[OK] DHCP waiting for a lease");
             DHCP_PHASE.store(1, Ordering::Relaxed);
             DHCP_IP.store(0, Ordering::Relaxed);
-            // smoltcp waits 10 s between DISCOVER retries. The kernel used
-            // to give up at 3 s, so the wire saw one frame and then the
-            // static address. One second here, four seconds below.
             let mut dhcp = dhcpv4::Socket::new();
             dhcp.set_parameter_request_list(DHCP_PARAMS);
             let mut retry = dhcpv4::RetryConfig::default();
@@ -638,12 +635,6 @@ pub fn refresh_banner() {
         let snap = crate::panel::gather();
         let model = version::panel::layout(&snap);
         crate::fb_con::paint_panel(&model);
-    }
-    #[cfg(not(feature = "board-pi4"))]
-    {
-        push(&mut buf, &mut n, "\n");
-        n += crate::board::write_nic_diag(&mut buf[n..]);
-        let _ = n;
     }
 }
 

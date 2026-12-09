@@ -140,18 +140,10 @@ static LAST_FRAME_MS: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "board-pi4")]
 const ACTIVE_POLL_MS: u64 = 10;
 /// How long after the last frame the short backup stays in force. One
-/// empty poll is not an idle link: at 50 qps the gap is 20 ms. Treating
-/// that gap as quiet slept 200 ms, which was the 187 ms median in the
-/// first window of the PR59 stress run, and the ring then fell behind.
+/// empty poll is not an idle link: at 50 qps the gap is 20 ms.
 #[cfg(feature = "board-pi4")]
 const IDLE_HOLD_MS: u64 = 100;
-/// Nothing has moved for `IDLE_HOLD_MS`. Sleeping a full timer tick was
-/// most of the idle CPU: each poll cost about as much as the 10 ms cap,
-/// so `net_busy_ms` tracked wall clock. 200 ms still bounds a missed RX
-/// IRQ on a link that is actually idle, well inside the 2 s gratuitous
-/// ARP, and the owner spends that wait in `wfi`. It is not a substitute
-/// for the RX line: with that line left masked, an idle ping waits out
-/// this whole interval.
+/// A masked GENET summary waits out this whole interval.
 #[cfg(feature = "board-pi4")]
 const QUIET_POLL_MS: u64 = 200;
 /// Millisecond when the current `drive` entered the stack. Zero when the
@@ -496,9 +488,7 @@ fn zero_delay_deadline(now: u64, quiet: bool) -> u64 {
     now
 }
 
-/// Pi 4: no frame has moved for `IDLE_HOLD_MS`. A single empty poll used
-/// to take the long sleep immediately, so a steady query stream waited
-/// out `QUIET_POLL_MS` whenever the RX line did not wake the owner.
+/// No frame has moved for `IDLE_HOLD_MS`.
 #[cfg(feature = "board-pi4")]
 fn frames_quiet(now: u64) -> bool {
     let (rx, tx) = crate::board::packet_counts();
@@ -546,16 +536,6 @@ fn arm_deadline(state: &mut super::NetworkState) {
             deadline = at;
         }
     }
-    // Pi 4 used to clip every sleep to 10 ms so a missed RX IRQ could not
-    // wait out the 2 s gratuitous ARP. The line wakes the owner now, and
-    // that clip made `drive` run on every timer tick. A quiet poll was
-    // most of the tick, so `net_busy_ms` tracked wall clock while
-    // `net_idle_ms` only counted the sliver inside `wfi`.
-    //
-    // Recent traffic keeps the short backup. A real idle streak uses
-    // 200 ms. `deadline == now` is the one immediate retry and is left
-    // alone unless the receive ring still holds a frame: sleeping then
-    // is how the ring overruns when the GENET line does not wake us.
     // A past announce (ARP_NEXT still 0) is not left in the past; storing
     // it would make `work_pending` true on every return.
     #[cfg(feature = "board-pi4")]

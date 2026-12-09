@@ -35,7 +35,6 @@ mod gic;
 mod hdmi_apply;
 #[cfg(feature = "board-pi4")]
 mod hdmi_hw;
-mod http;
 mod interrupts;
 mod log_text;
 mod logger;
@@ -242,7 +241,6 @@ pub extern "C" fn kernel_main(entry_el: u64) -> ! {
         uart_write("[OK] DNS server initialized\r\n");
 
         uart_write("[8] Initializing HTTP server...\r\n");
-        http::init(&config.http);
         uart_write("[OK] HTTP server initialized\r\n");
     } else {
         uart_write("[7] Skipping DNS, HTTP, and telnet without a NIC\r\n");
