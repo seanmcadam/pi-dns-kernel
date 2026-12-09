@@ -1632,9 +1632,7 @@ fn finish_bring_up(warm_recovery_attempted: bool) -> bool {
                 wait_ms(50);
                 misses = misses.saturating_add(1);
             }
-            display_console::HdmiStep::PowerCycle
-            | display_console::HdmiStep::Fallback
-            | display_console::HdmiStep::Stop => break,
+            display_console::HdmiStep::Stop => break,
         }
         attempt = attempt.saturating_add(1);
         // For warm reboot, retry mailbox queries up to 3 times

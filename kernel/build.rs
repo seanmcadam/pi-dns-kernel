@@ -64,15 +64,8 @@ fn main() {
     build_ntp(&out_dir, &manifest_dir);
     let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
     let rfb = out_dir.join("librfb.rlib");
-    let edid = out_dir.join("libedid.rlib");
     let console = out_dir.join("libdisplay_console.rlib");
     compile_rlib(&rustc, &manifest_dir.join("../rfb/src/lib.rs"), "rfb", &rfb);
-    compile_rlib(
-        &rustc,
-        &manifest_dir.join("../edid/src/lib.rs"),
-        "edid",
-        &edid,
-    );
     compile_rlib(
         &rustc,
         &manifest_dir.join("../display-console/src/lib.rs"),
@@ -81,7 +74,7 @@ fn main() {
     );
     build_vnc(&out_dir, &manifest_dir, &rustc, &rfb, &console);
     if env::var("CARGO_FEATURE_BOARD_PI4").is_ok() || env::var("CARGO_FEATURE_BOARD_PI5").is_ok() {
-        build_hdmi(&out_dir, &manifest_dir, &rustc, &edid, &console);
+        build_hdmi(&out_dir, &manifest_dir, &rustc, &console);
     }
 }
 
@@ -370,7 +363,7 @@ fn build_vnc(out_dir: &Path, manifest_dir: &Path, rustc: &str, rfb: &Path, conso
     );
 }
 
-fn build_hdmi(out_dir: &Path, manifest_dir: &Path, rustc: &str, edid: &Path, console: &Path) {
+fn build_hdmi(out_dir: &Path, manifest_dir: &Path, rustc: &str, console: &Path) {
     let dir = if env::var("CARGO_FEATURE_BOARD_PI5").is_ok() {
         manifest_dir.join("../hdmi-el0/pi5")
     } else {
@@ -386,10 +379,6 @@ fn build_hdmi(out_dir: &Path, manifest_dir: &Path, rustc: &str, edid: &Path, con
     );
     println!(
         "cargo:rerun-if-changed={}",
-        manifest_dir.join("../edid/src/lib.rs").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
         manifest_dir.join("../display-console/src/lib.rs").display()
     );
     let (panic_rt, minfmt) = compile_panic_rt(out_dir, manifest_dir, rustc);
@@ -400,7 +389,6 @@ fn build_hdmi(out_dir: &Path, manifest_dir: &Path, rustc: &str, edid: &Path, con
         &manifest_dir.join("../user-common/link.ld"),
         "hdmi",
         &[
-            format!("edid={}", edid.display()),
             format!("display_console={}", console.display()),
             format!("panic_rt={}", panic_rt.display()),
             format!("minfmt={}", minfmt.display()),

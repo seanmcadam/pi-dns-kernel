@@ -48,6 +48,7 @@ use hdmi_decision::{
     HpdTrack, WarmAfter, WarmPath, FW_POWER_SETTLE_MS, HPD_COLD_POLL_MS, HPD_COLD_WAIT_MS,
     REPROBE_LINES,
 };
+use hdmi_native::hdmi_native_plan::{bvb_rate, hsm_rate, HSM_MIN_HZ};
 
 pub use hdmi_decision::{
     fb_size_from_phys, release_buffer, FbSize, ReprobeView, FW_HDMI0, FW_HDMI1,
@@ -1438,14 +1439,14 @@ fn enable_clocks(tmds_hz: u64) -> u8 {
     let hsm_now = clock_rate(crate::fb_con::CLOCK_HSM);
     // clk-raspberrypi.c sets M2MC min_rate to HSM_MIN when the firmware
     // left the rate at 0, so register access does not stall.
-    if hsm_now == 0 && !set_rate(crate::fb_con::CLOCK_HSM, hdmi_phy::HSM_MIN_HZ as u32) {
+    if hsm_now == 0 && !set_rate(crate::fb_con::CLOCK_HSM, HSM_MIN_HZ as u32) {
         return 1;
     }
     if clock_rate(crate::fb_con::CLOCK_HSM) == 0 {
         return 1;
     }
     // pre_crtc_configure: clk_set_min_rate(hsm, max(HSM_MIN, tmds/100*101)).
-    let hsm = hdmi_phy::hsm_rate_hz(tmds_hz);
+    let hsm = hsm_rate(tmds_hz);
     if hsm > u64::from(u32::MAX) || !set_rate(crate::fb_con::CLOCK_HSM, hsm as u32) {
         return 1;
     }
@@ -1457,7 +1458,7 @@ fn enable_clocks(tmds_hz: u64) -> u8 {
         return 1;
     }
     // clk_set_min_rate(pixel_bvb) then clk_prepare_enable, id 14.
-    let bvb = hdmi_phy::bvb_rate_hz(tmds_hz);
+    let bvb = bvb_rate(tmds_hz);
     if bvb > u64::from(u32::MAX) || !set_rate(crate::fb_con::CLOCK_PIXEL_BVB, bvb as u32) {
         return 1;
     }
