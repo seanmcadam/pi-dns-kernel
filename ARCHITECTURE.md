@@ -116,7 +116,7 @@ Syscall numbers are in `x8`, arguments in `x0`–`x5`, and the result in `x0`. A
 | 81 | `log_file`. Read-only `LOG.TXT` and `LOG1.TXT` through `LOG16.TXT`. Op 0 lists, 1 reads, 2 returns the length |
 | 82 | `http_hold`. HTTP task. Op 1 holds a finished close, op 0 releases it, op 2 reads the hold |
 | 83 | `panel`. Op 0 copies the snapshot. Op 1 is the DNS task publishing the query book |
-| 84 | `random`. DNS task only. 1..=32 bytes. Any other task gets `-4` |
+| 84 | `random`. DNS and block tasks. 1..=32 bytes. Any other task gets `-4` and the generator is not read |
 | 85 | `ntp`. Op 0 copies the view. Op 1 installs one sample, NTP task only. Op 2 holds that task until `time_ms` reaches the deadline |
 
 `log_publish` is the log task only. It copies one line into a kernel ring and returns. `thread_create` checks that `entry` is a 4-byte-aligned address in the user code window and that the top 256 bytes of `stack` are writable and 16-byte aligned.
@@ -308,7 +308,7 @@ A 15 second watchdog is armed at the start of `kernel_main`, after one bounded f
 
 ## Version, build, and tests
 
-The version is `0.5.<n>` (this tree is `0.5.10`). Major stays 0 and minor stays 5. The patch starts at 0 and increases by one for each later pull request. The only literal is `release!()` in `version/src/lib.rs`. The boot banner, the telnet preface, `/status`, the firmware page, and `.bootid` all read it. Bump that literal, and the copies in `scripts/test-integration.sh`, when opening a pull request.
+The version is `0.5.<n>` (this tree is `0.5.11`). Major stays 0 and minor stays 5. The patch starts at 0 and increases by one for each later pull request. The only literal is `release!()` in `version/src/lib.rs`. The boot banner, the telnet preface, `/status`, the firmware page, and `.bootid` all read it. Bump that literal, and the copies in `scripts/test-integration.sh`, when opening a pull request.
 
 Host tests are `RUSTFLAGS="-D warnings" cargo test --lib`. That does not compile the kernel binary. `cargo test --bin kernel8` is not a supported check. Release checks are `cargo check --release --target aarch64-unknown-none` three ways: virt with default features, Pi 4 with `board-pi4,dhcp-default`, and Pi 5 with `board-pi5`. `RUSTFLAGS="-D warnings"` replaces the flags in `.cargo/config.toml`, so the check has to pass with that variable set.
 

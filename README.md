@@ -2,7 +2,7 @@
 
 A purpose-built, bare-metal kernel written in Rust (no Linux, `no_std`) for the Raspberry Pi 4 (BCM2711, AArch64) that implements a complete DNS server appliance.
 
-**Version**: `0.5.<n>`, defined once in `version/src/lib.rs` (this tree is `0.5.10`). Major stays 0 and minor stays 5. The patch starts at 0 and increases by one for each later pull request. Bump the `release!()` literal when opening a pull request. The boot banner, the telnet log, `/status`, and the firmware page print the same string.
+**Version**: `0.5.<n>`, defined once in `version/src/lib.rs` (this tree is `0.5.11`). Major stays 0 and minor stays 5. The patch starts at 0 and increases by one for each later pull request. Bump the `release!()` literal when opening a pull request. The boot banner, the telnet log, `/status`, and the firmware page print the same string.
 
 **Current Status**: QEMU virt image serves local DNS, forwards other names, answers HTTP, can take a DHCP lease, and stores records on a FAT32 virtio-blk disk. The DNS resolver runs at EL0. The kernel is linked in the upper half. Board code lives in `kernel/src/board/{virt,pi4,pi5}` and is selected with a Cargo feature (`board-virt` is the default). A separate Pi 4 image is linked at `0xFFFF000000080000` and the firmware still loads that raw file at physical `0x80000`. That image has not been tested on hardware. QEMU 9.0 or newer can boot it on `-M raspi4b` (UART, MMU, four cores, SD). That machine has no GENET. A Pi 5 image is linked at `0xFFFF000000200000` and named `kernel_2712.img`. QEMU has no Pi 5 machine, and that image has not been run on hardware. Its RP1 Ethernet is not driven.
 
@@ -151,7 +151,7 @@ The user program puts the number in `x8`, arguments in `x0`–`x5`, and reads th
 | 81 | `log_file(op, ...)` | read-only `LOG.TXT` and `LOG1.TXT` through `LOG16.TXT`. Op 0 lists, 1 reads, 2 returns the length |
 | 82 | `http_hold(op)` | HTTP task. Op 1 holds a finished close, op 0 releases it, op 2 reads the hold |
 | 83 | `panel(op, ptr, len)` | op 0 copies the snapshot. Op 1 is the DNS task publishing the query book |
-| 84 | `random(ptr, cap)` | DNS task. `n` bytes, `cap` is 1..=32. Any other task gets `-4` |
+| 84 | `random(ptr, cap)` | DNS and block tasks. `n` bytes, `cap` is 1..=32. Any other task gets `-4` and the generator is not read |
 | 85 | `ntp(op, ptr, len)` | op 0 copies the NTP view. Op 1 installs one sample, NTP task only. Op 2 is `ntp(2, deadline_ms)` and holds that task until `time_ms` reaches the deadline |
 | other | | `-1` |
 

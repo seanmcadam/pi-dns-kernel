@@ -170,11 +170,11 @@ const HTTP_HOLD: u64 = 82;
 /// 83 panel(op, ptr, len). Op 0 copies the gathered snapshot (`SNAP_LEN`
 /// bytes). Op 1 is the DNS task publishing the query book.
 const PANEL: u64 = 83;
-/// 84 random(ptr, cap) -> n. DNS task only. Fills 1..=32 bytes. Any other
-/// task gets -4 and the generator is not read, so it cannot drain the
-/// block or observe the stream the DNS ids and the CSRF token use.
+/// 84 random(ptr, cap) -> n. DNS task and the block task. Fills 1..=32
+/// bytes. Any other task gets -4 and the generator is not read, so it
+/// cannot drain the device or observe the stream the DNS ids, the CSRF
+/// token, and the block-list handshake use.
 const RANDOM: u64 = 84;
-const RANDOM_MAX: u64 = 32;
 /// 85 ntp(op, ptr, len). Op 0 reads the view. Op 1 sets the clock, NTP task only.
 const NTP_CALL: u64 = 85;
 
@@ -2358,21 +2358,23 @@ fn block_config_write(ptr: u64, len: u64, err: u64, err_cap: u64) -> i64 {
     }
 }
 
+const _: () = assert!(crate::task::DNS_SLOT == blocklist::random::DNS_SLOT);
+const _: () = assert!(crate::task::BLOCK_SLOT == blocklist::random::BLOCK_SLOT);
+
 fn random_bytes(ptr: u64, cap: u64) -> i64 {
-    if slot() != crate::task::DNS_SLOT {
-        return EINVAL;
+    let mut raw = [0u8; blocklist::random::RANDOM_CAP];
+    let rc = blocklist::random::read(
+        slot(),
+        cap,
+        |n| crate::mmu::user_write_ok(ptr, n as u64),
+        &mut raw,
+        crate::rng::fill,
+    );
+    if rc < 0 {
+        return rc;
     }
-    if cap == 0 || cap > RANDOM_MAX {
-        return EINVAL;
-    }
-    if !crate::mmu::user_write_ok(ptr, cap) {
-        return EFAULT;
-    }
-    let mut raw = [0u8; RANDOM_MAX as usize];
-    let n = cap as usize;
-    crate::rng::fill(&mut raw[..n]);
-    if write_user(ptr, &raw[..n]) {
-        cap as i64
+    if write_user(ptr, &raw[..rc as usize]) {
+        rc
     } else {
         EFAULT
     }
