@@ -1,7 +1,9 @@
 //! Redirect targets and chunked bodies for one list download.
 //!
-//! The downloader follows a short chain of redirects, including a different
-//! host, and refuses to leave HTTPS. HTTP/1.1 servers may send the list as
+//! The downloader follows a short chain of redirects and refuses to leave
+//! HTTPS. This module resolves the next URL. [`crate::redirect`] then
+//! decides whether a different host may be connected, using the address
+//! that connection would use. HTTP/1.1 servers may send the list as
 //! chunked data with no Content-Length. Decoding happens here so the same
 //! rules can be checked on the host.
 

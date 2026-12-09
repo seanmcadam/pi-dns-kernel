@@ -182,8 +182,22 @@ pub fn call(op: u64, args: [u64; 5]) -> i64 {
         14 => clear_rows(args[0]),
         15 => file_len(args[0], args[1]),
         16 => i64::from(crate::block_db::boot_loaded()),
+        // Address and mask, 4 bytes each, network order. The downloader
+        // refuses a cross-host redirect into that subnet.
+        18 => write_iface(args[0], args[1]),
         _ => -22,
     }
+}
+
+fn write_iface(ptr: u64, cap: u64) -> i64 {
+    if cap < 8 {
+        return -22;
+    }
+    let (ip, mask) = crate::net::iface_net();
+    let mut raw = [0u8; 8];
+    raw[..4].copy_from_slice(&ip);
+    raw[4..].copy_from_slice(&mask);
+    copy_out(ptr, cap, &raw)
 }
 
 fn clear_rows(from: u64) -> i64 {

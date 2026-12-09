@@ -2,7 +2,7 @@
 
 A purpose-built, bare-metal kernel written in Rust (no Linux, `no_std`) for the Raspberry Pi 4 (BCM2711, AArch64) that implements a complete DNS server appliance.
 
-**Version**: `0.5.<n>`, defined once in `version/src/lib.rs` (this tree is `0.5.11`). Major stays 0 and minor stays 5. The patch starts at 0 and increases by one for each later pull request. Bump the `release!()` literal when opening a pull request. The boot banner, the telnet log, `/status`, and the firmware page print the same string.
+**Version**: `0.5.<n>`, defined once in `version/src/lib.rs` (this tree is `0.5.12`). Major stays 0 and minor stays 5. The patch starts at 0 and increases by one for each later pull request. Bump the `release!()` literal when opening a pull request. The boot banner, the telnet log, `/status`, and the firmware page print the same string.
 
 **Current Status**: QEMU virt image serves local DNS, forwards other names, answers HTTP, can take a DHCP lease, and stores records on a FAT32 virtio-blk disk. The DNS resolver runs at EL0. The kernel is linked in the upper half. Board code lives in `kernel/src/board/{virt,pi4,pi5}` and is selected with a Cargo feature (`board-virt` is the default). A separate Pi 4 image is linked at `0xFFFF000000080000` and the firmware still loads that raw file at physical `0x80000`. That image has not been tested on hardware. QEMU 9.0 or newer can boot it on `-M raspi4b` (UART, MMU, four cores, SD). That machine has no GENET. A Pi 5 image is linked at `0xFFFF000000200000` and named `kernel_2712.img`. QEMU has no Pi 5 machine, and that image has not been run on hardware. Its RP1 Ethernet is not driven.
 
@@ -49,6 +49,7 @@ A purpose-built, bare-metal kernel written in Rust (no Linux, `no_std`) for the 
 - DHCP client with a configurable static fallback
 - virtio-blk FAT32 volume for `CONFIG.JSN` and `LOG.JSN`. A leftover `CONFIG.TXT` is migrated once. `LOG.TXT` rotates to `LOG1.TXT` through `LOG16.TXT`
 - Web dashboard to add and remove records
+- Block-list downloads follow at most five redirects. A configured URL, including plain HTTP on the LAN, is fetched as written. A redirect that stays on the same host is followed. A redirect that changes host is refused when the address that would be connected is loopback, unspecified, link-local, multicast, or the `240.0.0.0/4` range, the Pi's own address, inside the Pi's LAN (DHCP lease or static address and mask), or inside a subnet formed by applying that mask to a configured or DHCP-supplied DNS resolver. A refusal keeps the cached list, sets a short status error, and logs one line with no query string
 
 ### Exceptions and MMU
 - EL1 vector table installed from `boot.s` before Rust runs. Synchronous exceptions, SError, and unexpected IRQs from EL1 print ESR/ELR/FAR/SPSR plus the general registers, then halt. The current-EL IRQ vector saves and restores general and SIMD registers, acknowledges the GICv2, and returns. Lower-EL AArch64 sync and IRQ save the user task and can return to it or to the kernel.

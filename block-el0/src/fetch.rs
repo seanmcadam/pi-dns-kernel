@@ -1,14 +1,16 @@
 //! HTTPS and HTTP downloads for block lists.
 //!
-//! One download follows up to five redirects, including a different host, and
-//! will not leave HTTPS for HTTP. The request is HTTP/1.1 so hosts that reject
-//! HTTP/1.0 still answer, and a chunked body is decoded. Certificate time
-//! checks run only when the caller passes a synced Unix time. Plain HTTP is
-//! accepted so a lab server and public hosts-format lists that are still
-//! published over HTTP can be used. HTTPS checks the chain against the
-//! baked-in roots, plus TESTCA.DER from the card when that file is present.
-//! The TLS client random and the ephemeral key are syscall 84. The
-//! millisecond counter is not a seed.
+//! One download follows up to five redirects and will not leave HTTPS for
+//! HTTP. A redirect that stays on the same host is followed. A redirect that
+//! changes host is refused when the address that would be connected is local
+//! to the Pi; the decision is [`blocklist::redirect`]. The request is
+//! HTTP/1.1 so hosts that reject HTTP/1.0 still answer, and a chunked body is
+//! decoded. Certificate time checks run only when the caller passes a synced
+//! Unix time. Plain HTTP is accepted so a lab server and public hosts-format
+//! lists that are still published over HTTP can be used. HTTPS checks the
+//! chain against the baked-in roots, plus TESTCA.DER from the card when that
+//! file is present. The TLS client random and the ephemeral key are syscall
+//! 84. The millisecond counter is not a seed.
 
 use alloc::boxed::Box;
 use alloc::vec;
@@ -681,18 +683,33 @@ pub fn download(
     url: &str,
     unix: i64,
     dns: &[[u8; 4]],
+    scope: blocklist::redirect::Scope,
     mut emit: impl FnMut(&[u8]) -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
     let mut current = alloc::string::String::from(url);
     let mut https_only = current.starts_with("https://");
     let mut followed = 0usize;
+    // Empty until the first redirect. The configured URL is not judged.
+    let mut from_host = alloc::string::String::new();
     loop {
-        let parsed = parse_url(&current)?;
-        https_only = https_only || parsed.https;
-        if parsed.https && unix <= 0 {
-            return Err("clock");
-        }
-        match fetch_one(&parsed, unix, dns, &mut emit)? {
+        // `parsed` borrows `current`. The block ends before a redirect
+        // replaces `current` or `from_host`.
+        let (outcome, host_now) = {
+            let parsed = parse_url(&current)?;
+            https_only = https_only || parsed.https;
+            if parsed.https && unix <= 0 {
+                return Err("clock");
+            }
+            let prior = if from_host.is_empty() {
+                None
+            } else {
+                Some(from_host.as_str())
+            };
+            let host_now = alloc::string::String::from(parsed.host);
+            let outcome = fetch_one(&parsed, unix, dns, scope, prior, &mut emit)?;
+            (outcome, host_now)
+        };
+        match outcome {
             Body::Done => return Ok(()),
             Body::Redirect(location) => {
                 if followed >= blocklist::http::REDIRECT_MAX {
@@ -700,6 +717,7 @@ pub fn download(
                 }
                 followed += 1;
                 current = blocklist::http::resolve_redirect(&current, &location, https_only)?;
+                from_host = host_now;
             }
         }
     }
@@ -709,9 +727,17 @@ fn fetch_one(
     parsed: &Url<'_>,
     unix: i64,
     dns: &[[u8; 4]],
+    scope: blocklist::redirect::Scope,
+    prior_host: Option<&str>,
     emit: &mut impl FnMut(&[u8]) -> Result<(), &'static str>,
 ) -> Result<Body, &'static str> {
     let ip = resolve(parsed.host, dns)?;
+    if let Some(prior) = prior_host {
+        // `ip` is the address `connect` uses, including a literal that never
+        // went through DNS. A same-host hop is not judged.
+        blocklist::redirect::permit(prior, parsed.host, ip, scope, dns)
+            .map_err(blocklist::redirect::Refuse::error)?;
+    }
     let fd = connect(ip, parsed.port)?;
     let deadline = time_ms().saturating_add(IDLE_MS);
     let mut sock = Sock { fd, deadline };
