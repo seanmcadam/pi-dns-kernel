@@ -7,6 +7,8 @@
 //! accepted so a lab server and public hosts-format lists that are still
 //! published over HTTP can be used. HTTPS checks the chain against the
 //! baked-in roots, plus TESTCA.DER from the card when that file is present.
+//! The TLS client random and the ephemeral key are syscall 84. The
+//! millisecond counter is not a seed.
 
 use alloc::boxed::Box;
 use alloc::vec;
@@ -23,7 +25,9 @@ use embedded_tls::SignatureScheme;
 use p256::ecdsa::{signature::SignerMut, DerSignature, SigningKey};
 use p256::SecretKey;
 
-use crate::syscall::{sys, BLOCK, TCP_CONNECT, TCP_RECV, TCP_SEND, TIME_MS, UDP_RECV, UDP_SEND, YIELD};
+use crate::syscall::{
+    sys, BLOCK, RANDOM, TCP_CONNECT, TCP_RECV, TCP_SEND, TIME_MS, UDP_RECV, UDP_SEND, YIELD,
+};
 
 const ISRG1: &[u8] = include_bytes!("../roots/isrgx1.der");
 const ISRG2: &[u8] = include_bytes!("../roots/isrgx2.der");
@@ -64,35 +68,47 @@ impl TlsClock for SysClock {
     }
 }
 
-struct Rng(u64);
+/// TLS client random and the P-256 ephemeral key. Each fill is syscall 84.
+struct Rng;
+
+fn kernel_draw(buf: &mut [u8]) -> usize {
+    let n = buf.len();
+    if n == 0 || n > blocklist::random::RANDOM_CAP {
+        return 0;
+    }
+    let rc = sys(RANDOM, buf.as_mut_ptr() as u64, n as u64, 0, 0, 0, 0);
+    if rc == n as i64 {
+        n
+    } else {
+        0
+    }
+}
 
 impl rand_core::RngCore for Rng {
     fn next_u32(&mut self) -> u32 {
-        self.next_u64() as u32
+        let mut raw = [0u8; 4];
+        self.fill_bytes(&mut raw);
+        u32::from_le_bytes(raw)
     }
 
     fn next_u64(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        if x == 0 {
-            x = 0x9e37_79b9_7f4a_7c15;
-        }
-        self.0 = x;
-        x
+        let mut raw = [0u8; 8];
+        self.fill_bytes(&mut raw);
+        u64::from_le_bytes(raw)
     }
 
     fn fill_bytes(&mut self, dest: &mut [u8]) {
-        for chunk in dest.chunks_mut(8) {
-            let next = self.next_u64().to_le_bytes();
-            chunk.copy_from_slice(&next[..chunk.len()]);
+        if self.try_fill_bytes(dest).is_err() {
+            panic!("rng");
         }
     }
 
     fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
-        self.fill_bytes(dest);
-        Ok(())
+        if blocklist::random::fill_tls(dest, kernel_draw) {
+            Ok(())
+        } else {
+            Err(rand_core::Error::from(core::num::NonZeroU32::MIN))
+        }
     }
 }
 
@@ -724,7 +740,7 @@ fn https_get(
     load_extra();
     let mut provider = Box::new(Provider {
         roots: Roots::new(),
-        rng: Rng(time_ms() ^ 0x51ed_2701_d4c1),
+        rng: Rng,
     });
     let mut read_buf = vec![0u8; 16640];
     let mut write_buf = vec![0u8; 4096];

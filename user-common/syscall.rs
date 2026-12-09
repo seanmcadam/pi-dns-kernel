@@ -90,8 +90,8 @@ pub const LOG_FILE: u64 = 81;
 pub const HTTP_HOLD: u64 = 82;
 /// 83 panel(op, ptr, len). Op 0 reads the snapshot. Op 1 publishes the query book.
 pub const PANEL: u64 = 83;
-/// 84 random(ptr, cap) -> n. DNS task only. `cap` is 1..=32. Any other task
-/// gets -4 and the generator is not read.
+/// 84 random(ptr, cap) -> n. DNS task and the block task. `cap` is 1..=32.
+/// Any other task gets -4 and the generator is not read.
 pub const RANDOM: u64 = 84;
 /// 85 ntp(op, ptr, len). Op 0 copies the 360-byte NTP view (servers, DHCP
 /// option 42, resolvers, clock). Any task. Op 1 installs one 66-byte sample.

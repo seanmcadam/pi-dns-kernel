@@ -1,4 +1,10 @@
-//! Entropy for the CSRF token and for DNS upstream transaction ids.
+//! Entropy for the CSRF token, DNS upstream transaction ids, and the
+//! block task's TLS client random and ephemeral key.
+//!
+//! Syscall 84 is how those two tasks read this generator. The DNS task
+//! draws upstream ids. The block task draws a fresh slice for each TLS
+//! fill, which is the client random and then the ephemeral key. Any other
+//! task is refused before [`fill`] runs.
 //!
 //! Pi 4 and Pi 5 both have a Broadcom RNG200 block, compatible
 //! `brcm,bcm2711-rng200`. The register sequence is the one Linux uses for

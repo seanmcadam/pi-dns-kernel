@@ -13,6 +13,7 @@ use alloc::vec::Vec;
 pub mod compact;
 pub mod fetch_log;
 pub mod http;
+pub mod random;
 
 pub const URL_MAX: usize = 8;
 /// Lists named in `BLOCK.JSN`. Status rows stay at [`URL_MAX`].
