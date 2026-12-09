@@ -721,10 +721,141 @@ fn note_lists(
     let _ = block(14, slot as u64, 0, 0, 0, 0);
 }
 
+/// The scheduled body. A download-now request calls this too, so the HTTP
+/// rules, the redirect check, the TLS draw, the cache, and the retry hold
+/// stay the one path. `true` means the list file was replaced.
+fn apply_refresh(
+    i: usize,
+    url: &str,
+    servers: &[[u8; 4]],
+    unix: i64,
+    scope: blocklist::redirect::Scope,
+    now: u64,
+    errors: &mut [&str; NLIST],
+    next: &mut [i64; NLIST],
+    hold: &mut [u64; NLIST],
+    stamp: &mut [i64; NLIST],
+    fresh: &mut [bool; NLIST],
+    seen: &mut [bool; NLIST],
+) -> bool {
+    let name = list_name(url);
+    match refresh_one(url, servers, unix, scope) {
+        Ok(()) => {
+            errors[i] = "";
+            next[i] = 0;
+            hold[i] = now.saturating_add(FETCH_RETRY_MS);
+            stamp[i] = file_mtime(&name);
+            fresh[i] = true;
+            seen[i] = true;
+            log_fetch(url, None);
+            true
+        }
+        Err(err) => {
+            errors[i] = err;
+            if unix > 0 {
+                next[i] = unix.saturating_add(FETCH_RETRY_SECS as i64);
+            }
+            hold[i] = now.saturating_add(FETCH_RETRY_MS);
+            if let Some(line) = blocklist::redirect::log_for(err) {
+                log(line);
+            } else {
+                log_fetch(url, Some(err));
+            }
+            false
+        }
+    }
+}
+
+fn download_record(op: u64) -> Option<blocklist::download::Asked> {
+    let mut buf = [0u8; blocklist::download::RECORD_MAX];
+    let n = block(
+        op,
+        buf.as_mut_ptr() as u64,
+        buf.len() as u64,
+        0,
+        0,
+        0,
+    );
+    if n < blocklist::download::HEAD as i64 {
+        return None;
+    }
+    blocklist::download::decode(&buf[..n as usize])
+}
+
+/// Take one queued download, if the network can run it or the request no
+/// longer names an enabled list. A fetch that is already running is left
+/// alone. Returns whether a list file changed.
+fn manual_download(
+    cfg: &Cfg,
+    net: bool,
+    now: u64,
+    unix: i64,
+    errors: &mut [&str; NLIST],
+    next: &mut [i64; NLIST],
+    hold: &mut [u64; NLIST],
+    stamp: &mut [i64; NLIST],
+    fresh: &mut [bool; NLIST],
+    seen: &mut [bool; NLIST],
+) -> bool {
+    let Some(pending) = download_record(blocklist::download::OP_READ) else {
+        return false;
+    };
+    if pending.phase != blocklist::download::PHASE_QUEUED {
+        return false;
+    }
+    let pairs: Vec<(&str, bool)> = cfg
+        .lists
+        .iter()
+        .map(|list| (list.url.as_str(), list.enabled))
+        .collect();
+    let indexes =
+        blocklist::download::download_indexes(cfg.enabled, &pairs, pending.all, &pending.url);
+    if !indexes.is_empty() && !net {
+        return false;
+    }
+    let Some(taken) = download_record(blocklist::download::OP_TAKE) else {
+        return false;
+    };
+    blocklist::fetch_log::write_download_now(taken.all, &taken.url, log);
+    let mut changed = false;
+    if net {
+        let mut servers = [[0u8; 4]; 16];
+        let servers_n = resolvers(&mut servers);
+        let scope = iface_scope();
+        for i in indexes {
+            if i >= NLIST || i >= cfg.lists.len() || !cfg.lists[i].enabled {
+                continue;
+            }
+            let url = cfg.lists[i].url.as_str();
+            if apply_refresh(
+                i,
+                url,
+                &servers[..servers_n],
+                unix,
+                scope,
+                now,
+                errors,
+                next,
+                hold,
+                stamp,
+                fresh,
+                seen,
+            ) {
+                changed = true;
+            }
+        }
+    }
+    let _ = block(blocklist::download::OP_FINISH, 0, 0, 0, 0, 0);
+    changed
+}
+
 #[no_mangle]
 pub extern "C" fn rust_main() -> ! {
     log("block start\n");
     fetch::set_dns(sys(UDP_BIND, 5353, 0, 0, 0, 0, 0));
+    // A task that died mid-fetch leaves the slot running. Clearing that
+    // here does not drop a request that is still queued.
+    let _ = block(blocklist::download::OP_FINISH, 0, 0, 0, 0, 0);
     let _ = block(13, 1, 0, 0, 0, 0);
     let mut cfg = load_cfg();
     let mut applied: Option<u64> = None;
@@ -789,17 +920,28 @@ pub extern "C" fn rust_main() -> ! {
             }
         }
         stat_lists(&cfg, &mut seen, &mut fresh, &mut stamp, &mut errors);
-        if cfg.enabled && sys(NET_READY, 0, 0, 0, 0, 0, 0) == 1 {
+        let net = sys(NET_READY, 0, 0, 0, 0, 0, 0) == 1;
+        let mut changed = manual_download(
+            &cfg,
+            net,
+            now,
+            unix,
+            &mut errors,
+            &mut next,
+            &mut hold,
+            &mut stamp,
+            &mut fresh,
+            &mut seen,
+        );
+        if cfg.enabled && net {
             let mut servers = [[0u8; 4]; 16];
             let servers_n = resolvers(&mut servers);
             let scope = iface_scope();
-            let mut changed = false;
             for (i, list) in cfg.lists.iter().enumerate() {
                 if i >= NLIST || !list.enabled {
                     continue;
                 }
                 let url = list.url.as_str();
-                let name = list_name(url);
                 let aged =
                     stamp[i] <= 0 || (unix > 0 && unix >= stamp[i].saturating_add(cfg.refresh));
                 // A truncated cache is due even when its directory time is
@@ -813,38 +955,44 @@ pub extern "C" fn rust_main() -> ! {
                 if !due || (next[i] != 0 && (unix <= 0 || unix < next[i])) || now < hold[i] {
                     continue;
                 }
-                match refresh_one(url, &servers[..servers_n], unix, scope) {
-                    Ok(()) => {
-                        errors[i] = "";
-                        changed = true;
-                        next[i] = 0;
-                        hold[i] = now.saturating_add(FETCH_RETRY_MS);
-                        stamp[i] = file_mtime(&name);
-                        fresh[i] = true;
-                        seen[i] = true;
-                        log_fetch(url, None);
-                    }
-                    Err(err) => {
-                        errors[i] = err;
-                        if unix > 0 {
-                            next[i] = unix.saturating_add(FETCH_RETRY_SECS as i64);
-                        }
-                        hold[i] = now.saturating_add(FETCH_RETRY_MS);
-                        // An address refusal is one fixed line. The list URL
-                        // can carry a query, and that line does not print it.
-                        if let Some(line) = blocklist::redirect::log_for(err) {
-                            log(line);
-                        } else {
-                            log_fetch(url, Some(err));
-                        }
-                    }
+                if apply_refresh(
+                    i,
+                    url,
+                    &servers[..servers_n],
+                    unix,
+                    scope,
+                    now,
+                    &mut errors,
+                    &mut next,
+                    &mut hold,
+                    &mut stamp,
+                    &mut fresh,
+                    &mut seen,
+                ) {
+                    changed = true;
                 }
             }
-            if changed {
-                cfg = load_cfg();
-                write_index(&cfg);
-                pending = true;
+            // A click during the pass waits until that fetch returns, then
+            // runs once. It does not start a second fetch beside this one.
+            if manual_download(
+                &cfg,
+                net,
+                now,
+                unix,
+                &mut errors,
+                &mut next,
+                &mut hold,
+                &mut stamp,
+                &mut fresh,
+                &mut seen,
+            ) {
+                changed = true;
             }
+        }
+        if changed {
+            cfg = load_cfg();
+            write_index(&cfg);
+            pending = true;
         }
         if pending {
             let _ = block(13, 1, 0, 0, 0, 0);

@@ -17,7 +17,7 @@ set -e
 # The script first builds the release image and checks that
 # `/debug/fault/guard` is not in it, then rebuilds with PI_DNS_LAB=1.
 # The guests boot that lab image. Pi 4 and Pi 5 builds stay release.
-# A range cannot cross the gap: the numbers are 1-31 and 52-73.
+# A range cannot cross the gap: the numbers are 1-31 and 52-74.
 #
 # Three guests are shared. The guest is booted when any of its tests is
 # selected, and a test that was not selected does not count.
@@ -36,9 +36,9 @@ set -e
 # lines below are how that skip works. With no arguments they are all
 # entered, so the suite order and the pass/fail counts stay the same.
 
-ALL_TESTS="1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73"
+ALL_TESTS="1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74"
 # The order the bodies below already run in. A selector keeps this order.
-SUITE_ORDER="1 2 18 3 4 5 55 62 56 6 7 8 15 17 22 23 24 25 52 58 59 65 66 29 9 10 30 53 54 57 12 13 16 14 11 19 21 20 26 27 28 31 60 61 63 64 67 68 69 70 71 72 73"
+SUITE_ORDER="1 2 18 3 4 5 55 62 56 6 7 8 15 17 22 23 24 25 52 58 59 65 66 29 9 10 30 53 54 57 12 13 16 14 11 19 21 20 26 27 28 31 60 61 63 64 67 68 69 70 71 72 73 74"
 TEST_GROUPS="boot dns http telnet sched dhcp fat config hdmi upstream firmware fault pi4 pi5 smp vnc display crash watchdog ntp block load"
 FIRST_GUEST="1 2 3 4 5 6 7 8 15 17 18 19 22 23 24 25 52 55 56 58 59 62 65"
 FIRST_NET="2 3 4 5 6 7 8 15 17 18 22 23 24 25 55 56 58 59 62 65"
@@ -110,7 +110,7 @@ group_tests() {
         crash) echo "60 68" ;;
         watchdog) echo "61" ;;
         ntp) echo "63" ;;
-        block) echo "64 67 69 70 71 72" ;;
+        block) echo "64 67 69 70 71 72 74" ;;
         load) echo "20 58 59 65" ;;
         *) return 1 ;;
     esac
@@ -186,6 +186,7 @@ test_title() {
         71) echo "BLOCK.DB is saved, loaded at boot, and a bad image is not published" ;;
         72) echo "Redirected block list, chunked body, failed fetch keeps the cache, cross-host redirect refused" ;;
         73) echo "Shared state panel on the console model and /status" ;;
+        74) echo "Download now fetches one list, then every enabled list" ;;
         *) echo "" ; return 1 ;;
     esac
 }
@@ -203,7 +204,7 @@ print_list() {
     echo "  ./scripts/test-integration.sh block"
     echo "  ./scripts/test-integration.sh firmware hdmi"
     echo ""
-    echo "Ranges stay inside 1-31 or 52-73. There is no test 32 through 51."
+    echo "Ranges stay inside 1-31 or 52-74. There is no test 32 through 51."
     echo "The virt image is built either way."
     echo ""
     echo "Shared guests. That boot is kept if any of its tests is selected."
@@ -255,8 +256,8 @@ parse_token() {
         local lo hi n
         lo="${BASH_REMATCH[1]}"
         hi="${BASH_REMATCH[2]}"
-        if [ "$lo" -gt "$hi" ] || [ "$lo" -lt 1 ] || [ "$hi" -gt 73 ]; then
-            echo "bad range ${tok} (tests are 1-31 and 52-73)" >&2
+        if [ "$lo" -gt "$hi" ] || [ "$lo" -lt 1 ] || [ "$hi" -gt 74 ]; then
+            echo "bad range ${tok} (tests are 1-31 and 52-74)" >&2
             exit 2
         fi
         n="$lo"
@@ -389,7 +390,7 @@ if grep -q "DNS Server ready" qemu/boot-output.txt && \
    grep -q "MMU and caches enabled" qemu/boot-output.txt && \
    grep -q "Entered at EL1" qemu/boot-output.txt && \
    grep -q "Running at EL1" qemu/boot-output.txt && \
-   grep -q "version 0.5.12" qemu/boot-output.txt && \
+   grep -q "version 0.5.13" qemu/boot-output.txt && \
    grep -q "boot unknown" qemu/boot-output.txt; then
     echo "✓ Kernel booted successfully"
     TESTS_PASSED=$((TESTS_PASSED + 1))
@@ -503,7 +504,7 @@ echo "Test 5: HTTP GET /status"
 if command -v curl &> /dev/null; then
     if timeout 5 curl -s -u admin:admin http://127.0.0.1:${HTTP_HOST_PORT}/status > qemu/http-status.txt 2>&1; then
         RESULT=$(cat qemu/http-status.txt)
-        if echo "$RESULT" | grep -q '"status":"running"' && echo "$RESULT" | grep -q '"version":"0.5.12"'; then
+        if echo "$RESULT" | grep -q '"status":"running"' && echo "$RESULT" | grep -q '"version":"0.5.13"'; then
             echo "✓ HTTP request successful, server is running"
             TESTS_PASSED=$((TESTS_PASSED + 1))
         else
@@ -704,7 +705,7 @@ if html.lstrip().startswith("{"):
 if forced.get("status") != "running" or plain.get("status") != "running":
     print("json", forced.get("status"), plain.get("status"))
     sys.exit(1)
-if forced.get("version") != plain.get("version") or "0.5.12" not in html:
+if forced.get("version") != plain.get("version") or "0.5.13" not in html:
     print("version", forced.get("version"), plain.get("version"))
     sys.exit(1)
 if "<pre>" not in dns_page or "&quot;upstreams&quot;: [" not in dns_page:
@@ -3299,12 +3300,12 @@ def uptime():
     return json.loads(page)
 
 status, home, _ = req("GET", "/")
-if status != 200 or b'href="/firmware"' not in home or b"0.5.12" not in home:
+if status != 200 or b'href="/firmware"' not in home or b"0.5.13" not in home:
     fail("home missing firmware link %s" % home[:300])
 status, page, _ = req("GET", "/firmware")
 if status != 200 or b"Firmware update" not in page or b"FWTEST.BIN" not in page:
     fail("firmware page %s %s" % (status, page[:300]))
-if b"tryboot flag: no" not in page or b"confirm('Reboot this machine?')" not in page or b"0.5.12" not in page or b"Promote" not in page or b"Rollback" not in page or b'name="csrf" value="' not in page:
+if b"tryboot flag: no" not in page or b"confirm('Reboot this machine?')" not in page or b"0.5.13" not in page or b"Promote" not in page or b"Rollback" not in page or b'name="csrf" value="' not in page:
     fail("firmware page flags %s" % page[:400])
 mark = b'name="csrf" value="'
 TOKEN = page[page.find(mark) + len(mark):].split(b'"', 1)[0].decode()
@@ -3327,7 +3328,7 @@ doc = uptime()
 for key in ("version", "fw_staged", "fw_bytes", "fw_backup", "fw_tryboot", "fw_tryboot_hw", "fw_tryboot_file", "fw_temp", "fw_sha256", "fw_result", "fw_phase", "fw_progress", "fw_total", "fw_booted", "fw_boot_sha256", "fw_bak"):
     if key not in doc:
         fail("status missing %s" % key)
-if doc["fw_backup"] != 1 or doc["fw_tryboot_hw"] != 0 or doc["fw_tryboot"] != 0 or doc["fw_tryboot_file"] != 0 or doc["fw_staged"] != 0 or doc["version"] != "0.5.12" or doc["fw_booted"] != "unknown":
+if doc["fw_backup"] != 1 or doc["fw_tryboot_hw"] != 0 or doc["fw_tryboot"] != 0 or doc["fw_tryboot_file"] != 0 or doc["fw_staged"] != 0 or doc["version"] != "0.5.13" or doc["fw_booted"] != "unknown":
     fail("initial firmware status %s" % doc)
 if doc.get("fs_mounted") != 1 or doc.get("sd_state") != "virtio" or doc.get("sd_blocks", 0) < 1 or doc.get("sd_error") != "" or doc.get("sd_mode") != "none" or doc.get("sd_clock_hz") != 0:
     fail("sd status %s" % {k: doc.get(k) for k in ("sd_state", "sd_error", "sd_blocks", "fs_mounted", "sd_mode", "sd_clock_hz")})
@@ -3579,12 +3580,12 @@ while time.time() < deadline:
         serial = open(serial_path, "rb").read()
         if b"power: reboot" not in serial or b"power: psci reset" not in serial:
             fail("firmware reboot did not log the reset")
-        if doc.get("fw_booted") != "unknown" or doc.get("fw_result") == "reboot requested" or doc.get("version") != "0.5.12":
+        if doc.get("fw_booted") != "unknown" or doc.get("fw_result") == "reboot requested" or doc.get("version") != "0.5.13":
             fail("boot report %s" % {k: doc.get(k) for k in ("fw_booted", "fw_result", "version")})
         if doc.get("fw_result") != "normal boot":
             fail("stale reboot result %s" % doc.get("fw_result"))
         serial_now = open(serial_path, "rb").read()
-        if b"version 0.5.12" not in serial_now or b"boot unknown" not in serial_now:
+        if b"version 0.5.13" not in serial_now or b"boot unknown" not in serial_now:
             fail("boot log missing version")
         print("reboot", before, doc["uptime"], "banners", old_n, new_n)
         break
@@ -7590,7 +7591,7 @@ for row in buckets:
         sums[i] += value
 if sums[0] != doc["dns_answered"] or sums[1] != doc["dns_blocked"] or sums[2] != doc["dns_failed"]:
     fail("graph %s totals %s %s %s" % (sums, doc["dns_answered"], doc["dns_blocked"], doc["dns_failed"]))
-if doc["rx_bytes"] < 1 or doc["tx_bytes"] < 1 or doc["version"] != "0.5.12":
+if doc["rx_bytes"] < 1 or doc["tx_bytes"] < 1 or doc["version"] != "0.5.13":
     fail("net %s %s %s" % (doc["rx_bytes"], doc["tx_bytes"], doc["version"]))
 page = json.loads(fetch("/status"))
 for key in ("dns_answered", "dns_blocked", "dns_clients"):
@@ -7621,6 +7622,328 @@ if [ "$PANEL_RC" -eq 0 ]; then
 else
     echo "✗ shared state panel"
     tail -20 qemu/panel-serial.txt 2>/dev/null || true
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
+fi # selector
+
+if want 74; then # selector
+echo ""
+echo "Test 74: Download now fetches one list, then every enabled list"
+NOW_LIST=18110
+NOW_HTTP=18111
+NOW_DNS=18112
+rm -f /tmp/now-hits.txt /tmp/now-http-ready
+python3 - "$NOW_LIST" <<'PY' &
+import http.server, sys
+port = int(sys.argv[1])
+bodies = {
+    "/a.txt": b"0.0.0.0 a.example\n",
+    "/b.txt": b"0.0.0.0 b.example\n",
+    "/off.txt": b"0.0.0.0 off.example\n",
+}
+hits = open("/tmp/now-hits.txt", "ab", buffering=0)
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        hits.write((self.path + "\n").encode())
+        body = bodies.get(path)
+        if body is None:
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *_args):
+        return
+
+httpd = http.server.HTTPServer(("0.0.0.0", port), Handler)
+open("/tmp/now-http-ready", "w").write("ok")
+httpd.serve_forever()
+PY
+NOW_LIST_PID=$!
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    if [ -f /tmp/now-http-ready ]; then
+        break
+    fi
+    sleep 0.2
+done
+NOW_OK=0
+if [ ! -f /tmp/now-http-ready ]; then
+    echo "✗ download-now list port is busy"
+else
+rm -f qemu/now-disk.img qemu/now-serial.txt
+dd if=/dev/zero of=qemu/now-disk.img bs=1M count=64 status=none
+sfdisk --quiet qemu/now-disk.img <<'EOF'
+label: dos
+start=2048, type=c
+EOF
+mkfs.vfat -F 32 -n PI4DNS --offset 2048 qemu/now-disk.img >/dev/null
+NOW_OFF=$((2048 * 512))
+cat > /tmp/now-config.json <<EOF
+{"version":1,"network":{"mode":"dhcp","ip":"10.0.2.15","netmask":"255.255.255.0","gateway":"10.0.2.2","timeout_ms":3000},"dns":{"cache_size":1024,"cache_reap_interval_secs":5,"upstreams":["8.8.8.8"],"blocklist":[],"records":[{"name":"test.local","type":"A","value":"192.168.1.100","ttl":300}]},"http":{"port":80,"username":"admin","password":"admin"},"display":{"vnc":0,"vnc_port":5900,"vnc_password":"","hdmi":0},"ntp":{"servers":["10.0.2.2"],"interval_secs":86400,"serve":0},"block":{"enabled":0,"refresh_secs":86400,"urls":[],"allow":[]}}
+EOF
+python3 - "$NOW_LIST" <<'PY'
+import json, sys
+port = sys.argv[1]
+doc = {
+    "version": 2,
+    "enabled": 1,
+    "refresh_secs": 604800,
+    "lists": [
+        {"url": "http://10.0.2.2:%s/a.txt?x=1" % port, "note": "", "enabled": 1},
+        {"url": "http://10.0.2.2:%s/b.txt" % port, "note": "", "enabled": 1},
+        {"url": "http://10.0.2.2:%s/off.txt" % port, "note": "off", "enabled": 0},
+    ],
+    "allow": [],
+}
+open("/tmp/now-block.json", "w").write(json.dumps(doc, indent=2) + "\n")
+PY
+mcopy -i qemu/now-disk.img@@${NOW_OFF} /tmp/now-config.json ::CONFIG.JSN
+mcopy -i qemu/now-disk.img@@${NOW_OFF} /tmp/now-block.json ::BLOCK.JSN
+NOW_FWD="hostfwd=udp::${NOW_DNS}-:53,hostfwd=tcp::${NOW_HTTP}-:80"
+timeout 180 qemu-system-aarch64 \
+    -M virt,gic-version=2 -cpu cortex-a72 -smp 4 -m 512M \
+    -kernel boot/kernel8.img \
+    -serial file:qemu/now-serial.txt \
+    -display none -monitor none -nographic \
+    -netdev user,id=net0,${NOW_FWD} \
+    -device virtio-net-device,netdev=net0 \
+    -drive file=qemu/now-disk.img,if=none,format=raw,id=hd0,cache=writethrough \
+    -device virtio-blk-device,drive=hd0 \
+    >/tmp/qemu-now.txt 2>&1 &
+NOW_PID=$!
+if python3 - "$NOW_HTTP" "$NOW_DNS" "$NOW_LIST" <<'PY'
+import json, subprocess, sys, time, urllib.parse
+http, dns, lists = sys.argv[1:]
+url_a = "http://10.0.2.2:%s/a.txt?x=1" % lists
+url_b = "http://10.0.2.2:%s/b.txt" % lists
+url_off = "http://10.0.2.2:%s/off.txt" % lists
+url_gone = "http://10.0.2.2:%s/gone.txt" % lists
+
+def fail(msg):
+    print(msg, file=sys.stderr)
+    sys.exit(1)
+
+def status():
+    try:
+        raw = subprocess.check_output(
+            ["curl", "-sf", "-u", "admin:admin", "--max-time", "3",
+             "http://127.0.0.1:%s/json/status" % http],
+            stderr=subprocess.DEVNULL,
+        )
+        return json.loads(raw)
+    except Exception:
+        return None
+
+def dig(name):
+    try:
+        return subprocess.check_output(
+            ["dig", "@127.0.0.1", "-p", dns, name, "A", "+short", "+time=2", "+tries=1"],
+            text=True, stderr=subprocess.DEVNULL,
+        ).strip()
+    except Exception as exc:
+        return str(exc)
+
+def serial():
+    try:
+        return open("qemu/now-serial.txt", "rb").read()
+    except OSError:
+        return b""
+
+def fetched(blob, url):
+    return blob.count(b"block fetched: " + url.encode())
+
+def hit_lines():
+    try:
+        return open("/tmp/now-hits.txt", "rb").read().splitlines()
+    except OSError:
+        return []
+
+def hit_count(prefix):
+    return sum(1 for line in hit_lines() if line.split(b"?", 1)[0] == prefix)
+
+def row(doc, url):
+    for item in (doc or {}).get("block_urls") or []:
+        if item.get("url") == url:
+            return item
+    return None
+
+def post(token, fields):
+    body = urllib.parse.urlencode(fields)
+    got = subprocess.run(
+        ["curl", "-s", "-u", "admin:admin", "--max-time", "5",
+         "-o", "/tmp/now-post.txt", "-w", "%{http_code}",
+         "-X", "POST", "--data", body,
+         "http://127.0.0.1:%s/block" % http],
+        capture_output=True,
+    )
+    code = got.stdout.decode().strip()
+    text = open("/tmp/now-post.txt", "rb").read()
+    return code, text
+
+doc = None
+for _ in range(50):
+    doc = status()
+    blob = serial()
+    if (doc and doc.get("block_domains", 0) >= 2
+            and fetched(blob, url_a) >= 1 and fetched(blob, url_b) >= 1
+            and dig("a.example") == "0.0.0.0" and dig("b.example") == "0.0.0.0"
+            and dig("off.example") != "0.0.0.0" and dig("test.local") == "192.168.1.100"):
+        break
+    time.sleep(0.5)
+else:
+    fail("initial %s a=%s b=%s" % (
+        None if doc is None else doc.get("block_domains"),
+        fetched(serial(), url_a), fetched(serial(), url_b)))
+if doc.get("block_fetch") not in ("idle", "queued", "running"):
+    fail("block_fetch %s" % doc.get("block_fetch"))
+for item in doc.get("block_urls") or []:
+    if item.get("fetch") not in ("idle", "queued", "running"):
+        fail("row fetch %s" % item)
+    if "mtime" not in item or "next" not in item:
+        fail("row fields %s" % item)
+ra = row(doc, url_a)
+rb = row(doc, url_b)
+if ra is None or rb is None or row(doc, url_off) is not None:
+    fail("rows %s" % doc.get("block_urls"))
+if ra.get("mtime", 0) > 0 and ra.get("next", 0) < ra["mtime"] + 604800:
+    fail("next is not far %s" % ra)
+time.sleep(2)
+base_serial = serial()
+base_a = fetched(base_serial, url_a)
+base_b = fetched(base_serial, url_b)
+base_off = fetched(base_serial, url_off)
+hits_a = hit_count(b"/a.txt")
+hits_b = hit_count(b"/b.txt")
+hits_off = hit_count(b"/off.txt")
+if base_off != 0 or hits_off != 0:
+    fail("disabled fetched %s %s" % (base_off, hits_off))
+if base_a < 1 or base_b < 1 or hits_a < 1 or hits_b < 1:
+    fail("baseline %s %s hits %s %s" % (base_a, base_b, hits_a, hits_b))
+block_before = subprocess.check_output(
+    ["curl", "-sf", "-u", "admin:admin", "--max-time", "3",
+     "http://127.0.0.1:%s/config/file/block" % http],
+    stderr=subprocess.DEVNULL,
+)
+page = subprocess.check_output(
+    ["curl", "-sf", "-u", "admin:admin", "--max-time", "3",
+     "http://127.0.0.1:%s/block" % http],
+    stderr=subprocess.DEVNULL,
+)
+if page.count(b"Download now") < 4 or b'name="op" value="fetch"' not in page:
+    fail("buttons %s" % page.count(b"Download now"))
+if url_a.encode() not in page or url_b.encode() not in page:
+    fail("row url missing")
+if hit_count(b"/a.txt") != hits_a or hit_count(b"/b.txt") != hits_b:
+    fail("GET /block fetched")
+mark = b'name="csrf" value="'
+at = page.find(mark)
+if at < 0:
+    fail("csrf")
+token = page[at + len(mark):].split(b'"', 1)[0].decode()
+bare = subprocess.run(
+    ["curl", "-s", "--max-time", "3", "-o", "/tmp/now-bare.txt", "-w", "%{http_code}",
+     "-X", "POST", "--data", "op=fetch&url=" + urllib.parse.quote(url_a, safe=""),
+     "http://127.0.0.1:%s/block" % http],
+    capture_output=True,
+)
+if bare.stdout.decode().strip() != "401":
+    fail("unauth %s" % bare.stdout)
+if hit_count(b"/a.txt") != hits_a:
+    fail("unauth fetched")
+code, text = post(token, {"csrf": token, "op": "fetch", "url": url_a})
+if code != "200" or b"Download queued." not in text:
+    fail("per-list %s %s" % (code, text[:180]))
+seen = None
+for _ in range(40):
+    seen = serial()
+    if fetched(seen, url_a) > base_a and fetched(seen, url_b) == base_b and hit_count(b"/b.txt") == hits_b:
+        break
+    time.sleep(0.25)
+else:
+    fail("per-list fetch a %s->%s b %s->%s" % (base_a, fetched(serial(), url_a), base_b, fetched(serial(), url_b)))
+if dig("test.local") != "192.168.1.100":
+    fail("dns during download %s" % dig("test.local"))
+now_lines = [line for line in seen.splitlines() if b"block download now:" in line]
+if not now_lines or any(b"?" in line for line in now_lines):
+    fail("log %s" % now_lines)
+shown = b"block download now: http://10.0.2.2:%s/a.txt" % lists.encode()
+if not any(shown in line for line in now_lines):
+    fail("log name %s" % now_lines)
+after = status()
+rb2 = row(after, url_b)
+if rb2 is None or rb2.get("mtime") != rb.get("mtime"):
+    fail("other mtime %s %s" % (rb.get("mtime"), None if rb2 is None else rb2.get("mtime")))
+mid_a = fetched(seen, url_a)
+mid_b = fetched(seen, url_b)
+code, text = post(token, {"csrf": token, "op": "fetch"})
+if code != "200" or b"Download queued." not in text:
+    fail("all %s %s" % (code, text[:180]))
+for _ in range(40):
+    seen = serial()
+    if fetched(seen, url_a) > mid_a and fetched(seen, url_b) > mid_b:
+        break
+    time.sleep(0.25)
+else:
+    fail("all fetch a %s b %s" % (fetched(serial(), url_a), fetched(serial(), url_b)))
+if fetched(seen, url_off) != 0 or hit_count(b"/off.txt") != 0:
+    fail("all fetched disabled")
+now_lines = [line for line in seen.splitlines() if b"block download now:" in line]
+if not any(line.endswith(b"block download now: all") or b"block download now: all" in line for line in now_lines):
+    fail("all log %s" % now_lines)
+if any(b"?" in line for line in now_lines):
+    fail("query in log %s" % now_lines)
+held_a = fetched(seen, url_a)
+held_b = fetched(seen, url_b)
+code, text = post("", {"op": "fetch", "url": url_a})
+if code != "403" or text != b"csrf":
+    fail("no csrf %s %s" % (code, text[:80]))
+time.sleep(1.5)
+seen = serial()
+if fetched(seen, url_a) != held_a or fetched(seen, url_b) != held_b or hit_count(b"/off.txt") != 0:
+    fail("csrf fetched")
+code, text = post(token, {"csrf": token, "op": "fetch", "url": url_off})
+if code != "400" or b"disabled" not in text:
+    fail("disabled %s %s" % (code, text[:120]))
+code, text = post(token, {"csrf": token, "op": "fetch", "url": url_gone})
+if code != "400" or b"not in BLOCK.JSN" not in text:
+    fail("missing %s %s" % (code, text[:120]))
+time.sleep(1.0)
+seen = serial()
+if fetched(seen, url_a) != held_a or fetched(seen, url_b) != held_b or fetched(seen, url_off) != 0:
+    fail("refused fetched")
+block_after = subprocess.check_output(
+    ["curl", "-sf", "-u", "admin:admin", "--max-time", "3",
+     "http://127.0.0.1:%s/config/file/block" % http],
+    stderr=subprocess.DEVNULL,
+)
+if block_before != block_after:
+    fail("BLOCK.JSN changed %s %s" % (len(block_before), len(block_after)))
+if b'"refresh_secs": 604800' not in block_after and b'"refresh_secs":604800' not in block_after:
+    fail("refresh %s" % block_after[:200])
+if dig("test.local") != "192.168.1.100" or dig("a.example") != "0.0.0.0":
+    fail("after dns")
+print("now", base_a, mid_a, fetched(seen, url_a), "b", base_b, mid_b, fetched(seen, url_b))
+sys.exit(0)
+PY
+then
+    NOW_OK=1
+fi
+kill "$NOW_PID" 2>/dev/null || true
+wait "$NOW_PID" 2>/dev/null || true
+fi
+kill "$NOW_LIST_PID" 2>/dev/null || true
+wait "$NOW_LIST_PID" 2>/dev/null || true
+if [ "$NOW_OK" -eq 1 ]; then
+    echo "✓ Download now fetched one list, then every enabled list, and left BLOCK.JSN"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    echo "✗ Download now"
+    tail -30 qemu/now-serial.txt 2>/dev/null || true
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
 fi # selector

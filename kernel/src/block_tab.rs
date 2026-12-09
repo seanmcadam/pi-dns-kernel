@@ -62,6 +62,12 @@ impl UrlRow {
 }
 
 static ROWS: Mutex<[UrlRow; URL_MAX]> = Mutex::new([const { UrlRow::empty() }; URL_MAX]);
+/// One download-now request. Not the rebuild lock: a status read must not
+/// wait on a sort, and a post must not stall a lookup.
+static FETCH: Mutex<blocklist::download::Slot> = Mutex::new(blocklist::download::Slot::empty());
+
+const _: () = assert!(crate::task::HTTP_SLOT == blocklist::download::HTTP_SLOT);
+const _: () = assert!(crate::task::BLOCK_SLOT == blocklist::download::BLOCK_SLOT_NUM);
 
 /// Drop the published names now. An empty URL list and turning the
 /// feature off both use this, so the status count does not wait for the
@@ -185,8 +191,70 @@ pub fn call(op: u64, args: [u64; 5]) -> i64 {
         // Address and mask, 4 bytes each, network order. The downloader
         // refuses a cross-host redirect into that subnet.
         18 => write_iface(args[0], args[1]),
+        // Download now. Op 19 stores one request (HTTP task). Op 20 takes
+        // it (block task). Op 21 clears a running request (block task).
+        // Op 22 copies the phase. None of them fetch or write BLOCK.JSN.
+        blocklist::download::OP_POST => post_fetch(args[0], args[1], args[2]),
+        blocklist::download::OP_TAKE => take_fetch(args[0], args[1]),
+        blocklist::download::OP_FINISH => finish_fetch(),
+        blocklist::download::OP_READ => read_fetch(args[0], args[1]),
         _ => -22,
     }
+}
+
+fn post_fetch(kind: u64, ptr: u64, len: u64) -> i64 {
+    let caller = crate::percpu::slot();
+    if caller != blocklist::download::HTTP_SLOT {
+        return blocklist::download::DENIED;
+    }
+    let all = match kind {
+        0 => true,
+        1 => false,
+        _ => return blocklist::download::BAD,
+    };
+    let mut raw = [0u8; blocklist::download::URL_MAX];
+    let url = if all {
+        if len != 0 {
+            return blocklist::download::BAD;
+        }
+        ""
+    } else {
+        if len == 0 || len > blocklist::download::URL_MAX as u64 {
+            return blocklist::download::BAD;
+        }
+        let n = copy_in(ptr, len, &mut raw);
+        if n != len as usize {
+            return blocklist::download::BAD;
+        }
+        match core::str::from_utf8(&raw[..n]) {
+            Ok(text) => text,
+            Err(_) => return blocklist::download::BAD,
+        }
+    };
+    FETCH.lock().post(caller, all, url)
+}
+
+fn take_fetch(ptr: u64, cap: u64) -> i64 {
+    let need = blocklist::download::RECORD_MAX as u64;
+    if cap < need || !crate::mmu::user_write_ok(ptr, need) {
+        return -14;
+    }
+    let mut tmp = [0u8; blocklist::download::RECORD_MAX];
+    let rc = FETCH.lock().take(crate::percpu::slot(), &mut tmp);
+    if rc <= 0 {
+        return rc;
+    }
+    copy_out(ptr, cap, &tmp[..rc as usize])
+}
+
+fn finish_fetch() -> i64 {
+    FETCH.lock().finish(crate::percpu::slot())
+}
+
+fn read_fetch(ptr: u64, cap: u64) -> i64 {
+    let mut tmp = [0u8; blocklist::download::RECORD_MAX];
+    let n = FETCH.lock().encode_into(&mut tmp);
+    copy_out(ptr, cap, &tmp[..n])
 }
 
 fn write_iface(ptr: u64, cap: u64) -> i64 {

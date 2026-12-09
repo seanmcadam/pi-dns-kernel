@@ -159,6 +159,28 @@ fn copy_dec_into(buf: &mut [u8], n: usize, value: u64) -> usize {
     n + take
 }
 
+/// One line for a download-now request. `all` is every enabled list.
+/// A single list prints its URL with the query string removed. The text
+/// fits in [`TEXT_MAX`], so `user: ` plus the text fits the logger cap.
+pub fn write_download_now(all: bool, url: &str, mut emit: impl FnMut(&str)) {
+    let mut buf = [0u8; TEXT_MAX + 1];
+    let Some(n) = download_now_text(&mut buf, all, url) else {
+        return;
+    };
+    finish(&mut buf, n, &mut emit);
+}
+
+fn download_now_text(buf: &mut [u8], all: bool, url: &str) -> Option<usize> {
+    if all {
+        return copy_at(buf, 0, "block download now: all");
+    }
+    let shown = url.split_once('?').map(|(head, _)| head).unwrap_or(url);
+    let n = copy_at(buf, 0, "block download now: ")?;
+    let room = TEXT_MAX.saturating_sub(n);
+    let take = fit(shown, room);
+    copy_at(buf, n, &shown[..take])
+}
+
 /// How many bytes of `text` fit in `max` without cutting a character.
 fn fit(text: &str, max: usize) -> usize {
     if max == 0 || text.is_empty() {
@@ -290,6 +312,36 @@ mod tests {
         assert_fits(&many);
         assert_eq!(joined_url(&many), over);
         assert_eq!(many[0], "block fetch failed (io), retry 60s:\n");
+    }
+
+    #[test]
+    fn download_now_is_one_line_and_drops_the_query() {
+        let mut lines = Vec::new();
+        write_download_now(true, "http://example.com/a?x=1", |line| {
+            lines.push(String::from(line));
+        });
+        assert_eq!(lines, vec!["block download now: all\n"]);
+        assert_fits(&lines);
+
+        lines.clear();
+        let url = "http://10.0.2.2:18110/a.txt?x=1&y=2";
+        write_download_now(false, url, |line| lines.push(String::from(line)));
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            lines[0],
+            "block download now: http://10.0.2.2:18110/a.txt\n"
+        );
+        assert!(!lines[0].contains('?'));
+        assert_fits(&lines);
+
+        let long = format!("http://example.com/{}?secret=1", "p".repeat(200));
+        lines.clear();
+        write_download_now(false, &long, |line| lines.push(String::from(line)));
+        assert_eq!(lines.len(), 1);
+        assert!(!lines[0].contains('?'));
+        assert!(!lines[0].contains("secret"));
+        assert!(lines[0].starts_with("block download now: http://example.com/"));
+        assert_fits(&lines);
     }
 
     #[test]
