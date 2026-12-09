@@ -91,6 +91,7 @@ const NET_EXTRA: u64 = 66;
 const FW: u64 = 67;
 const SD_STATUS: u64 = 68;
 const HDMI_CONSOLE: u64 = 69;
+const VCLOG_READ: u64 = 70;
 const CRASH: u64 = 71;
 const BOOT: u64 = 72;
 const BOARD: u64 = 73;
@@ -554,8 +555,8 @@ fn syscall() -> u64 {
         | CONFIG_CACHE_REAP | TIMER_TICKS | TIMER_FREQ | SET_CACHE_STATS | CACHE_PLANT
         | DISPLAY_IO | DISPLAY_SET | SET_DNS_TOP | SET_UPSTREAM_HEALTH | UPSTREAM_HEALTH
         | CONFIG_PROBE_SECS | NET_READY | NET_COUNTERS | SET_DNS_LOAD | NET_EXTRA | FW
-        | SD_STATUS | HDMI_CONSOLE | CRASH | BOOT | BOARD | 74 | 75 | 76 | 77 | 78 | 80 | 81
-        | 82 | 83 | 84 | 85 => {
+        | SD_STATUS | HDMI_CONSOLE | VCLOG_READ | CRASH | BOOT | BOARD | 74 | 75 | 76 | 77 | 78
+        | 80 | 81 | 82 | 83 | 84 | 85 => {
             let args = [ctx.x[0], ctx.x[1], ctx.x[2], ctx.x[3], ctx.x[4], ctx.x[5]];
             ctx.x[0] = crate::user_fd::call(num, args);
             RESUME
