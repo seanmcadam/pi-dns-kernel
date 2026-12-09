@@ -1,85 +1,25 @@
-// =============================================================================
-// boot.s - First code that runs when the CPU jumps into the kernel image
-// =============================================================================
-//
-// This file is pulled into the kernel by main.rs with
+// First instructions in the image. main.rs includes this file with
 //     core::arch::global_asm!(include_str!("boot.s"));
-// so rustc's built-in LLVM assembler assembles it. No external assembler or
-// C compiler is involved.
+// global_asm! treats curly braces as format placeholders, so this file
+// has no brace characters, not even in comments.
 //
-// NOTE: global_asm! treats curly braces as format placeholders, so do not
-// use brace characters anywhere in this file, not even in comments.
+// .text.boot is linked first. The upper 16 bits are the only difference
+// between the link address and the physical load address. While the MMU
+// is off the PC is physical. ADRP and ADD are PC-relative, so they yield
+// physical addresses until the high jump. An absolute literal is the high
+// link address and must not be used before that jump.
 //
-// Where this code ends up in memory
-// ---------------------------------
-// The linker scripts place the .text.boot section first in the image, so
-// _start is the first instruction of the file the loader copies:
-//   - QEMU virt (board/virt/link.ld): linked at 0xFFFF000040080000
-//                                     loaded at physical 0x40080000
-//   - Raspberry Pi 4 (board/pi4/link.ld): linked at 0xFFFF000000080000
-//                                     physical 0x80000. Newer firmware
-//                                     documents 0x200000 as the 64-bit
-//                                     default. This image copies itself
-//                                     to 0x80000 if it was loaded elsewhere.
-//   - Raspberry Pi 5 (board/pi5/link.ld): linked at 0xFFFF000000200000
-//                                     firmware loads kernel_2712.img at
-//                                     physical 0x200000. Untested on hardware.
+// QEMU virt -kernel enters at EL1. virtualization=on, a Pi 4 with
+// arm_64bit=1, and the Pi 5 stub enter at EL2. EL3 parks. The MMU and
+// caches should be off. A firmware can leave dirty data-cache lines, and
+// turning the cache on over those lines is UNPREDICTABLE. There is no
+// stack until this file sets one. Only core 0 continues. The Pi 4 armstub
+// parks the other cores on the spin table; they do not execute this image.
+// WXN stays off: the 1 GiB block is writable and executable.
 //
-// The upper 16 bits are the only difference between the link address and the
-// physical load address. While the MMU is off the PC is the physical address.
-// ADRP and ADD are PC-relative, so they yield physical addresses until the
-// jump below. An absolute literal would be the high link address and must
-// not be used before that jump.
-//
-// State of the CPU on entry
-// -------------------------
-//   - AArch64. QEMU virt with -kernel starts at EL1. QEMU virt with
-//     virtualization=on starts at EL2. A real Pi 4 with arm_64bit=1 normally
-//     hands over at EL2. The Pi 5 stub normally does the same. The EL2 path
-//     below is untested on Pi hardware. An EL3 entry parks.
-//   - The MMU and caches should be off. A firmware can still leave dirty
-//     data-cache lines, and turning the cache on over those lines is
-//     UNPREDICTABLE. Core 0 discards them before it stores anything.
-//   - There is no stack yet, so we cannot call any Rust code until we set
-//     one up.
-//   - Every core may jump here. The Pi 4 armstub enters at EL2 on core 0
-//     and parks cores 1-3 on the spin table at 0xd8, 0xe0, 0xe8, and 0xf0.
-//     Those cores do not execute this image. QEMU -kernel does the same
-//     with its own stub. A core that does land here, other than core 0,
-//     waits. Rust releases the parked cores later by writing that table.
-//
-// What this file does, in order
-// -----------------------------
-//   1. Work out which core is running and park every core except core 0.
-//   2. If the core entered at EL2, drop to EL1h. If it is already at EL1,
-//      skip that drop. x20 remembers the entry level for kernel_main.
-//   3. Turn on the floating-point / SIMD (NEON) unit so Rust code doesn't trap.
-//   4. Point the stack pointer at the physical alias of __stack_top.
-//   5. Zero .bss, then the .dma section used by virtio.
-//   6. Build a 1 GiB block map. TTBR0 is an identity map of that RAM and of
-//      the device gigabyte, so the physical PC still translates when the MMU
-//      turns on. TTBR1 maps the same blocks at the high link address.
-//   7. Turn the MMU and caches on, add the high offset to the PC and SP, and
-//      branch to the upper half. Then drop the identity map so TTBR0 is empty
-//      and point VBAR_EL1 at the high vector table.
-//   8. Call kernel_main. Rust installs the strict TTBR1 map and, later, the
-//      user window in TTBR0. WXN is not set here: the 1 GiB block is both
-//      writable and executable, and WXN would make it unexecutable.
-//   9. If kernel_main ever returns anyway, park the core forever.
-// =============================================================================
-
-// Put the following code in its own section called .text.boot.
-//   "a" = allocatable (takes up space in the loaded image)
-//   "x" = executable
-// The linker scripts use KEEP(*(.text.boot)) so the linker never throws this
-// section away and always puts it at the very start of .text.
+// KEEP(*(.text.boot)) places this first. ENTRY(_start) is the ELF entry.
 .section .text.boot, "ax"
-
-// Export _start so the linker can see it. ENTRY(_start) in the linker script
-// makes it the ELF entry point.
 .global _start
-
-// Mark _start as a function symbol so debuggers and objdump show it nicely.
 .type _start, %function
 
 // Linux arm64 Image header. code0 branches over the fields. BOOT_ARM64_MAGIC
@@ -109,25 +49,15 @@ boot_body:
     // A pending firmware interrupt must not enter the early stub. Synchronous
     // aborts are not masked by DAIF, so a fault still reaches that stub.
     msr     daifset, #0xf
-    // -------------------------------------------------------------------------
-    // Step 1: Find out which core we are, and park all but core 0.
-    // -------------------------------------------------------------------------
-    // MPIDR_EL1 is the "Multiprocessor Affinity Register". Its lowest byte
-    // (Aff0) holds the core number inside the cluster. The Cortex-A72 in the
-    // Pi 4 has 4 cores, numbered 0-3, so the bottom 2 bits are enough.
-    mrs     x1, mpidr_el1       // x1 = MPIDR_EL1 (read a system register)
-    and     x1, x1, #3          // keep only bits [1:0], so x1 = core number 0..3
-    cbz     x1, boot_core0      // core 0 continues. Others park.
-
-    // Any core that is not core 0 falls through to here and sleeps forever.
+    // Aff0 is the core number. Four cores, so the bottom two bits are enough.
+    // QEMU keeps the others off until PSCI CPU_ON. A Pi 4 firmware stub parks
+    // them on the spin table. secondary_entry is that later entry.
+    mrs     x1, mpidr_el1
+    and     x1, x1, #3
+    cbz     x1, boot_core0
 1:
-    wfe                         // Wait For Event: low-power sleep until an
-                                // event or interrupt wakes the core.
-    b       1b                  // woke up anyway? go back to sleep.
-                                // "1b" means "the previous label 1, going back".
-    // QEMU keeps these cores off until PSCI CPU_ON. A Pi 4
-    // firmware stub parks them on the spin table instead.
-    // secondary_entry is that later entry, for both.
+    wfe
+    b       1b
 
 boot_core0:
     // BOOT_PI4_FLAG is an absolute 0 or 1 from the linker script, patched
@@ -221,17 +151,13 @@ reloc_stub_end:
     msr     sp_el1, x1
 stack_ready:
     mov     x18, xzr
-    // x22 is 1 on the Pi 4 image and 0 on virt and Pi 5. x21 is the LED
-    // stage. Both survive the EL drop. mark and the helpers below do not
-    // write them. x18 is 1 after the pin is an output.
+    // x22 is 1 on the Pi 4 image and 0 on virt and Pi 5. It survives the
+    // EL drop. x18 is 1 after the pin is an output. Helpers below do not
+    // write either register.
     // MMU off before VBAR points at a physical table. A vector fetch through
     // a firmware map that is not an identity map would fault again at once.
     bl      caches_off
     bl      install_early_vbar
-    // Stage 1: MMU is off and the physical stub is installed. Next step
-    // reads the L1 data-cache geometry. No set/way op has run yet.
-    mov     x21, #1
-    bl      mark
     // Pi 4: clean and invalidate L1 only. The previous image walked L2
     // with DC ISW here and the board stopped on that instruction: one
     // blink, then dark, no exception. Virt and Pi 5 keep the full walk.
@@ -241,10 +167,6 @@ stack_ready:
 not_pi4_cache:
     bl      inval_caches
 cache_done:
-    // Stage 3: maintenance returned. Next step is the EL2 to EL1 drop.
-    // Stage 2, if it played, was the Pi 4 L1 walk itself.
-    mov     x21, #3
-    bl      mark
     // -------------------------------------------------------------------------
     // Step 2: Drop from EL2 to EL1, unless we are already at EL1.
     // -------------------------------------------------------------------------
@@ -320,8 +242,7 @@ cache_done:
     bl      a72_cpu_setup
     eret
 
-// Wrong exception level. The physical stub repeats stage 3. Other boards
-// park without touching GPIO.
+// Wrong exception level. Pi 4 lights GPIO 42. Other boards park.
 bad_el:
     b       fault_blink
 
@@ -340,26 +261,13 @@ bad_el:
     movk    x0, #0x30d0, lsl #16
     msr     sctlr_el1, x0
     isb
-    // Stage 4: this core is at EL1. Next step enables FP and the stack.
-    mov     x21, #4
-    bl      mark
-    // The Rust compiler freely uses NEON registers (q0-q31) for things like
-    // memcpy and struct copies, even in no_std code. QEMU starts with FP/SIMD
-    // access trapped, and the first such instruction would raise an exception
-    // (and with no exception vectors set up, the kernel would just hang).
-    //
-    // CPACR_EL1 is the "Architectural Feature Access Control Register".
-    // Bits [21:20] are FPEN:
-    //   0b00 or 0b10 = trap FP/SIMD at EL0 and EL1
-    //   0b01         = trap at EL0 only
-    //   0b11         = never trap  <- what we want
-    mrs     x0, cpacr_el1       // x0 = current CPACR_EL1
-    orr     x0, x0, #(3 << 20)  // set FPEN bits [21:20] to 0b11
-    msr     cpacr_el1, x0       // write it back
-    isb                         // Instruction Synchronization Barrier: make
-                                // sure the change takes effect before the next
-                                // instruction runs (system register writes are
-                                // not guaranteed to be seen right away).
+    // Rust uses NEON for copies even in no_std. Access starts trapped, and
+    // the first NEON instruction would take an exception. FPEN is bits
+    // 21:20 of CPACR_EL1. 0b11 does not trap at EL0 or EL1.
+    mrs     x0, cpacr_el1
+    orr     x0, x0, #(3 << 20)
+    msr     cpacr_el1, x0
+    isb
 
     // -------------------------------------------------------------------------
     // Step 4: Set up the stack at its physical address.
@@ -376,9 +284,6 @@ bad_el:
     adrp    x1, __stack_top
     add     x1, x1, :lo12:__stack_top
     mov     sp, x1
-    // Stage 5: FP is on and SP is set. Next step zeros BSS and DMA.
-    mov     x21, #5
-    bl      mark
 
     // -------------------------------------------------------------------------
     // Step 5: Clear the .bss section, then .dma.
@@ -412,9 +317,6 @@ bad_el:
     b       6b
 
 4:
-    // Stage 6: BSS and DMA are zero. Next step builds the coarse tables.
-    mov     x21, #6
-    bl      mark
     // -------------------------------------------------------------------------
     // Step 6: Coarse page tables for the jump into the upper half.
     // -------------------------------------------------------------------------
@@ -549,9 +451,6 @@ bad_el:
     add     x0, x0, :lo12:early_l1_hi
     bl      clean_page
     dsb     sy
-    // Stage 7: tables are in memory. Next step turns the MMU on.
-    mov     x21, #7
-    bl      mark
 
     // -------------------------------------------------------------------------
     // Step 7: Turn the MMU on and jump to the high alias.
@@ -599,11 +498,9 @@ bad_el:
     movk    x0, #0x30d0, lsl #16
     msr     sctlr_el1, x0
     isb
-    // Stage 8: the MMU is on. This instruction was fetched through the
-    // identity map. Next step jumps to the high alias. The physical stub
-    // is still the vector base, and TTBR0 still maps it.
-    mov     x21, #8
-    bl      mark
+    // This instruction was fetched through the identity map. The next
+    // branch jumps to the high alias. The physical stub is still the
+    // vector base, and TTBR0 still maps it.
 
     // Label 9 is the first instruction fetched through TTBR1.
     adr     x0, 9f
@@ -616,11 +513,6 @@ bad_el:
     ic      iallu
     dsb     sy
     isb
-    // Stage 9: the high alias fetched. Next step installs the high vector
-    // base and drops the identity map. Blink before that drop so a fault
-    // here still runs the physical stub.
-    mov     x21, #9
-    bl      mark
     // High VBAR before TTBR0 is cleared. A fault in the gap used to fetch
     // the physical stub through a map that no longer existed.
     adrp    x0, exception_vectors
@@ -638,10 +530,7 @@ bad_el:
     tlbi    vmalle1
     dsb     sy
     isb
-    // Stage 10: identity map is gone. Next step is kernel_main. GPIO uses
-    // the high alias from here on, because SCTLR.M is set.
-    mov     x21, #10
-    bl      mark
+    // GPIO uses the high alias from here on, because SCTLR.M is set.
 
     // -------------------------------------------------------------------------
     // Step 8: Jump into Rust.
@@ -652,9 +541,8 @@ bad_el:
     mov     x0, x20
     bl      kernel_main
 
-    // kernel_main does not return. If it does, repeat stage 10 with the
-    // fault prefix. Virt has nothing to blink and fault_blink waits.
-    mov     x21, #10
+    // kernel_main does not return. If it does, Pi 4 lights the LED and
+    // every board waits. Virt and Pi 5 do not touch GPIO.
     b       fault_blink
 
 // x0 = level-0 table, x1 = level-1 table.
@@ -697,10 +585,9 @@ caches_off_el1:
 // board. This is the ARM ARM set/way loop (the same one Linux uses in
 // __flush_dcache_all) restricted to L1 data, and it cleans as well as
 // invalidates. CCSIDR values outside the Cortex-A72 L1D shape (2 ways,
-// 256 sets, 64-byte lines) are not walked. x19 holds the return address
-// across mark. x25-x28 hold the geometry across that call. x20-x22 stay.
+// 256 sets, 64-byte lines) are not walked. x25-x28 hold the geometry.
+// x20-x22 stay.
 pi4_cache_maint:
-    mov     x19, x30
     msr     csselr_el1, xzr
     isb
     mrs     x1, ccsidr_el1
@@ -711,10 +598,6 @@ pi4_cache_maint:
     clz     w27, w26
     mov     x28, #0x7fff
     and     x28, x28, x1, lsr #13
-    // Stage 2: geometry has been read. Next step is the L1 DC CISW loop,
-    // then the instruction cache. The blink uses the same delay as stage 1.
-    mov     x21, #2
-    bl      mark
     dsb     sy
     cmp     x26, #3
     b.hi    pi4_maint_ic
@@ -746,7 +629,6 @@ pi4_maint_ic:
     isb
     msr     csselr_el1, xzr
     isb
-    mov     x30, x19
     ret
 
 // Invalidate every data-cache level up to the point of coherency, by set
@@ -755,7 +637,8 @@ pi4_maint_ic:
 // ic iallu can refill from a stale unified L2 line. Lines are discarded,
 // not written back. A stuck or huge geometry stops after 1<<20 operations
 // so boot cannot spin here. Registers x0-x15 are scratch. x19-x28 are left
-// alone, including the stage in x21 and the Pi 4 flag in x22.
+// alone. x21 is the secondary cpu id when inval_l1 runs. x22 is the Pi 4
+// flag on the primary.
 // inval_l1 stops after the first level. Secondary cores use it so they
 // do not throw away the primary's shared L2 once that core has caches on.
 inval_caches:
@@ -844,15 +727,10 @@ gpio42_on:
     mov     w2, #0x400
     b       gpio_store
 
-gpio42_off:
-    movz    x1, #0x002C
-    movk    x1, #0xFE20, lsl #16
-    mov     w2, #0x400
-    b       gpio_store
-
-// Program the pin as an output. Leaf: the function-select update is inline
-// so a call from mark cannot lose its return address. The set happens
-// before the read. A hang on that load leaves the LED on.
+// Program the pin as an output. The function-select update is inline, so
+// this does not call: there is no stack on the fault path, and x16 is the
+// veneer register. The set happens before the read. A hang on that load
+// leaves the LED on.
 gpio42_output:
     movz    x1, #0x0020
     movk    x1, #0xFE20, lsl #16
@@ -911,12 +789,6 @@ gpio_out_tc:
     orr     x1, x1, x0
 gpio_out_wc:
     str     w2, [x1]
-    ret
-
-// Boot stages no longer blink. HDMI is the progress indicator. The calls
-// stay so the surrounding register saves do not move. x22 == 0 is virt
-// and Pi 5, which never touched the pin.
-mark:
     ret
 
 // Physical vector target. No stack. Pi 4 lights GPIO 42 once and waits.
@@ -980,34 +852,6 @@ early_vectors:
     b       fault_blink
     .balign 128
     b       fault_blink
-
-// Wait CNTFRQ >> x0 ticks. Leaf. Clobbers x12-x15 only. Elapsed time is a
-// subtract, not a deadline compare, so a wrapped absolute count cannot
-// stick. CNTFRQ of 0 uses 54 MHz, which is what the Pi armstub programs.
-// A counter that does not move stops after 1<<26 polls. The old cap was
-// 1<<30, long enough to look like a dark hang after the first flash.
-delay_shift:
-    mrs     x12, cntfrq_el0
-    cbnz    x12, delay_have_freq
-    movz    x12, #0xf980
-    movk    x12, #0x0337, lsl #16
-delay_have_freq:
-    lsr     x12, x12, x0
-    cbnz    x12, delay_have_ticks
-    mov     x12, #1
-delay_have_ticks:
-    mrs     x13, cntpct_el0
-    mov     x15, #1
-    lsl     x15, x15, #26
-delay_poll:
-    mrs     x14, cntpct_el0
-    sub     x14, x14, x13
-    cmp     x14, x12
-    b.hs    delay_shift_ret
-    subs    x15, x15, #1
-    b.ne    delay_poll
-delay_shift_ret:
-    ret
 
 // Clean and invalidate the 4 KiB page at x0, one cache line at a time.
 clean_page:

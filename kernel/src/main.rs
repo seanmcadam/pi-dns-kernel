@@ -58,19 +58,6 @@ use memory::ALLOCATOR;
 
 core::arch::global_asm!(include_str!("boot.s"));
 
-// 1 only on the Pi 4 image. Assembly does not load this word. The linker
-// script's BOOT_PI4_FLAG is patched into a movz, so a stale cache line
-// cannot hide it and the load address does not matter.
-#[used]
-#[no_mangle]
-#[cfg(feature = "board-pi4")]
-pub static BOOT_PI4: u64 = 1;
-
-#[used]
-#[no_mangle]
-#[cfg(not(feature = "board-pi4"))]
-pub static BOOT_PI4: u64 = 0;
-
 fn uart_write(s: &str) {
     console::write_str(s);
 }
@@ -254,15 +241,9 @@ pub extern "C" fn kernel_main(entry_el: u64) -> ! {
         Err(()) => uart_write("[ERROR] Log task failed\r\n"),
     }
 
-    // Log shutdown record now that log task is live
     #[cfg(feature = "board-pi4")]
     hdmi_hw::log_shutdown_record();
 
-    // Log HDMI warm reboot config (3 destinations: UART, LOG.TXT, FAN ring)
-    // announce: reaches UART immediately, synchronous write, cannot be dropped.
-    // logger::post(1,1,..): queued to log task with persist flag, reaches LOG.TXT and FAN ring.
-    // Post bare text (no prefix, no newline); log-el0 adds timestamp/level prefix.
-    // Drain loop below guarantees delivery before continuing, so lines cannot be lost.
     #[cfg(feature = "board-pi4")]
     {
         let mode = config_manager::hdmi_warm_reboot_mode();
@@ -289,9 +270,7 @@ pub extern "C" fn kernel_main(entry_el: u64) -> ! {
         }
     }
 
-    // Poll log task until queue drains. log-el0 yields after each line (main.rs:79),
-    // so poll_log() processes one line per call. Without this, consecutive early log
-    // lines stay queued and may be lost. Bounded at 256 iterations (QLEN*2).
+    // The log task is not on the poll loop yet, so drain or these lines stay queued.
     for _ in 0..256 {
         if logger::queue_empty() {
             break;

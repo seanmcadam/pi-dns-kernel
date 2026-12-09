@@ -14,7 +14,6 @@ extern "C" {
     static mut __crash_start: u8;
 }
 
-static ACTION: AtomicU32 = AtomicU32::new(0);
 static ARMED: AtomicBool = AtomicBool::new(false);
 static HELD: AtomicBool = AtomicBool::new(false);
 static STOPPED: AtomicBool = AtomicBool::new(false);
@@ -32,10 +31,6 @@ static ROLLBACK: AtomicBool = AtomicBool::new(false);
 static CLASSIFIED: AtomicBool = AtomicBool::new(false);
 static SEEN_STAGE: AtomicU32 = AtomicU32::new(0);
 static MOUNTED: AtomicBool = AtomicBool::new(false);
-
-const ACT_CONTINUE: u32 = 0;
-const ACT_FALLBACK: u32 = 1;
-const ACT_STAY: u32 = 2;
 
 fn boot_slot() -> &'static mut [u8] {
     unsafe {
@@ -90,7 +85,6 @@ pub fn classify(tryboot: bool, kernel: &str) {
         rec.stage = seen;
     }
     let rollback = boot_rec::allows_rollback(&rec, arrival);
-    ACTION.store(action_code(action), Ordering::Release);
     ROLLBACK.store(rollback, Ordering::Release);
     CLASSIFIED.store(true, Ordering::Release);
     remember(&rec);
@@ -117,7 +111,6 @@ pub fn forget() {
     } else if stopped != 0 {
         rec.stage = stopped;
     }
-    ACTION.store(ACT_CONTINUE, Ordering::Release);
     ROLLBACK.store(false, Ordering::Release);
     CLASSIFIED.store(true, Ordering::Release);
     remember(&rec);
@@ -435,7 +428,6 @@ pub fn keepalive() {
 }
 
 fn abandon(text: &str) {
-    ACTION.store(ACT_STAY, Ordering::Release);
     if let Some(mut rec) = saved() {
         rec.fallback = boot_rec::FB_ABANDONED;
         remember(&rec);
@@ -524,14 +516,6 @@ fn arrival(tryboot: bool, kernel: &str, prev: Option<Rec>, image: [u8; 16]) -> b
         return boot_rec::Arrival::Other;
     }
     boot_rec::Arrival::Same
-}
-
-fn action_code(action: Action) -> u32 {
-    match action {
-        Action::Continue => ACT_CONTINUE,
-        Action::Fallback => ACT_FALLBACK,
-        Action::Stay => ACT_STAY,
-    }
 }
 
 fn raw_line(bytes: &[u8]) {
