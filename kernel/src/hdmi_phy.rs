@@ -4,32 +4,8 @@
 //! `drivers/gpu/drm/vc4/vc4_hdmi_phy.c` (raspberrypi linux rpi-6.12.y).
 //! No MMIO. The kernel applies the words; tests check them.
 
-/// `HSM_MIN_CLOCK_FREQ` in `vc4_hdmi.c`.
-pub const HSM_MIN_HZ: u64 = 120_000_000;
-
 /// `OSCILLATOR_FREQUENCY` in `vc4_hdmi_phy.c`.
 const OSCILLATOR_HZ: u64 = 54_000_000;
-
-/// `vc4_hdmi_encoder_pre_crtc_configure`: `max(HSM_MIN, tmds/100*101)`.
-pub fn hsm_rate_hz(tmds_hz: u64) -> u64 {
-    let scaled = tmds_hz / 100 * 101;
-    if scaled > HSM_MIN_HZ {
-        scaled
-    } else {
-        HSM_MIN_HZ
-    }
-}
-
-/// `vc4_hdmi_encoder_pre_crtc_configure` pixel-BVB minimum.
-pub fn bvb_rate_hz(tmds_hz: u64) -> u64 {
-    if tmds_hz > 297_000_000 {
-        300_000_000
-    } else if tmds_hz > 148_500_000 {
-        150_000_000
-    } else {
-        75_000_000
-    }
-}
 
 /// `phy_get_vco_freq`. `None` when `clock` is 0 or the divider does not
 /// fit the 8-bit `HDMI_TX_PHY_CLK_DIV` field.
@@ -357,21 +333,6 @@ impl Builder {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn hsm_floor_and_one_percent() {
-        assert_eq!(hsm_rate_hz(0), HSM_MIN_HZ);
-        assert_eq!(hsm_rate_hz(100_000_000), HSM_MIN_HZ);
-        assert_eq!(hsm_rate_hz(148_500_000), 149_985_000);
-    }
-
-    #[test]
-    fn bvb_buckets_match_linux() {
-        assert_eq!(bvb_rate_hz(148_500_000), 75_000_000);
-        assert_eq!(bvb_rate_hz(148_500_001), 150_000_000);
-        assert_eq!(bvb_rate_hz(297_000_000), 150_000_000);
-        assert_eq!(bvb_rate_hz(297_000_001), 300_000_000);
-    }
 
     #[test]
     fn vco_for_148_5_mhz() {

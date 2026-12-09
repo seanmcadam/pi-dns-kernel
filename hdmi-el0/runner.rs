@@ -16,7 +16,6 @@ const SET_OFFSET: u32 = 0x0004_8009;
 const ALLOCATE: u32 = 0x0004_0001;
 const GET_PITCH: u32 = 0x0004_0008;
 const RELEASE: u32 = 0x0004_8001;
-const GET_EDID: u32 = 0x0003_0020;
 
 #[no_mangle]
 pub extern "C" fn rust_main() -> ! {
@@ -55,7 +54,6 @@ struct Fb {
 }
 
 fn connect() -> Option<Fb> {
-    let _edid = read_edid();
     let mut msg = [0u32; 40];
     let n = build_alloc(&mut msg);
     if mailbox(&mut msg[..n]) < 0 {
@@ -139,33 +137,6 @@ fn text_of(buf: &[u8], n: i64) -> &str {
     let n = n as usize;
     let n = if n < buf.len() { n } else { buf.len() };
     core::str::from_utf8(&buf[..n]).unwrap_or("")
-}
-
-fn read_edid() -> Option<edid::Timing> {
-    let mut msg = [0u32; 48];
-    // size, code, tag, value bytes, request/response, 34 value words, end tag
-    let words = 2 + 3 + 34 + 1;
-    msg[0] = (words * 4) as u32;
-    msg[2] = GET_EDID;
-    msg[3] = 34 * 4;
-    if mailbox(&mut msg[..words]) < 0 {
-        return None;
-    }
-    let data = tag_words(&msg[..words], GET_EDID)?;
-    if data.len() < 34 || data[1] != 0 {
-        return None;
-    }
-    let mut block = [0u8; 128];
-    let mut i = 0;
-    while i < 32 {
-        let word = data[2 + i];
-        block[i * 4] = word as u8;
-        block[i * 4 + 1] = (word >> 8) as u8;
-        block[i * 4 + 2] = (word >> 16) as u8;
-        block[i * 4 + 3] = (word >> 24) as u8;
-        i += 1;
-    }
-    edid::preferred(&block)
 }
 
 fn build_alloc(msg: &mut [u32]) -> usize {

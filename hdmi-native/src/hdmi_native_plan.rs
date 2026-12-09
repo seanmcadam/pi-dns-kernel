@@ -1039,16 +1039,21 @@ fn displist(channel: u8) -> u16 {
     0x20 + u16::from(channel) * 4
 }
 
-fn hsm_rate(tmds: u64) -> u64 {
+/// `HSM_MIN_CLOCK_FREQ` in `vc4_hdmi.c`.
+pub const HSM_MIN_HZ: u64 = 120_000_000;
+
+/// `vc4_hdmi_encoder_pre_crtc_configure`: `max(HSM_MIN, tmds/100*101)`.
+pub fn hsm_rate(tmds: u64) -> u64 {
     let scaled = tmds / 100 * 101;
-    if scaled > 120_000_000 {
+    if scaled > HSM_MIN_HZ {
         scaled
     } else {
-        120_000_000
+        HSM_MIN_HZ
     }
 }
 
-fn bvb_rate(tmds: u64) -> u64 {
+/// `vc4_hdmi_encoder_pre_crtc_configure` pixel-BVB minimum.
+pub fn bvb_rate(tmds: u64) -> u64 {
     if tmds > 297_000_000 {
         300_000_000
     } else if tmds > 148_500_000 {
@@ -1517,6 +1522,21 @@ mod tests {
         input = hdmi_1080p();
         input.timing.h_front = 87;
         assert!(plan(&input).is_none());
+    }
+
+    #[test]
+    fn hsm_floor_and_one_percent() {
+        assert_eq!(hsm_rate(0), HSM_MIN_HZ);
+        assert_eq!(hsm_rate(100_000_000), HSM_MIN_HZ);
+        assert_eq!(hsm_rate(148_500_000), 149_985_000);
+    }
+
+    #[test]
+    fn bvb_buckets_match_linux() {
+        assert_eq!(bvb_rate(148_500_000), 75_000_000);
+        assert_eq!(bvb_rate(148_500_001), 150_000_000);
+        assert_eq!(bvb_rate(297_000_000), 150_000_000);
+        assert_eq!(bvb_rate(297_000_001), 300_000_000);
     }
 
     #[test]

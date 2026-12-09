@@ -42,9 +42,7 @@ pub const HDMI_LAST_H: u32 = 480;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum HdmiStep {
     Keep,
-    PowerCycle,
     QueryAgain,
-    Fallback,
     Stop,
 }
 

@@ -8,7 +8,6 @@ pub const RECORD_LEN: usize = 108;
 
 /// Shutdown record for clean_shutdown_before_reboot results.
 /// 108-byte binary structure written to HDMIREC.BIN.
-/// Stores both pre-shutdown working values (phy0_pre, pwr0_pre, etc.) and post-shutdown results.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShutdownRecord {
@@ -24,23 +23,23 @@ pub struct ShutdownRecord {
     pub hd_post: u32,
     pub phy0_post: u32,
     pub phy1_post: u32,
-    // Pre-shutdown working values (captured before blank/release/power-down)
-    pub phy0_pre: u32, // PHY_RESET port 0 before shutdown
-    pub pwr0_pre: u32, // PHY_POWER port 0 before shutdown
-    pub phy1_pre: u32, // PHY_RESET port 1 before shutdown
-    pub pwr1_pre: u32, // PHY_POWER port 1 before shutdown
-    pub hsm_pre: u32,  // CM_HSMCTL before shutdown
-    pub pm_pre: u32,   // PM_HDMI before shutdown
-    // Final readback values (after mode sequence, wait, and readback)
-    pub phy0_final: u32,  // PHY_RESET port 0 final readback
-    pub pwr0_final: u32,  // PHY_POWER port 0 final readback
-    pub phy1_final: u32,  // PHY_RESET port 1 final readback
-    pub pwr1_final: u32,  // PHY_POWER port 1 final readback
-    pub pv2_final: u32,   // PV2 (pixelvalve2) PV_CONTROL final
-    pub pv4_final: u32,   // PV4 (pixelvalve4) PV_CONTROL final
-    pub mode: u32,        // Effective warm reboot mode (0/1/2)
-    pub notify_ok: u32,   // Mailbox notify result: 1=ok, 0=err
-    pub notify_code: u32, // Mailbox notify code
+    // Captured before blank, release, and power-down.
+    pub phy0_pre: u32, // PHY_RESET port 0
+    pub pwr0_pre: u32, // PHY_POWER port 0
+    pub phy1_pre: u32, // PHY_RESET port 1
+    pub pwr1_pre: u32, // PHY_POWER port 1
+    pub hsm_pre: u32,  // CM_HSMCTL
+    pub pm_pre: u32,   // PM_HDMI
+    // Read back after the mode sequence.
+    pub phy0_final: u32, // PHY_RESET port 0
+    pub pwr0_final: u32, // PHY_POWER port 0
+    pub phy1_final: u32, // PHY_RESET port 1
+    pub pwr1_final: u32, // PHY_POWER port 1
+    pub pv2_final: u32,  // pixelvalve2 PV_CONTROL
+    pub pv4_final: u32,  // pixelvalve4 PV_CONTROL
+    pub mode: u32,       // warm reboot mode 0/1/2
+    pub notify_ok: u32,  // 1=ok, 0=err
+    pub notify_code: u32,
 }
 
 impl Default for ShutdownRecord {
@@ -225,30 +224,6 @@ pub fn classify_record(buf: &[u8]) -> (RecordClassification, Option<ShutdownReco
     }
 }
 
-/// Clock rate decision: whether to set a new rate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ClockRateDecision {
-    NoChange,
-    SetRate(u32),
-}
-
-/// Decide HSM clock rate: if cur >= 120 MHz, leave alone; else set to 120 MHz capped at max.
-pub fn decide_hsm_clock_rate(current_hz: u32, max_hz: u32) -> ClockRateDecision {
-    const HSM_MIN: u32 = 120_000_000;
-
-    if current_hz >= HSM_MIN {
-        return ClockRateDecision::NoChange;
-    }
-
-    let target = if max_hz > 0 && max_hz < HSM_MIN {
-        max_hz
-    } else {
-        HSM_MIN
-    };
-
-    ClockRateDecision::SetRate(target)
-}
-
 /// Check if HOTPLUG register shows connected display.
 /// Bit 0 indicates connected, but 0xffffffff (MISS) is a faulting read.
 fn hpd(v: u32) -> bool {
@@ -260,13 +235,6 @@ fn hpd(v: u32) -> bool {
 /// Uses HPD-only decision (no pixel-valve fallback) to avoid updating from stale pv bit 0 when HPD is gone.
 pub fn should_update_last_shut_from_hotplug(hot0: u32, hot1: u32, hi0: u32, hi1: u32) -> bool {
     hpd(hot0) || hpd(hot1) || hpd(hi0) || hpd(hi1)
-}
-
-/// Legacy: decide whether to update last_shut snapshot from cached port_mask.
-/// Returns true if should update, false if should skip to preserve good snapshot.
-/// DEPRECATED: Use should_update_last_shut_from_hotplug() instead - port_mask is a boot-time cache.
-pub fn should_update_last_shut(port_mask: u8) -> bool {
-    port_mask != 0
 }
 
 #[cfg(test)]
@@ -438,30 +406,6 @@ mod tests {
     }
 
     #[test]
-    fn clock_rate_cur_already_above_min() {
-        let decision = decide_hsm_clock_rate(163_000_000, 200_000_000);
-        assert_eq!(decision, ClockRateDecision::NoChange);
-    }
-
-    #[test]
-    fn clock_rate_cur_zero_max_zero() {
-        let decision = decide_hsm_clock_rate(0, 0);
-        assert_eq!(decision, ClockRateDecision::SetRate(120_000_000));
-    }
-
-    #[test]
-    fn clock_rate_cur_below_min_max_below_min() {
-        let decision = decide_hsm_clock_rate(50_000_000, 100_000_000);
-        assert_eq!(decision, ClockRateDecision::SetRate(100_000_000));
-    }
-
-    #[test]
-    fn clock_rate_cur_zero_max_above_min() {
-        let decision = decide_hsm_clock_rate(0, 200_000_000);
-        assert_eq!(decision, ClockRateDecision::SetRate(120_000_000));
-    }
-
-    #[test]
     fn shutdown_record_zeroed_reads_as_none() {
         // Zeroed/invalidated record should decode as None (magic==0)
         let buf = [0u8; 48];
@@ -514,17 +458,6 @@ mod tests {
         let decoded = rec_opt.unwrap();
         assert_eq!(decoded.magic, ShutdownRecord::MAGIC);
         assert_eq!(decoded.ran, 1);
-    }
-
-    #[test]
-    fn should_update_when_up() {
-        assert!(should_update_last_shut(1));
-        assert!(should_update_last_shut(0xff));
-    }
-
-    #[test]
-    fn should_not_update_when_down() {
-        assert!(!should_update_last_shut(0));
     }
 
     #[test]
