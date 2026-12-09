@@ -14,6 +14,7 @@ pub mod compact;
 pub mod fetch_log;
 pub mod http;
 pub mod random;
+pub mod redirect;
 
 pub const URL_MAX: usize = 8;
 /// Lists named in `BLOCK.JSN`. Status rows stay at [`URL_MAX`].

@@ -39,12 +39,29 @@ const DHCP_PARAMS: &[u8] = &[1, 3, 6, 42];
 /// 0 absent, 1 waiting, 2 leased, 3 fallback, 4 static.
 static DHCP_PHASE: AtomicU8 = AtomicU8::new(0);
 static DHCP_IP: AtomicU32 = AtomicU32::new(0);
+/// Prefix installed with [`DHCP_IP`]. Zero until a lease, a fallback, or a
+/// static config stores one. The block downloader uses it for redirect checks.
+static IFACE_MASK: AtomicU32 = AtomicU32::new(0);
 
 /// True once a static address, a DHCP lease, or the DHCP fallback is
 /// installed. Health probes stay quiet until then: there is no route,
 /// and the pre-lease resolver list is not the one the lease will keep.
 pub fn has_address() -> bool {
     DHCP_IP.load(Ordering::Relaxed) != 0
+}
+
+/// Address and mask currently installed. Both are zero before a lease, a
+/// DHCP fallback, or a static config.
+pub fn iface_net() -> ([u8; 4], [u8; 4]) {
+    (
+        DHCP_IP.load(Ordering::Relaxed).to_be_bytes(),
+        IFACE_MASK.load(Ordering::Relaxed).to_be_bytes(),
+    )
+}
+
+fn store_iface(ip: [u8; 4], mask: [u8; 4]) {
+    DHCP_IP.store(u32::from_be_bytes(ip), Ordering::Relaxed);
+    IFACE_MASK.store(u32::from_be_bytes(mask), Ordering::Relaxed);
 }
 static ANNOUNCED: AtomicBool = AtomicBool::new(false);
 static ARP_PERIOD_MS: AtomicU64 = AtomicU64::new(0);
@@ -117,7 +134,7 @@ pub fn init(config: &crate::config_manager::NetworkConfig) -> Result<(), Network
             stack.configure_static(ip, netmask, gateway);
             crate::config_manager::note_lease(ip);
             DHCP_PHASE.store(4, Ordering::Relaxed);
-            DHCP_IP.store(u32::from_be_bytes(ip), Ordering::Relaxed);
+            store_iface(ip, netmask);
             log::info!(
                 "Network configured with static IP: {}.{}.{}.{}",
                 ip[0],
@@ -136,7 +153,7 @@ pub fn init(config: &crate::config_manager::NetworkConfig) -> Result<(), Network
             log::info!("Starting DHCP");
             console_line("[OK] DHCP waiting for a lease");
             DHCP_PHASE.store(1, Ordering::Relaxed);
-            DHCP_IP.store(0, Ordering::Relaxed);
+            store_iface([0, 0, 0, 0], [0, 0, 0, 0]);
             let mut dhcp = dhcpv4::Socket::new();
             dhcp.set_parameter_request_list(DHCP_PARAMS);
             let mut retry = dhcpv4::RetryConfig::default();
@@ -256,7 +273,7 @@ fn poll_device_inner(state: &mut NetworkState) {
             state.stack.configure_static(ip, mask, gateway);
             crate::config_manager::note_lease(ip);
             DHCP_PHASE.store(2, Ordering::Relaxed);
-            DHCP_IP.store(u32::from_be_bytes(ip), Ordering::Relaxed);
+            store_iface(ip, mask);
             let prefix: u32 = mask.iter().map(|byte| byte.count_ones()).sum();
             log::info!(
                 "DHCP configured {}.{}.{}.{}/{} gateway {}.{}.{}.{}",
@@ -331,7 +348,7 @@ fn poll_device_inner(state: &mut NetworkState) {
                 .configure_static(fallback_ip, fallback_netmask, fallback_gateway);
             crate::config_manager::note_lease(fallback_ip);
             DHCP_PHASE.store(3, Ordering::Relaxed);
-            DHCP_IP.store(u32::from_be_bytes(fallback_ip), Ordering::Relaxed);
+            store_iface(fallback_ip, fallback_netmask);
             // The console line is written here, before the log task prints
             // the same address. The two writers share the UART, and a
             // concurrent copy splits the octets the boot log is parsed for.

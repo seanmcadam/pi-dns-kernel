@@ -198,6 +198,25 @@ fn resolvers(out: &mut [[u8; 4]]) -> usize {
     ntp::parse_resolvers(&buf[..end], out)
 }
 
+/// Interface address and mask. Block op 18. A short read leaves both zero,
+/// so a cross-host redirect still refuses the special ranges and any
+/// resolver address, and does not invent a subnet.
+fn iface_scope() -> blocklist::redirect::Scope {
+    let mut buf = [0u8; 8];
+    let n = block(18, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0, 0);
+    if n != 8 {
+        return blocklist::redirect::Scope {
+            own: [0; 4],
+            mask: [0; 4],
+        };
+    }
+    let mut own = [0u8; 4];
+    let mut mask = [0u8; 4];
+    own.copy_from_slice(&buf[..4]);
+    mask.copy_from_slice(&buf[4..]);
+    blocklist::redirect::Scope { own, mask }
+}
+
 fn read_soft(name: &str, off: u64, buf: &mut [u8]) -> i64 {
     let mut tries = 0;
     loop {
@@ -543,11 +562,16 @@ fn read_back(expect: u64, len: u64) -> bool {
     check == expect
 }
 
-fn refresh_one(url: &str, dns: &[[u8; 4]], unix: i64) -> Result<(), &'static str> {
+fn refresh_one(
+    url: &str,
+    dns: &[[u8; 4]],
+    unix: i64,
+    scope: blocklist::redirect::Scope,
+) -> Result<(), &'static str> {
     let mut total = 0usize;
     let mut hash = 0xcbf29ce484222325u64;
     let mut started = false;
-    fetch::download(url, unix, dns, |chunk| {
+    fetch::download(url, unix, dns, scope, |chunk| {
         if chunk.is_empty() {
             return Ok(());
         }
@@ -768,6 +792,7 @@ pub extern "C" fn rust_main() -> ! {
         if cfg.enabled && sys(NET_READY, 0, 0, 0, 0, 0, 0) == 1 {
             let mut servers = [[0u8; 4]; 16];
             let servers_n = resolvers(&mut servers);
+            let scope = iface_scope();
             let mut changed = false;
             for (i, list) in cfg.lists.iter().enumerate() {
                 if i >= NLIST || !list.enabled {
@@ -788,7 +813,7 @@ pub extern "C" fn rust_main() -> ! {
                 if !due || (next[i] != 0 && (unix <= 0 || unix < next[i])) || now < hold[i] {
                     continue;
                 }
-                match refresh_one(url, &servers[..servers_n], unix) {
+                match refresh_one(url, &servers[..servers_n], unix, scope) {
                     Ok(()) => {
                         errors[i] = "";
                         changed = true;
@@ -805,7 +830,13 @@ pub extern "C" fn rust_main() -> ! {
                             next[i] = unix.saturating_add(FETCH_RETRY_SECS as i64);
                         }
                         hold[i] = now.saturating_add(FETCH_RETRY_MS);
-                        log_fetch(url, Some(err));
+                        // An address refusal is one fixed line. The list URL
+                        // can carry a query, and that line does not print it.
+                        if let Some(line) = blocklist::redirect::log_for(err) {
+                            log(line);
+                        } else {
+                            log_fetch(url, Some(err));
+                        }
                     }
                 }
             }

@@ -184,7 +184,7 @@ test_title() {
         69) echo "BLOCK.JSN migrates once and then wins" ;;
         70) echo "Missing BLOCK.JSN is visible, and the first list creates it" ;;
         71) echo "BLOCK.DB is saved, loaded at boot, and a bad image is not published" ;;
-        72) echo "Redirected block list, chunked body, failed fetch keeps the cache" ;;
+        72) echo "Redirected block list, chunked body, failed fetch keeps the cache, cross-host redirect refused" ;;
         73) echo "Shared state panel on the console model and /status" ;;
         *) echo "" ; return 1 ;;
     esac
@@ -389,7 +389,7 @@ if grep -q "DNS Server ready" qemu/boot-output.txt && \
    grep -q "MMU and caches enabled" qemu/boot-output.txt && \
    grep -q "Entered at EL1" qemu/boot-output.txt && \
    grep -q "Running at EL1" qemu/boot-output.txt && \
-   grep -q "version 0.5.11" qemu/boot-output.txt && \
+   grep -q "version 0.5.12" qemu/boot-output.txt && \
    grep -q "boot unknown" qemu/boot-output.txt; then
     echo "✓ Kernel booted successfully"
     TESTS_PASSED=$((TESTS_PASSED + 1))
@@ -503,7 +503,7 @@ echo "Test 5: HTTP GET /status"
 if command -v curl &> /dev/null; then
     if timeout 5 curl -s -u admin:admin http://127.0.0.1:${HTTP_HOST_PORT}/status > qemu/http-status.txt 2>&1; then
         RESULT=$(cat qemu/http-status.txt)
-        if echo "$RESULT" | grep -q '"status":"running"' && echo "$RESULT" | grep -q '"version":"0.5.11"'; then
+        if echo "$RESULT" | grep -q '"status":"running"' && echo "$RESULT" | grep -q '"version":"0.5.12"'; then
             echo "✓ HTTP request successful, server is running"
             TESTS_PASSED=$((TESTS_PASSED + 1))
         else
@@ -704,7 +704,7 @@ if html.lstrip().startswith("{"):
 if forced.get("status") != "running" or plain.get("status") != "running":
     print("json", forced.get("status"), plain.get("status"))
     sys.exit(1)
-if forced.get("version") != plain.get("version") or "0.5.11" not in html:
+if forced.get("version") != plain.get("version") or "0.5.12" not in html:
     print("version", forced.get("version"), plain.get("version"))
     sys.exit(1)
 if "<pre>" not in dns_page or "&quot;upstreams&quot;: [" not in dns_page:
@@ -3299,12 +3299,12 @@ def uptime():
     return json.loads(page)
 
 status, home, _ = req("GET", "/")
-if status != 200 or b'href="/firmware"' not in home or b"0.5.11" not in home:
+if status != 200 or b'href="/firmware"' not in home or b"0.5.12" not in home:
     fail("home missing firmware link %s" % home[:300])
 status, page, _ = req("GET", "/firmware")
 if status != 200 or b"Firmware update" not in page or b"FWTEST.BIN" not in page:
     fail("firmware page %s %s" % (status, page[:300]))
-if b"tryboot flag: no" not in page or b"confirm('Reboot this machine?')" not in page or b"0.5.11" not in page or b"Promote" not in page or b"Rollback" not in page or b'name="csrf" value="' not in page:
+if b"tryboot flag: no" not in page or b"confirm('Reboot this machine?')" not in page or b"0.5.12" not in page or b"Promote" not in page or b"Rollback" not in page or b'name="csrf" value="' not in page:
     fail("firmware page flags %s" % page[:400])
 mark = b'name="csrf" value="'
 TOKEN = page[page.find(mark) + len(mark):].split(b'"', 1)[0].decode()
@@ -3327,7 +3327,7 @@ doc = uptime()
 for key in ("version", "fw_staged", "fw_bytes", "fw_backup", "fw_tryboot", "fw_tryboot_hw", "fw_tryboot_file", "fw_temp", "fw_sha256", "fw_result", "fw_phase", "fw_progress", "fw_total", "fw_booted", "fw_boot_sha256", "fw_bak"):
     if key not in doc:
         fail("status missing %s" % key)
-if doc["fw_backup"] != 1 or doc["fw_tryboot_hw"] != 0 or doc["fw_tryboot"] != 0 or doc["fw_tryboot_file"] != 0 or doc["fw_staged"] != 0 or doc["version"] != "0.5.11" or doc["fw_booted"] != "unknown":
+if doc["fw_backup"] != 1 or doc["fw_tryboot_hw"] != 0 or doc["fw_tryboot"] != 0 or doc["fw_tryboot_file"] != 0 or doc["fw_staged"] != 0 or doc["version"] != "0.5.12" or doc["fw_booted"] != "unknown":
     fail("initial firmware status %s" % doc)
 if doc.get("fs_mounted") != 1 or doc.get("sd_state") != "virtio" or doc.get("sd_blocks", 0) < 1 or doc.get("sd_error") != "" or doc.get("sd_mode") != "none" or doc.get("sd_clock_hz") != 0:
     fail("sd status %s" % {k: doc.get(k) for k in ("sd_state", "sd_error", "sd_blocks", "fs_mounted", "sd_mode", "sd_clock_hz")})
@@ -3579,12 +3579,12 @@ while time.time() < deadline:
         serial = open(serial_path, "rb").read()
         if b"power: reboot" not in serial or b"power: psci reset" not in serial:
             fail("firmware reboot did not log the reset")
-        if doc.get("fw_booted") != "unknown" or doc.get("fw_result") == "reboot requested" or doc.get("version") != "0.5.11":
+        if doc.get("fw_booted") != "unknown" or doc.get("fw_result") == "reboot requested" or doc.get("version") != "0.5.12":
             fail("boot report %s" % {k: doc.get(k) for k in ("fw_booted", "fw_result", "version")})
         if doc.get("fw_result") != "normal boot":
             fail("stale reboot result %s" % doc.get("fw_result"))
         serial_now = open(serial_path, "rb").read()
-        if b"version 0.5.11" not in serial_now or b"boot unknown" not in serial_now:
+        if b"version 0.5.12" not in serial_now or b"boot unknown" not in serial_now:
             fail("boot log missing version")
         print("reboot", before, doc["uptime"], "banners", old_n, new_n)
         break
@@ -7201,6 +7201,12 @@ class A(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
+        if self.path.split("?", 1)[0] == "/cross":
+            self.send_response(302)
+            self.send_header("Location", "http://10.0.2.4/stolen")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         self.send_response(404)
         self.send_header("Content-Length", "0")
         self.end_headers()
@@ -7297,6 +7303,7 @@ import sys
 port = sys.argv[1]
 go = "http://10.0.2.2:%s/go" % port
 loop = "http://10.0.2.2:%s/loop" % port
+cross = "http://10.0.2.2:%s/cross" % port
 def fnv(url):
     h = 0x811C9DC5
     for byte in url.encode():
@@ -7304,20 +7311,26 @@ def fnv(url):
         h = (h * 0x01000193) & 0xFFFFFFFF
     return "%08X" % h
 old = b"0.0.0.0 old.example\n"
+kept = b"0.0.0.0 cross.example\n"
 open("/tmp/redir-old.lst", "wb").write(old)
 open("/tmp/redir-old.nfo", "w").write("v1 %d 1\n" % len(old))
-open("/tmp/redir-names.txt", "w").write("%s %s\n%s %s\n" % (fnv(go), go, fnv(loop), loop))
-open("/tmp/REDIR.IDX", "w").write("%s.LST %s\n%s.LST %s\n" % (fnv(go), go, fnv(loop), loop))
+open("/tmp/redir-cross.lst", "wb").write(kept)
+open("/tmp/redir-cross.nfo", "w").write("v1 %d 1\n" % len(kept))
+open("/tmp/redir-names.txt", "w").write("%s %s\n%s %s\n%s %s\n" % (fnv(go), go, fnv(loop), loop, fnv(cross), cross))
+open("/tmp/REDIR.IDX", "w").write("%s.LST %s\n%s.LST %s\n%s.LST %s\n" % (fnv(go), go, fnv(loop), loop, fnv(cross), cross))
 PY
 GO_NAME=$(awk 'NR==1{print $1}' /tmp/redir-names.txt)
 LOOP_NAME=$(awk 'NR==2{print $1}' /tmp/redir-names.txt)
+CROSS_NAME=$(awk 'NR==3{print $1}' /tmp/redir-names.txt)
 cat > /tmp/redir-config.json <<EOF
-{"version":1,"network":{"mode":"dhcp","ip":"10.0.2.15","netmask":"255.255.255.0","gateway":"10.0.2.2","timeout_ms":3000},"dns":{"cache_size":1024,"cache_reap_interval_secs":5,"upstreams":["8.8.8.8","10.0.2.3"],"blocklist":[],"records":[{"name":"test.local","type":"A","value":"192.168.1.100","ttl":300}]},"http":{"port":80,"username":"admin","password":"admin"},"display":{"vnc":0,"vnc_port":5900,"vnc_password":"","hdmi":0},"ntp":{"servers":["10.0.2.2:${REDIR_NTP}"],"interval_secs":30,"serve":0},"block":{"enabled":1,"refresh_secs":3600,"urls":["http://10.0.2.2:${REDIR_A}/go","http://10.0.2.2:${REDIR_A}/loop"],"allow":["plain.example"]}}
+{"version":1,"network":{"mode":"dhcp","ip":"10.0.2.15","netmask":"255.255.255.0","gateway":"10.0.2.2","timeout_ms":3000},"dns":{"cache_size":1024,"cache_reap_interval_secs":5,"upstreams":["8.8.8.8","10.0.2.3"],"blocklist":[],"records":[{"name":"test.local","type":"A","value":"192.168.1.100","ttl":300}]},"http":{"port":80,"username":"admin","password":"admin"},"display":{"vnc":0,"vnc_port":5900,"vnc_password":"","hdmi":0},"ntp":{"servers":["10.0.2.2:${REDIR_NTP}"],"interval_secs":30,"serve":0},"block":{"enabled":1,"refresh_secs":3600,"urls":["http://10.0.2.2:${REDIR_A}/go","http://10.0.2.2:${REDIR_A}/loop","http://10.0.2.2:${REDIR_A}/cross"],"allow":["plain.example"]}}
 EOF
 mcopy -i qemu/redir-disk.img@@${REDIR_OFF} /tmp/redir-config.json ::CONFIG.JSN
 mcopy -i qemu/redir-disk.img@@${REDIR_OFF} /tmp/REDIR.IDX ::BLOCK.IDX
 mcopy -i qemu/redir-disk.img@@${REDIR_OFF} /tmp/redir-old.lst "::${LOOP_NAME}.LST"
 mcopy -i qemu/redir-disk.img@@${REDIR_OFF} /tmp/redir-old.nfo "::${LOOP_NAME}.NFO"
+mcopy -i qemu/redir-disk.img@@${REDIR_OFF} /tmp/redir-cross.lst "::${CROSS_NAME}.LST"
+mcopy -i qemu/redir-disk.img@@${REDIR_OFF} /tmp/redir-cross.nfo "::${CROSS_NAME}.NFO"
 REDIR_FWD="hostfwd=udp::${REDIR_DNS}-:53,hostfwd=tcp::${REDIR_HTTP}-:80"
 timeout 180 qemu-system-aarch64 \
     -M virt,gic-version=2 -cpu cortex-a72 -smp 4 -m 512M \
@@ -7358,6 +7371,14 @@ def dig(name):
     except Exception as exc:
         return str(exc)
 
+def cross_err(doc):
+    if not doc:
+        return ""
+    for row in doc.get("block_urls") or []:
+        if str(row.get("url") or "").endswith("/cross"):
+            return row.get("error") or ""
+    return ""
+
 doc = None
 for _ in range(80):
     doc = status()
@@ -7367,13 +7388,16 @@ for _ in range(80):
         serial = b""
     ads = dig("ads.example")
     old = dig("old.example")
+    crossed = dig("cross.example")
     if (doc and doc.get("time_synced") == 1 and doc.get("block_domains", 0) >= 4
-            and ads == "0.0.0.0" and old == "0.0.0.0"
-            and b"block fetched" in serial and b"block fetch failed" in serial):
+            and ads == "0.0.0.0" and old == "0.0.0.0" and crossed == "0.0.0.0"
+            and cross_err(doc) == "redirect own subnet"
+            and b"block fetched" in serial and b"block fetch failed" in serial
+            and b"block redirect refused: own subnet" in serial):
         break
     time.sleep(0.5)
 else:
-    fail("redirect %s ads=%s old=%s" % (
+    fail("redirect %s ads=%s old=%s cross=%s err=%s" % (
         None if doc is None else {
             "synced": doc.get("time_synced"),
             "domains": doc.get("block_domains"),
@@ -7381,6 +7405,8 @@ else:
         },
         dig("ads.example"),
         dig("old.example"),
+        dig("cross.example"),
+        cross_err(doc),
     ))
 if dig("kept.example") != "0.0.0.0":
     fail("kept %s" % dig("kept.example"))
@@ -7398,19 +7424,23 @@ then
 fi
 kill "$REDIR_PID" 2>/dev/null || true
 wait "$REDIR_PID" 2>/dev/null || true
-if [ "$REDIR_OK" -eq 1 ] && ! python3 - "$REDIR_OFF" qemu/redir-disk.img "$GO_NAME" "$LOOP_NAME" <<'PY'
+if [ "$REDIR_OK" -eq 1 ] && ! python3 - "$REDIR_OFF" qemu/redir-disk.img "$GO_NAME" "$LOOP_NAME" "$CROSS_NAME" <<'PY'
 import subprocess, sys
-off, img, go, loop = sys.argv[1:]
+off, img, go, loop, cross = sys.argv[1:]
 spec = "%s@@%s" % (img, off)
 got = subprocess.check_output(["mcopy", "-i", spec, "::%s.LST" % go, "-"])
 old = subprocess.check_output(["mcopy", "-i", spec, "::%s.LST" % loop, "-"])
+kept = subprocess.check_output(["mcopy", "-i", spec, "::%s.LST" % cross, "-"])
 want = b"0.0.0.0 ads.example\n0.0.0.0 kept.example\nplain.example\n"
 seed = b"0.0.0.0 old.example\n"
+cross_seed = b"0.0.0.0 cross.example\n"
 if got != want:
     sys.exit("decoded list %r" % got[:80])
 if old != seed:
     sys.exit("loop cache replaced %r" % old[:80])
-print("files", go, loop)
+if kept != cross_seed:
+    sys.exit("cross cache replaced %r" % kept[:80])
+print("files", go, loop, cross)
 PY
 then
     REDIR_OK=0
@@ -7422,7 +7452,7 @@ wait "$REDIR_A_PID" 2>/dev/null || true
 wait "$REDIR_B_PID" 2>/dev/null || true
 wait "$REDIR_NTP_PID" 2>/dev/null || true
 if [ "$REDIR_OK" -eq 1 ]; then
-    echo "✓ Redirected list was decoded, and the failed list kept its cache"
+    echo "✓ Redirected list was decoded, the failed list kept its cache, and a cross-host redirect was refused"
     TESTS_PASSED=$((TESTS_PASSED + 1))
 else
     echo "✗ Redirected block list failed"
@@ -7560,7 +7590,7 @@ for row in buckets:
         sums[i] += value
 if sums[0] != doc["dns_answered"] or sums[1] != doc["dns_blocked"] or sums[2] != doc["dns_failed"]:
     fail("graph %s totals %s %s %s" % (sums, doc["dns_answered"], doc["dns_blocked"], doc["dns_failed"]))
-if doc["rx_bytes"] < 1 or doc["tx_bytes"] < 1 or doc["version"] != "0.5.11":
+if doc["rx_bytes"] < 1 or doc["tx_bytes"] < 1 or doc["version"] != "0.5.12":
     fail("net %s %s %s" % (doc["rx_bytes"], doc["tx_bytes"], doc["version"]))
 page = json.loads(fetch("/status"))
 for key in ("dns_answered", "dns_blocked", "dns_clients"):
