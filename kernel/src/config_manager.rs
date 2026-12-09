@@ -66,10 +66,10 @@ pub struct DisplayConfig {
     /// Off unless `display.hdmi_reset` is 1. Arms the extra HDMI
     /// shutdown before a reboot. The default reboot path does not use it.
     pub hdmi_reset: bool,
-    /// Off unless `display.hdmi_skip_phy_powerdown` is 1. When enabled,
-    /// clean_shutdown_before_reboot() skips PHY powerdown and clock stops
-    /// (but still captures pre values and blanks/releases framebuffer).
-    /// Pi4-only test option to check if our shutdown leaves PHY in bad state.
+    /// Off unless `display.hdmi_skip_phy_powerdown` is 1. When
+    /// `hdmi_warm_reboot_mode` is 0, `clean_shutdown_before_reboot` maps
+    /// this to mode 2 (untouched). A non-zero mode takes precedence.
+    /// Pi4-only.
     pub hdmi_skip_phy_powerdown: bool,
     /// Warm reboot HDMI shutdown mode. 0 = current behavior (default),
     /// 1 = 'linux' (blank, stop pixelvalve, PHY reset 0xf and power 0x400,

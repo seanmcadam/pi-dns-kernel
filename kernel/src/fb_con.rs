@@ -44,14 +44,9 @@
 //! and firmware domain power-on after the clean shutdown.
 //! Halt and panic do not reboot. None of this runs on virt or Pi 5.
 //!
-//! The firmware message log is copied here, before the allocator, into a
-//! 256 KiB buffer. `vclog -m` walks that whole ring; 0.1.76 kept 240
-//! bytes of the oldest lines and stopped mid-entry. 0.1.77 loaded the
-//! physical address (`ldr` at `ELR 0xffff00000009dc5c`, `FAR 0x3ffa4164`)
-//! with TTBR0 empty, which is a level-0 translation fault. The window is
-//! mapped Device-nGnRE and read-only first, and only through its high
-//! alias. `/vclog` serves the rendered text. `VCLOG.TXT` is that text.
-//! `VCLOGPRE.TXT` is a second read just before the watchdog.
+//! The firmware message log is copied here, before the allocator, through
+//! its high alias. `/vclog` serves the rendered text. `VCLOG.TXT` is that
+//! text. `VCLOGPRE.TXT` is a second read just before the watchdog.
 
 use core::ptr::{addr_of, addr_of_mut};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
@@ -1070,10 +1065,8 @@ fn ask_mbox(msg: &mut [u32]) -> bool {
     exchange(msg, false) && msg[1] == REQ_OK
 }
 
-/// The byte range sits in the Device window mapped for this boot.
-/// A physical address is never used as a pointer: TTBR0 is empty, so
-/// `0x3ffa4164` is a level-0 translation fault (0.1.77 `ELR
-/// 0xffff00000009dc5c`).
+/// The byte range sits in the high-alias Device window mapped for this boot.
+/// A physical address is never used as a pointer.
 fn ram_holds(pa: u64, len: u64) -> bool {
     if !WIN_ON.load(Ordering::Acquire) || len == 0 {
         return false;
@@ -1255,10 +1248,7 @@ pub fn prepare_reboot() {
 
     // Send RPI_FIRMWARE_NOTIFY_REBOOT mailbox tag (0x00030048) before watchdog reset
     // Skip when display.hdmi_reboot_notify is false (0)
-    #[cfg(feature = "board-pi4")]
     let notify_enabled = crate::config_manager::hdmi_reboot_notify();
-    #[cfg(not(feature = "board-pi4"))]
-    let notify_enabled = true;
 
     let notify = if notify_enabled {
         let n = shut_step(start, budget, &notify_msg());

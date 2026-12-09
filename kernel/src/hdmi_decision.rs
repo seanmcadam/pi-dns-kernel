@@ -63,9 +63,9 @@ fn valve_off(pv: u32) -> bool {
     pv != REG_MISS && pv & PV_ENABLE == 0
 }
 
-/// Non-handover HPD poll. `wait_hpd` and `wait_for_hpd_recovery` stay at
-/// this cap (50 polls of 10 ms). A warm handover uses
-/// `display.hdmi_hpd_wait_ms` instead.
+/// Non-handover HPD poll. `wait_for_hpd_recovery` stays at this cap
+/// (50 polls of 10 ms). A warm handover uses `display.hdmi_hpd_wait_ms`
+/// instead.
 pub const HPD_COLD_WAIT_MS: u64 = 500;
 pub const HPD_COLD_POLL_MS: u64 = 10;
 

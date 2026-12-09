@@ -63,7 +63,6 @@ const ARG1: usize = 0x08;
 const CMDTM: usize = 0x0c;
 const RESP0: usize = 0x10;
 const DATA: usize = 0x20;
-const CONTROL0: usize = 0x28;
 const CONTROL1: usize = 0x2c;
 const INTERRUPT: usize = 0x30;
 const IRPT_MASK: usize = 0x34;
@@ -1088,8 +1087,3 @@ fn spin(count: u32) {
         core::hint::spin_loop();
     }
 }
-
-#[allow(dead_code)]
-const _LAYOUT: () = {
-    let _ = CONTROL0;
-};
