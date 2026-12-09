@@ -9,7 +9,7 @@ pub fn start_secondary(cpu: usize, entry: u64, entry_el: u64) {
     let hwid = mpidr_el1() & 0xff_00ff_ffff;
     let target = (hwid & !0xff) | (cpu as u64);
     let _ = entry_el;
-    let ret = psci(PSCI_CPU_ON, target, entry, cpu as u64, true);
+    let ret = psci(PSCI_CPU_ON, target, entry, cpu as u64);
     if ret != 0 {
         crate::console::write_str("PSCI CPU_ON failed for core ");
         crate::console::write_str(digit(cpu));
@@ -28,7 +28,7 @@ pub fn reset_now() -> bool {
     if el2_blocks_psci() {
         return true;
     }
-    let _ = psci(PSCI_SYSTEM_RESET, 0, 0, 0, true);
+    let _ = psci(PSCI_SYSTEM_RESET, 0, 0, 0);
     true
 }
 
@@ -47,7 +47,7 @@ pub fn system_power(reset: bool) -> bool {
     } else {
         "power: psci off"
     });
-    let ret = psci(fid, 0, 0, 0, true);
+    let ret = psci(fid, 0, 0, 0);
     crate::console::write_str("power: psci ");
     hex_out(ret);
     crate::console::write_str("\r\n");
@@ -79,30 +79,18 @@ fn mpidr_el1() -> u64 {
     value
 }
 
-fn psci(fid: u64, a1: u64, a2: u64, a3: u64, hvc: bool) -> u64 {
+fn psci(fid: u64, a1: u64, a2: u64, a3: u64) -> u64 {
     let ret: u64;
     unsafe {
-        if hvc {
-            core::arch::asm!(
-                "hvc #0",
-                inlateout("x0") fid => ret,
-                in("x1") a1,
-                in("x2") a2,
-                in("x3") a3,
-                out("x16") _,
-                options(nostack),
-            );
-        } else {
-            core::arch::asm!(
-                "smc #0",
-                inlateout("x0") fid => ret,
-                in("x1") a1,
-                in("x2") a2,
-                in("x3") a3,
-                out("x16") _,
-                options(nostack),
-            );
-        }
+        core::arch::asm!(
+            "hvc #0",
+            inlateout("x0") fid => ret,
+            in("x1") a1,
+            in("x2") a2,
+            in("x3") a3,
+            out("x16") _,
+            options(nostack),
+        );
     }
     ret
 }

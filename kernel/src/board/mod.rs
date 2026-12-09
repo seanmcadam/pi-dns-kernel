@@ -31,6 +31,7 @@ use pi5::Pi5 as Active;
 
 use core::ptr::addr_of_mut;
 
+use crate::net::NetworkMode;
 use smoltcp::phy::Device;
 
 /// HDMI user image. Only the Pi boards fill one in.
@@ -90,7 +91,6 @@ pub trait Board {
     fn early_init();
     fn start_secondary(cpu: usize, entry: u64, entry_el: u64);
     fn el2_blocks_secondaries() -> bool;
-    fn default_network() -> crate::net::NetworkMode;
     fn probe_nic() -> Option<Self::Nic>;
     fn nic_name() -> &'static str;
     fn packet_counts() -> (u32, u32);
@@ -299,8 +299,24 @@ pub fn el2_blocks_secondaries() -> bool {
     <Active as Board>::el2_blocks_secondaries()
 }
 
-pub fn default_network() -> crate::net::NetworkMode {
-    <Active as Board>::default_network()
+pub fn default_network() -> NetworkMode {
+    #[cfg(feature = "dhcp-default")]
+    {
+        NetworkMode::Dhcp {
+            fallback_ip: [10, 0, 2, 15],
+            fallback_netmask: [255, 255, 255, 0],
+            fallback_gateway: [10, 0, 2, 2],
+            timeout_ms: 4_000,
+        }
+    }
+    #[cfg(not(feature = "dhcp-default"))]
+    {
+        NetworkMode::Static {
+            ip: [10, 0, 2, 15],
+            netmask: [255, 255, 255, 0],
+            gateway: [10, 0, 2, 2],
+        }
+    }
 }
 
 /// Cap PHY advertisement before the NIC is probed. `0` leaves autonegotiation

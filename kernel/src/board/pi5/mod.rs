@@ -40,7 +40,6 @@ mod uart;
 const MBOX_CANDIDATES: [u64; 2] = [0x10_7E00_B880, 0x107C_013880];
 
 use crate::board::{Board, IrqHit};
-use crate::net::NetworkMode;
 
 pub struct Pi5;
 
@@ -88,10 +87,6 @@ impl Board for Pi5 {
     fn el2_blocks_secondaries() -> bool {
         // PSCI on this SoC is SMC. SMC from EL1 goes to EL3, not to EL2.
         false
-    }
-
-    fn default_network() -> NetworkMode {
-        default_network()
     }
 
     fn probe_nic() -> Option<Self::Nic> {
@@ -168,24 +163,4 @@ impl Board for Pi5 {
 
 pub fn crash_reset() -> bool {
     smp::reset_now()
-}
-
-fn default_network() -> NetworkMode {
-    #[cfg(feature = "dhcp-default")]
-    {
-        NetworkMode::Dhcp {
-            fallback_ip: [10, 0, 2, 15],
-            fallback_netmask: [255, 255, 255, 0],
-            fallback_gateway: [10, 0, 2, 2],
-            timeout_ms: 4_000,
-        }
-    }
-    #[cfg(not(feature = "dhcp-default"))]
-    {
-        NetworkMode::Static {
-            ip: [10, 0, 2, 15],
-            netmask: [255, 255, 255, 0],
-            gateway: [10, 0, 2, 2],
-        }
-    }
 }

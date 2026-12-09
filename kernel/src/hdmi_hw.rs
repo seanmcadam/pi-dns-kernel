@@ -57,7 +57,6 @@ pub use hdmi_decision::{
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 
 /// Stack-only early logging before heap init. No allocation.
-/// Buffer increased to 256 to avoid truncation of long hex address lines.
 struct EarlyLog {
     buf: [u8; 256],
     n: usize,
@@ -1563,26 +1562,6 @@ fn phy_bank(bank: hdmi_phy::Bank, phy: u64, rm: u64) -> u64 {
     match bank {
         hdmi_phy::Bank::Phy => phy,
         hdmi_phy::Bank::Rm => rm,
-    }
-}
-
-/// Cold-style 500 ms cap (`HPD_COLD_WAIT_MS`, 50 polls of 10 ms).
-/// The first sample does not wait. Warm handover does not call this:
-/// it polls from the main loop for `display.hdmi_hpd_wait_ms`.
-#[allow(dead_code)]
-fn wait_hpd() -> bool {
-    const MAX_POLLS: u32 = (HPD_COLD_WAIT_MS / HPD_COLD_POLL_MS) as u32;
-    const POLL_MS: u64 = HPD_COLD_POLL_MS;
-    let mut poll = 0u32;
-    loop {
-        if hpd_any() {
-            return true;
-        }
-        if poll >= MAX_POLLS {
-            return false;
-        }
-        wait_ms(POLL_MS);
-        poll += 1;
     }
 }
 

@@ -31,7 +31,6 @@ const HDMI0_HOTPLUG_HI: u64 = 0x4_7EF0_08A8;
 const MBOX_BASE: u64 = 0xFE00_B880;
 
 use crate::board::{Board, IrqHit};
-use crate::net::NetworkMode;
 
 pub struct Pi4;
 
@@ -87,10 +86,6 @@ impl Board for Pi4 {
 
     fn el2_blocks_secondaries() -> bool {
         false
-    }
-
-    fn default_network() -> NetworkMode {
-        default_network()
     }
 
     fn probe_nic() -> Option<Self::Nic> {
@@ -629,25 +624,5 @@ fn read_hotplug() -> i64 {
         1
     } else {
         0
-    }
-}
-
-fn default_network() -> NetworkMode {
-    #[cfg(feature = "dhcp-default")]
-    {
-        NetworkMode::Dhcp {
-            fallback_ip: [10, 0, 2, 15],
-            fallback_netmask: [255, 255, 255, 0],
-            fallback_gateway: [10, 0, 2, 2],
-            timeout_ms: 4_000,
-        }
-    }
-    #[cfg(not(feature = "dhcp-default"))]
-    {
-        NetworkMode::Static {
-            ip: [10, 0, 2, 15],
-            netmask: [255, 255, 255, 0],
-            gateway: [10, 0, 2, 2],
-        }
     }
 }
