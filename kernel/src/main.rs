@@ -347,6 +347,20 @@ pub extern "C" fn kernel_main(entry_el: u64) -> ! {
     #[cfg(feature = "board-pi4")]
     net::refresh_banner();
 
+    // The early copies were queued without the persist flag, same as any
+    // other line saved before the log task. Post them again so `LOG.TXT`
+    // keeps the summary, then drain so `/logs` has it before the loop.
+    #[cfg(feature = "board-pi4")]
+    {
+        fb_con::publish_edid_boot();
+        for _ in 0..64 {
+            if logger::queue_empty() {
+                break;
+            }
+            task::poll_log();
+        }
+    }
+
     // Pinned HDMI rows on the Pi 4. The same counters stay on /status.
     // This timer does not write the UART or the scrolling console.
     #[cfg(feature = "board-pi4")]
