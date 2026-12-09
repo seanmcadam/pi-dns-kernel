@@ -188,6 +188,106 @@ fn detailed(d: &[u8]) -> Option<DetailedTiming> {
     })
 }
 
+/// One boot summary. `report` is `None` when the mailbox read failed.
+/// `fw_width` and `fw_height` are `GET_PHYSICAL_WIDTH_HEIGHT` when that
+/// tag succeeded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BootView<'a> {
+    pub port: &'a str,
+    pub report: Option<Report>,
+    pub fw_width: Option<u32>,
+    pub fw_height: Option<u32>,
+}
+
+/// Which saved line `/json/status` keeps. HDMI1 when its block was read,
+/// or when neither port returned a block. HDMI0 only when it was the one
+/// that returned a block.
+pub fn diag_line(hdmi0_read: bool, hdmi1_read: bool) -> usize {
+    if hdmi1_read || !hdmi0_read {
+        1
+    } else {
+        0
+    }
+}
+
+/// `edid <port> read=<0|1> hdr=<ok|bad|miss> csum=<ok|bad|miss> pref=<w>x<h>@<hz>|none fw=<w>x<h>|miss`.
+///
+/// Stops at `out.len()`. Callers pass 80, the logger line cap. A normal
+/// mode fits in 72 so `LOG.TXT` can store it before the clock prefix exists.
+pub fn format_boot_line(out: &mut [u8], view: &BootView<'_>) -> usize {
+    let mut n = push(out, 0, "edid ");
+    n = push(out, n, view.port);
+    let (read, hdr, csum, width, height, hz) = match view.report {
+        None => (false, "miss", "miss", 0, 0, None),
+        Some(report) => {
+            let hdr = if report.header_ok { "ok" } else { "bad" };
+            let (width, height, hz) = match report.timing {
+                Some(timing) => {
+                    let hz = timing.refresh_hz();
+                    let hz = if hz == 0 { None } else { Some(hz) };
+                    (timing.h_active, timing.v_active, hz)
+                }
+                None => (0, 0, None),
+            };
+            (true, hdr, report.csum_tag(), width, height, hz)
+        }
+    };
+    n = push(out, n, " read=");
+    n = push(out, n, if read { "1" } else { "0" });
+    n = push(out, n, " hdr=");
+    n = push(out, n, hdr);
+    n = push(out, n, " csum=");
+    n = push(out, n, csum);
+    n = push(out, n, " pref=");
+    if width != 0 && height != 0 {
+        n = push_dec(out, n, u64::from(width));
+        n = push(out, n, "x");
+        n = push_dec(out, n, u64::from(height));
+        if let Some(hz) = hz {
+            n = push(out, n, "@");
+            n = push_dec(out, n, u64::from(hz));
+        }
+    } else {
+        n = push(out, n, "none");
+    }
+    n = push(out, n, " fw=");
+    match (view.fw_width, view.fw_height) {
+        (Some(w), Some(h)) => {
+            n = push_dec(out, n, u64::from(w));
+            n = push(out, n, "x");
+            n = push_dec(out, n, u64::from(h));
+        }
+        _ => n = push(out, n, "miss"),
+    }
+    n
+}
+
+fn push(out: &mut [u8], mut n: usize, text: &str) -> usize {
+    for byte in text.bytes() {
+        if n >= out.len() {
+            break;
+        }
+        out[n] = byte;
+        n += 1;
+    }
+    n
+}
+
+fn push_dec(out: &mut [u8], n: usize, mut value: u64) -> usize {
+    let mut tmp = [0u8; 20];
+    let mut i = tmp.len();
+    if value == 0 {
+        i -= 1;
+        tmp[i] = b'0';
+    }
+    while value > 0 && i > 0 {
+        i -= 1;
+        tmp[i] = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+    push(out, n, core::str::from_utf8(&tmp[i..]).unwrap_or("0"))
+}
+
 /// Preferred width and height, or `None` when the block is not a timing.
 pub fn preferred(block: &[u8]) -> Option<Timing> {
     if block.len() < 128 {
@@ -397,5 +497,109 @@ mod tests {
         }
         overflow[127] = (0u16.wrapping_sub(sum) & 0xFF) as u8;
         assert!(parse(&overflow).timing.is_none());
+    }
+
+    fn line_of(view: &BootView<'_>) -> String {
+        let mut buf = [0u8; 80];
+        let n = format_boot_line(&mut buf, view);
+        assert!(n <= 80);
+        core::str::from_utf8(&buf[..n]).unwrap().to_string()
+    }
+
+    #[test]
+    fn boot_line_compares_preferred_mode_with_the_firmware_size() {
+        let text = line_of(&BootView {
+            port: "hdmi1",
+            report: Some(parse(&CAPTURED_EDID)),
+            fw_width: Some(640),
+            fw_height: Some(480),
+        });
+        assert_eq!(
+            text,
+            "edid hdmi1 read=1 hdr=ok csum=ok pref=1920x1080@60 fw=640x480"
+        );
+        assert!(text.len() <= 72, "{}", text.len());
+        assert!(!text.contains("00ff"));
+    }
+
+    #[test]
+    fn boot_line_names_a_miss_and_a_bad_checksum() {
+        let miss = line_of(&BootView {
+            port: "hdmi0",
+            report: None,
+            fw_width: Some(640),
+            fw_height: Some(480),
+        });
+        assert_eq!(
+            miss,
+            "edid hdmi0 read=0 hdr=miss csum=miss pref=none fw=640x480"
+        );
+
+        let mut block = sample(0x80, 0x20, 0xE0, 0x10);
+        block[127] ^= 0xFF;
+        let bad = line_of(&BootView {
+            port: "hdmi1",
+            report: Some(parse(&block)),
+            fw_width: None,
+            fw_height: None,
+        });
+        assert!(bad.starts_with("edid hdmi1 read=1 hdr=ok csum=bad pref=640x480@"));
+        assert!(bad.ends_with(" fw=miss"));
+        assert!(bad.len() <= 72, "{bad}");
+    }
+
+    #[test]
+    fn boot_line_omits_a_zero_refresh_and_stays_inside_80() {
+        let report = Report {
+            header_ok: true,
+            block0_csum_ok: true,
+            block1_csum_ok: None,
+            timing: Some(DetailedTiming {
+                pixel_clock_khz: 0,
+                h_active: 640,
+                h_blank: 0,
+                h_front: 0,
+                h_sync: 0,
+                h_back: 0,
+                v_active: 480,
+                v_blank: 0,
+                v_front: 0,
+                v_sync: 0,
+                v_back: 0,
+                hsync_positive: false,
+                vsync_positive: false,
+                separate_sync: false,
+                interlace: false,
+            }),
+            kept_bad_csum: false,
+        };
+        let text = line_of(&BootView {
+            port: "hdmi1",
+            report: Some(report),
+            fw_width: Some(640),
+            fw_height: Some(480),
+        });
+        assert_eq!(
+            text,
+            "edid hdmi1 read=1 hdr=ok csum=ok pref=640x480 fw=640x480"
+        );
+
+        let huge = line_of(&BootView {
+            port: "hdmi1",
+            report: Some(parse(&CAPTURED_EDID)),
+            fw_width: Some(u32::MAX),
+            fw_height: Some(u32::MAX),
+        });
+        assert!(huge.len() <= 80, "{}", huge.len());
+        assert!(huge.contains("pref=1920x1080@60"));
+        assert!(huge.contains("fw="));
+    }
+
+    #[test]
+    fn status_keeps_hdmi1_when_that_port_was_read() {
+        assert_eq!(diag_line(false, false), 1);
+        assert_eq!(diag_line(true, true), 1);
+        assert_eq!(diag_line(false, true), 1);
+        assert_eq!(diag_line(true, false), 0);
     }
 }

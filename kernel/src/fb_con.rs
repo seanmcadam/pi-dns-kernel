@@ -940,6 +940,124 @@ fn note_mbox(text: &str) {
     }
 }
 
+struct EdidSaved {
+    line: [[u8; 80]; 2],
+    len: [u8; 2],
+    n: u8,
+    sent: bool,
+}
+
+static EDID_SAVED: spin::Mutex<EdidSaved> = spin::Mutex::new(EdidSaved {
+    line: [[0; 80]; 2],
+    len: [0; 2],
+    n: 0,
+    sent: false,
+});
+
+/// Preferred timing from HDMI0 (display id 2) and HDMI1 (display id 7),
+/// plus the firmware framebuffer size. Both reads are GET tags. Nothing
+/// here sets a mode, blanks, or releases the scanout.
+fn log_edid_pref() {
+    crate::boot::keepalive();
+    let (code, fw_w, fw_h) = read_phys_size();
+    let (fw_width, fw_height) = if code == REQ_OK {
+        (Some(fw_w), Some(fw_h))
+    } else {
+        (None, None)
+    };
+    let ports: [(&str, u32); 2] = [
+        ("hdmi0", crate::hdmi_hw::FW_HDMI0),
+        ("hdmi1", crate::hdmi_hw::FW_HDMI1),
+    ];
+    let mut lines = [[0u8; 80]; 2];
+    let mut lens = [0usize; 2];
+    let mut reads = [false; 2];
+    let mut i = 0;
+    while i < 2 {
+        crate::boot::keepalive();
+        let report = read_port_edid(ports[i].1);
+        reads[i] = report.is_some();
+        lens[i] = edid::format_boot_line(
+            &mut lines[i],
+            &edid::BootView {
+                port: ports[i].0,
+                report,
+                fw_width,
+                fw_height,
+            },
+        );
+        if let Ok(text) = core::str::from_utf8(&lines[i][..lens[i]]) {
+            save_line(text);
+        }
+        i += 1;
+    }
+    let which = edid::diag_line(reads[0], reads[1]);
+    if let Ok(text) = core::str::from_utf8(&lines[which][..lens[which]]) {
+        set_diag(text);
+    }
+    let mut saved = EDID_SAVED.lock();
+    saved.n = 2;
+    saved.sent = false;
+    i = 0;
+    while i < 2 {
+        let n = lens[i].min(80);
+        saved.line[i][..n].copy_from_slice(&lines[i][..n]);
+        saved.len[i] = n as u8;
+        i += 1;
+    }
+    drop(saved);
+    publish_edid_boot();
+}
+
+/// Block 0, and block 1 when the extension count is non-zero, so the
+/// checksum covers every block the parser looks at.
+fn read_port_edid(display: u32) -> Option<edid::Report> {
+    let block0 = read_edid_block(display, 0)?;
+    let mut bytes = [0u8; 256];
+    bytes[..128].copy_from_slice(&block0);
+    let mut len = 128usize;
+    if block0[126] != 0 {
+        crate::boot::keepalive();
+        if let Some(block1) = read_edid_block(display, 1) {
+            bytes[128..].copy_from_slice(&block1);
+            len = 256;
+        }
+    }
+    Some(edid::parse(&bytes[..len]))
+}
+
+/// Queue the saved EDID lines once the log task can persist them.
+///
+/// `save_early` only reaches the UART replay and the telnet preface.
+/// A `log::info` before `task::log_live` never reaches `/logs` or
+/// `LOG.TXT`. The persist flag is what appends the line.
+pub fn publish_edid_boot() {
+    if !crate::task::log_live() {
+        return;
+    }
+    let saved = {
+        let mut guard = EDID_SAVED.lock();
+        if guard.sent || guard.n == 0 {
+            return;
+        }
+        guard.sent = true;
+        EdidSaved {
+            line: guard.line,
+            len: guard.len,
+            n: guard.n,
+            sent: true,
+        }
+    };
+    let mut i = 0;
+    while i < saved.n as usize && i < 2 {
+        let n = saved.len[i] as usize;
+        if n > 0 {
+            crate::logger::post(1, 1, &saved.line[i][..n]);
+        }
+        i += 1;
+    }
+}
+
 fn ask_mbox(msg: &mut [u32]) -> bool {
     let mut sent = [0u32; 48];
     let n = msg.len().min(sent.len());
@@ -1480,6 +1598,9 @@ fn bring_up() -> bool {
 /// Mailbox size query. `warm_recovery_attempted` keeps the extra retries.
 fn finish_bring_up(warm_recovery_attempted: bool) -> bool {
     log_display_mbox();
+    // Preferred mode from the monitor, next to the size the firmware
+    // already published. GET tags only. The mode is not changed.
+    log_edid_pref();
     // The firmware already chose a mode for the rainbow. With the dtb
     // loaded and no vc4-kms overlay, that scanout is the one to keep.
     // Setting another size, or the blank tag, while a size exists made
@@ -1498,7 +1619,6 @@ fn finish_bring_up(warm_recovery_attempted: bool) -> bool {
             save_line(msg.text());
         }
         if let Some(fallback) = take_size(attempt) {
-            set_diag("kept");
             HDMI_STATE.store(
                 if fallback { HDMI_FALLBACK } else { HDMI_UP },
                 Ordering::Relaxed,

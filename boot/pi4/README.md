@@ -21,6 +21,16 @@ published is kept. A missed query is retried and then left alone. The
 kernel does not blank, pick a mode, or reset a PHY, a DVP line, or a
 power domain on the way up.
 
+The same boot reads EDID for HDMI0 (firmware display id 2) and HDMI1
+(display id 7) with `GET_EDID_BLOCK_DISPLAY`, and the framebuffer size
+with `GET_PHYSICAL_WIDTH_HEIGHT`. The log line is `edid hdmi<n> read=
+hdr= csum= pref= fw=`. `pref` is the monitor's preferred mode. `fw` is
+the size the firmware already chose. A failed read is `miss` or `none`.
+The bytes are not dumped, and the mode is not changed. The summary is
+posted once the log task is running, so `/logs` and `LOG.TXT` keep it.
+`/json/status` `hdmi_diag` is the HDMI1 line when that port returned a
+block.
+
 0.1.73 cold-booted with `hdmi_recoveries` 1 and `hdmi_port`
 `hdmi0+hdmi1` while the pre-write dump was `p=-` (no hot-plug and no
 pixel-valve enable) and the HVS was still on. The first size miss is
