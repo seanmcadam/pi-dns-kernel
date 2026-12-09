@@ -2,7 +2,7 @@
 
 A purpose-built, bare-metal kernel written in Rust (no Linux, `no_std`) for the Raspberry Pi 4 (BCM2711, AArch64) that implements a complete DNS server appliance.
 
-**Version**: `0.5.<n>`, defined once in `version/src/lib.rs` (this tree is `0.5.12`). Major stays 0 and minor stays 5. The patch starts at 0 and increases by one for each later pull request. Bump the `release!()` literal when opening a pull request. The boot banner, the telnet log, `/status`, and the firmware page print the same string.
+**Version**: `0.5.<n>`, defined once in `version/src/lib.rs` (this tree is `0.5.13`). Major stays 0 and minor stays 5. The patch starts at 0 and increases by one for each later pull request. Bump the `release!()` literal when opening a pull request. The boot banner, the telnet log, `/status`, and the firmware page print the same string.
 
 **Current Status**: QEMU virt image serves local DNS, forwards other names, answers HTTP, can take a DHCP lease, and stores records on a FAT32 virtio-blk disk. The DNS resolver runs at EL0. The kernel is linked in the upper half. Board code lives in `kernel/src/board/{virt,pi4,pi5}` and is selected with a Cargo feature (`board-virt` is the default). A separate Pi 4 image is linked at `0xFFFF000000080000` and the firmware still loads that raw file at physical `0x80000`. That image has not been tested on hardware. QEMU 9.0 or newer can boot it on `-M raspi4b` (UART, MMU, four cores, SD). That machine has no GENET. A Pi 5 image is linked at `0xFFFF000000200000` and named `kernel_2712.img`. QEMU has no Pi 5 machine, and that image has not been run on hardware. Its RP1 Ethernet is not driven.
 
@@ -148,7 +148,7 @@ The user program puts the number in `x8`, arguments in `x0`–`x5`, and reads th
 | 77 | `clock_prefix(buf, cap)` | length. Empty until time is synced |
 | 78 | `heap(buf, cap)` | `24`. used, peak, and size, each a little-endian `u64` |
 | 79 | `tcp_connect(ip, port)` | fd. The handshake waits in the socket job |
-| 80 | `block(op, ...)` | block-list ops. Lookups fail open |
+| 80 | `block(op, ...)` | block-list ops. Lookups fail open. Op 19 queues one download now (HTTP task). Op 20 takes it and op 21 finishes it (block task). Op 22 copies queued or running |
 | 81 | `log_file(op, ...)` | read-only `LOG.TXT` and `LOG1.TXT` through `LOG16.TXT`. Op 0 lists, 1 reads, 2 returns the length |
 | 82 | `http_hold(op)` | HTTP task. Op 1 holds a finished close, op 0 releases it, op 2 reads the hold |
 | 83 | `panel(op, ptr, len)` | op 0 copies the snapshot. Op 1 is the DNS task publishing the query book |
@@ -157,6 +157,8 @@ The user program puts the number in `x8`, arguments in `x0`–`x5`, and reads th
 | other | | `-1` |
 
 Errors: `-1` unknown number, `-2` bad pointer, `-3` bad fd, `-4` bad argument, `-5` I/O, `-6` too many fds or threads, `-7` the config text does not fit, `-11` try again. Packet and config buffers are at most 4096 bytes. Each task has 24 fds. `tcp_recv`'s fourth argument is `1` to return `-11` instead of sleeping. Telnet listens on guest port 23. `run-local.sh` forwards host port 2323 (`TELNET_HOST_PORT`).
+
+`POST /block` edits `BLOCK.JSN` when `op` is `add`, `enable`, `note`, `remove`, or `settings`. `op=fetch` does not write that file. With no `url` it downloads every enabled list. With `url` it downloads that list. Both need the csrf field, the same token as the other block forms. `GET /block` does not download. The page has one Download now button for every enabled and disabled row, named by that row's URL, and one button that downloads every list that is on. A missing or disabled list is refused. A second click while a download is queued or running does not start another fetch. `/status` adds `block_fetch` and a `fetch` field on each `block_urls` row (`idle`, `queued`, or `running`).
 
 `ntp-el0` is slot 8. It uses UDP 12300 and UDP 123, not the DNS sockets. The kernel keeps the clock.
 
@@ -330,13 +332,13 @@ Pass test numbers or a group name to run the tests that cover a change. The chos
 ./scripts/test-integration.sh --list
 ```
 
-`--list` prints every number, the group names, and which tests share a guest. The numbers are 1–31 and 52–73. A range stays inside one of those spans.
+`--list` prints every number, the group names, and which tests share a guest. The numbers are 1–31 and 52–74. A range stays inside one of those spans.
 
 The early tests share the first QEMU guest (no disk, serial log `qemu/boot-output.txt`): 1, 2, 3, 4, 5, 6, 7, 8, 15, 17, 18, 19, 22, 23, 24, 25, 52, 55, 56, 58, 59, 62, and 65. Selecting any of them still boots that guest. The tests on it that were not named are skipped. Test 19 reads the boot log after the guest stops. Tests 24 and 25 are one check and run together. Test 18 reads the log line left by test 2, so select 2 as well. The `dns` group includes both.
 
 Tests 30, 53, and 54 share the JSON-disk guest. Test 30's second boot, which checks that log settings survived a reboot, runs only when test 30 itself is selected. Tests 16 and 21 share the EL0 guest. Test 21 reads that guest's serial log. Every other numbered test boots its own QEMU, or only builds, and that QEMU stays down when the test is not selected.
 
-`block` is tests 64, 67, 69, 70, 71, and 72. `firmware` is test 57. `hdmi` is tests 30 and 27: the `display.hdmi_skip_phy_powerdown` and `hdmi_warm_reboot_mode` checks live inside test 30, and test 27 checks the Pi 4 HDMI console line.
+`block` is tests 64, 67, 69, 70, 71, 72, and 74. `firmware` is test 57. `hdmi` is tests 30 and 27: the `display.hdmi_skip_phy_powerdown` and `hdmi_warm_reboot_mode` checks live inside test 30, and test 27 checks the Pi 4 HDMI console line.
 
 ## Boards
 

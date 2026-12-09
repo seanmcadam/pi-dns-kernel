@@ -611,10 +611,16 @@ fn render_block_page(
     let mut html = String::from(
         "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>DNS Blocking</title></head><body>\n\
          <h1>DNS Blocking</h1>\n\
-         <p>Downloaded domain block lists. Each list can be turned on or off, noted, or removed.</p>\n\
+         <p>Downloaded domain block lists. Each list can be turned on or off, noted, removed, or downloaded now.</p>\n\
          <h2>Status</h2>\n",
     );
     html.push_str(summary);
+    let (phase, kind, requested) = fetch_slot();
+    if phase == 1 || phase == 2 {
+        html.push_str("<p><b>Download:</b> ");
+        html.push_str(config::block_fetch_word(phase));
+        html.push_str("</p>\n");
+    }
     html.push_str("<h2>Lists</h2>\n");
     if !notice.is_empty() {
         html.push_str("<p>");
@@ -639,12 +645,22 @@ fn render_block_page(
         ),
     }
     if let BlockView::Ready(doc) = loaded {
-        html.push_str(&list_table(doc, rows, show_stats, token));
+        html.push_str(&download_all_form(token));
+        html.push_str(&list_table(
+            doc,
+            rows,
+            show_stats,
+            token,
+            phase,
+            kind,
+            &requested,
+        ));
         html.push_str(&settings_form(doc, token));
         html.push_str(&add_form(token));
         html.push_str(&import_form(token));
     } else if matches!(loaded, BlockView::Absent) {
         let doc = config::BlockDoc::empty();
+        html.push_str(&download_all_form(token));
         html.push_str(&settings_form(&doc, token));
         html.push_str(&add_form(token));
         html.push_str(&import_form(token));
@@ -662,17 +678,21 @@ fn list_table(
     rows: &Option<Vec<Listed>>,
     show_stats: bool,
     token: &str,
+    phase: u8,
+    kind: u8,
+    requested: &str,
 ) -> String {
     let mut html = String::from("<table border=\"1\">\n<tr><th>URL</th><th>Note</th><th>On</th>");
     if show_stats {
         html.push_str("<th>Entries</th><th>Last update</th><th>Error</th>");
     }
-    html.push_str("<th></th></tr>\n");
+    html.push_str("<th>Fetch</th><th></th></tr>\n");
     for list in &doc.lists {
         let url = html_escape(&list.url);
         let note = html_escape(&list.note);
         let on = if list.enabled { "1" } else { "0" };
         let off = if list.enabled { "0" } else { "1" };
+        let fetch = config::block_fetch_label(phase, kind, requested, &list.url, list.enabled);
         html.push_str(&format!("<tr><td>{url}</td><td>"));
         html.push_str(&format!(
             "<form method=\"POST\" action=\"/block\">\
@@ -696,8 +716,14 @@ fn list_table(
         if show_stats {
             html.push_str(&stat_cells(rows, &list.url));
         }
+        html.push_str(&format!("<td>{fetch}</td>"));
         html.push_str(&format!(
             "<td><form method=\"POST\" action=\"/block\">\
+             <input type=\"hidden\" name=\"csrf\" value=\"{token}\">\
+             <input type=\"hidden\" name=\"op\" value=\"fetch\">\
+             <input type=\"hidden\" name=\"url\" value=\"{url}\">\
+             <button type=\"submit\">Download now</button></form>\
+             <form method=\"POST\" action=\"/block\">\
              <input type=\"hidden\" name=\"csrf\" value=\"{token}\">\
              <input type=\"hidden\" name=\"op\" value=\"remove\">\
              <input type=\"hidden\" name=\"url\" value=\"{url}\">\
@@ -738,6 +764,17 @@ fn settings_form(doc: &config::BlockDoc, token: &str) -> String {
          <label>allow, one hostname per line <textarea name=\"allow\">{allow}</textarea></label>\
          <button type=\"submit\">Save settings</button></form>\n",
         doc.refresh_secs
+    )
+}
+
+fn download_all_form(token: &str) -> String {
+    format!(
+        "<h2>Download</h2>\n\
+         <p>Download now fetches the lists that are on. It does not change <code>BLOCK.JSN</code>.</p>\n\
+         <form method=\"POST\" action=\"/block\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{token}\">\
+         <input type=\"hidden\" name=\"op\" value=\"fetch\">\
+         <button type=\"submit\">Download now</button></form>\n"
     )
 }
 
@@ -798,6 +835,9 @@ fn block_save(request: &HttpRequest) -> HttpResponse {
     let token = csrf_token();
     if !config::csrf_matches(&token, body) {
         return csrf_rejected();
+    }
+    if let Some(response) = block_fetch(body) {
+        return response;
     }
     let loaded = load_block_doc();
     let doc = match loaded {
@@ -896,6 +936,77 @@ fn import_notice(imported: &config::AdlistImport) -> String {
         imported.already,
         imported.repeated,
     )
+}
+
+/// `op=fetch` queues a download and does not write `BLOCK.JSN`.
+/// `None` means this post is one of the saved edits.
+fn block_fetch(body: &str) -> Option<HttpResponse> {
+    let ask = match config::parse_download_ask(body) {
+        Ok(Some(ask)) => ask,
+        Ok(None) => return None,
+        Err(err) => return Some(bad_request(&err.text())),
+    };
+    Some(queue_download(ask))
+}
+
+fn queue_download(ask: config::DownloadAsk) -> HttpResponse {
+    let doc = match load_block_doc() {
+        BlockView::Unreadable => {
+            return bad_request("BLOCK.JSN could not be read and was left unchanged");
+        }
+        BlockView::Absent => config::BlockDoc::empty(),
+        BlockView::Ready(doc) => doc,
+    };
+    if let Err(err) = config::accept_download(&doc, &ask) {
+        return bad_request(&err.text());
+    }
+    let (kind, url) = match &ask {
+        config::DownloadAsk::All => (0u64, ""),
+        config::DownloadAsk::One(url) => (1u64, url.as_str()),
+    };
+    // Block op 19. The block task fetches. This returns before that starts.
+    let rc = sys(
+        BLOCK,
+        19,
+        kind,
+        url.as_ptr() as u64,
+        url.len() as u64,
+        0,
+        0,
+    );
+    match rc {
+        0 => block_page_notice("Download queued."),
+        1 => block_page_notice("A download is already running."),
+        _ => bad_request("download was rejected"),
+    }
+}
+
+/// Block op 22. Phase, kind, and the URL of a one-list request.
+fn fetch_slot() -> (u8, u8, String) {
+    let mut buf = [0u8; 164];
+    let n = sys(
+        BLOCK,
+        22,
+        buf.as_mut_ptr() as u64,
+        buf.len() as u64,
+        0,
+        0,
+        0,
+    );
+    if n < 4 {
+        return (0, 0, String::new());
+    }
+    let n = n as usize;
+    let phase = buf[0];
+    let kind = buf[1];
+    let ul = (buf[2] as usize).min(160);
+    if 4 + ul > n.min(buf.len()) {
+        return (0, 0, String::new());
+    }
+    let url = core::str::from_utf8(&buf[4..4 + ul])
+        .unwrap_or("")
+        .to_string();
+    (phase, kind, url)
 }
 
 fn block_edit(body: &str) -> Result<config::BlockEdit, String> {
@@ -1865,6 +1976,7 @@ function fill(d) {{
     var u = urls[i];
     lines += "\\n" + u.url + " entries " + u.entries + " mtime " + u.mtime + " next " + u.next;
     if (u.error) lines += " " + u.error;
+    if (u.fetch && u.fetch !== "idle") lines += " " + u.fetch;
   }}
   text("block", lines);
   text("board", d.board + " " + d.board_revision + " " + d.board_source);
@@ -1943,7 +2055,7 @@ fn json_escape(bytes: &[u8]) -> String {
 fn block_fields() -> String {
     let Some(buf) = block_stats() else {
         return String::from(
-            r#""block_state":"down","block_stage":"","block_percent":0,"block_domains":0,"block_queries":0,"block_used":0,"block_size":0,"block_urls":[]"#,
+            r#""block_state":"down","block_stage":"","block_percent":0,"block_domains":0,"block_queries":0,"block_used":0,"block_size":0,"block_urls":[],"block_fetch":"idle""#,
         );
     };
     block_json(&buf, true)
@@ -1953,7 +2065,7 @@ fn blocklist_json() -> HttpResponse {
     let body = match block_stats() {
         Some(buf) => block_json(&buf, false),
         None => String::from(
-            r#"{"block_state":"down","block_stage":"","block_percent":0,"block_domains":0,"block_queries":0,"block_used":0,"block_size":0,"block_urls":[]}"#,
+            r#"{"block_state":"down","block_stage":"","block_percent":0,"block_domains":0,"block_queries":0,"block_used":0,"block_size":0,"block_urls":[],"block_fetch":"idle"}"#,
         ),
     };
     let mut response = HttpResponse::ok(&body);
@@ -2005,6 +2117,8 @@ fn block_json(buf: &[u8], fragment: bool) -> String {
     let used = u64::from_le_bytes(buf[24..32].try_into().unwrap_or([0; 8]));
     let size = u64::from_le_bytes(buf[32..40].try_into().unwrap_or([0; 8]));
     let count = buf[40] as usize;
+    let (phase, kind, requested) = fetch_slot();
+    let fetch_word = config::block_fetch_word(phase);
     let mut urls = String::from("[");
     let mut n = 48;
     let mut seen = 0;
@@ -2019,7 +2133,9 @@ fn block_json(buf: &[u8], fragment: bool) -> String {
         if n + ul + el > buf.len() {
             break;
         }
-        let url = json_escape(&buf[n..n + ul]);
+        let raw_url = core::str::from_utf8(&buf[n..n + ul]).unwrap_or("");
+        let row_fetch = config::block_fetch_label(phase, kind, &requested, raw_url, true);
+        let url = json_escape(raw_url.as_bytes());
         n += ul;
         let err = json_escape(&buf[n..n + el]);
         n += el;
@@ -2027,20 +2143,21 @@ fn block_json(buf: &[u8], fragment: bool) -> String {
             urls.push(',');
         }
         urls.push_str(&format!(
-            r#"{{"name":"{}","url":"{}","entries":{},"mtime":{},"next":{},"error":"{}"}}"#,
+            r#"{{"name":"{}","url":"{}","entries":{},"mtime":{},"next":{},"error":"{}","fetch":"{}"}}"#,
             name.trim_end_matches('\u{0}'),
             url,
             entries,
             mtime,
             next,
-            err
+            err,
+            row_fetch
         ));
         seen += 1;
     }
     urls.push(']');
     let body = format!(
-        r#""block_state":"{}","block_stage":"{}","block_percent":{},"block_domains":{},"block_queries":{},"block_used":{},"block_size":{},"block_urls":{}"#,
-        state, stage, percent, domains, queries, used, size, urls
+        r#""block_state":"{}","block_stage":"{}","block_percent":{},"block_domains":{},"block_queries":{},"block_used":{},"block_size":{},"block_urls":{},"block_fetch":"{}""#,
+        state, stage, percent, domains, queries, used, size, urls, fetch_word
     );
     if fragment {
         body

@@ -112,7 +112,7 @@ Syscall numbers are in `x8`, arguments in `x0`–`x5`, and the result in `x0`. A
 | 77 | `clock_prefix`. Empty until time is synced |
 | 78 | `heap`. 24 bytes: used, peak, size |
 | 79 | `tcp_connect(ip, port)` |
-| 80 | `block`. Lookups fail open |
+| 80 | `block`. Lookups fail open. Op 19 queues one download now (HTTP task). Op 20 takes it and op 21 finishes it (block task). Op 22 copies the phase |
 | 81 | `log_file`. Read-only `LOG.TXT` and `LOG1.TXT` through `LOG16.TXT`. Op 0 lists, 1 reads, 2 returns the length |
 | 82 | `http_hold`. HTTP task. Op 1 holds a finished close, op 0 releases it, op 2 reads the hold |
 | 83 | `panel`. Op 0 copies the snapshot. Op 1 is the DNS task publishing the query book |
@@ -244,6 +244,8 @@ Eight names, eight types, and eight sources are counted in the resolver. A new k
 
 `block-el0` downloads each enabled URL in `BLOCK.JSN`. A configured URL is fetched as written, including plain HTTP on the LAN. One download follows at most five redirects (`blocklist::http::REDIRECT_MAX`). A hop that stays on the same host (the same hostname, compared without case, or the same IP literal) is followed. An HTTPS URL still cannot move to HTTP. A hop that changes host is resolved, and the address that would be connected is refused when it is loopback (`127.0.0.0/8`), unspecified (`0.0.0.0/8`), link-local (`169.254.0.0/16`), multicast (`224.0.0.0/4`), or reserved (`240.0.0.0/4`, including `255.255.255.255`), the Pi's own address, an address in the Pi's LAN, or an address in a resolver subnet. The LAN is the installed address and mask, from the DHCP lease or the static config. Block op 18 copies those eight bytes. Each configured upstream and each DHCP option 6 address is masked with that same prefix; DHCP and the static config do not carry a separate prefix for the resolver. The decision is `blocklist::redirect` and does not run on the configured URL. A refusal fails the fetch, leaves the cached list in place, stores a short error on the status row (at most 48 bytes), and logs one line, `block redirect refused: ...`, with no query string. The logger cap stays 80 bytes.
 
+`POST /block` with `op=fetch` queues that download from the page. The form uses the same csrf token as `add`, `enable`, `note`, `remove`, and `settings`. `GET /block` does not fetch. One button sends `op=fetch` with no URL and downloads every enabled list. Each row sends `op=fetch` and that row's URL, so a list added or removed after the page was drawn is not chosen by index. A URL that is missing or disabled, or a request while blocking is off, is refused and nothing is fetched. The handler does not write `BLOCK.JSN`, `refresh_secs`, notes, or enable flags. Block op 19, HTTP task only, stores one request. A second post while that request is queued or running is told a download is already running and does not store another. Op 20, block task only, takes the queued request and marks it running. Op 21, block task only, clears the running mark when the fetch returns, and also when the task starts, so a dead task cannot leave the slot stuck. A queued request is left for the new task. Op 22 copies the phase for any task. The block task then calls the same refresh path as a scheduled fetch, including the redirect rules, syscall 84, the cache, and the table rebuild. A list that is gone or disabled by then is skipped. DNS keeps answering from the published half. `/status` adds `block_fetch` (`idle`, `queued`, or `running`) and `fetch` on each `block_urls` row. One log line, `block download now: all` or `block download now:` plus the URL with the query string removed, fits the 80-byte logger cap.
+
 ## HTTP
 
 `http-el0` is an HTTP/1.1 server with basic authentication. The dashboard, the JSON endpoints, and the firmware page all require it. `http-server` parses the request and builds the response. There is no TLS.
@@ -262,6 +264,7 @@ Eight names, eight types, and eight sources are counted in the resolver. A new k
 | `POST /debug/fault/guard`, `/debug/fault/text` | Lab build only. Deliberate faults. Absent from the release image |
 | `POST /debug/crash/...`, `POST /debug/spin` | Lab build only. Arm a data abort in one service, or the spinner. Absent from the release image |
 | `/firmware` | Upload, tryboot, promote, rollback |
+| `GET /block`, `POST /block` | Block lists. `op` is `add`, `enable`, `note`, `remove`, `settings`, or `fetch`. `fetch` queues a download and does not write `BLOCK.JSN` |
 
 ### Firmware update
 
@@ -312,7 +315,7 @@ A 15 second watchdog is armed at the start of `kernel_main`, after one bounded f
 
 ## Version, build, and tests
 
-The version is `0.5.<n>` (this tree is `0.5.12`). Major stays 0 and minor stays 5. The patch starts at 0 and increases by one for each later pull request. The only literal is `release!()` in `version/src/lib.rs`. The boot banner, the telnet preface, `/status`, the firmware page, and `.bootid` all read it. Bump that literal, and the copies in `scripts/test-integration.sh`, when opening a pull request.
+The version is `0.5.<n>` (this tree is `0.5.13`). Major stays 0 and minor stays 5. The patch starts at 0 and increases by one for each later pull request. The only literal is `release!()` in `version/src/lib.rs`. The boot banner, the telnet preface, `/status`, the firmware page, and `.bootid` all read it. Bump that literal, and the copies in `scripts/test-integration.sh`, when opening a pull request.
 
 Host tests are `RUSTFLAGS="-D warnings" cargo test --lib`. That does not compile the kernel binary. `cargo test --bin kernel8` is not a supported check. Release checks are `cargo check --release --target aarch64-unknown-none` three ways: virt with default features, Pi 4 with `board-pi4,dhcp-default`, and Pi 5 with `board-pi5`. `RUSTFLAGS="-D warnings"` replaces the flags in `.cargo/config.toml`, so the check has to pass with that variable set.
 

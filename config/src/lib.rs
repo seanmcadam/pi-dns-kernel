@@ -1811,6 +1811,87 @@ pub fn apply_block_edit(doc: &BlockDoc, edit: BlockEdit) -> Result<BlockDoc, Err
     Ok(next)
 }
 
+/// A download-now post. `All` is every enabled list. `One` is that URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DownloadAsk {
+    All,
+    One(String),
+}
+
+/// `op=fetch` with no `url` downloads every enabled list. `op=fetch` with
+/// `url` downloads that list. Any other `op` is not a download. The URL is
+/// the stored text, including a query string. The caller does not write
+/// `BLOCK.JSN`.
+pub fn parse_download_ask(body: &str) -> Result<Option<DownloadAsk>, Error> {
+    if form_value(body, "op").unwrap_or("") != "fetch" {
+        return Ok(None);
+    }
+    match form_value(body, "url") {
+        None => Ok(Some(DownloadAsk::All)),
+        Some("") => Err(Error::new("url", "missing")),
+        Some(raw) => {
+            let url = decode_form_value_max(raw, BLOCK_URL_LEN)?;
+            if !check_block_url(&url) {
+                return Err(Error::new("url", "expected http or https url"));
+            }
+            Ok(Some(DownloadAsk::One(url)))
+        }
+    }
+}
+
+/// Whether this document will fetch `ask`. A missing list, a disabled
+/// list, blocking turned off, and an empty enabled set fetch nothing.
+pub fn accept_download(doc: &BlockDoc, ask: &DownloadAsk) -> Result<(), Error> {
+    if !doc.enabled {
+        return Err(Error::new("enabled", "blocking is off"));
+    }
+    match ask {
+        DownloadAsk::All => {
+            if doc.lists.iter().any(|list| list.enabled) {
+                Ok(())
+            } else {
+                Err(Error::new("lists", "no enabled list"))
+            }
+        }
+        DownloadAsk::One(url) => match doc.lists.iter().find(|list| list.url == *url) {
+            Some(list) if list.enabled => Ok(()),
+            Some(_) => Err(Error::new("lists", "list is disabled")),
+            None => Err(Error::new("lists", "list is not in BLOCK.JSN")),
+        },
+    }
+}
+
+/// `phase` is 0 idle, 1 queued, 2 running. `kind` is 0 for every enabled
+/// list and 1 for `requested`. A disabled row stays idle: download-all
+/// does not fetch it.
+pub fn block_fetch_label(
+    phase: u8,
+    kind: u8,
+    requested: &str,
+    row_url: &str,
+    row_enabled: bool,
+) -> &'static str {
+    let covers =
+        matches!(phase, 1 | 2) && row_enabled && (kind == 0 || (kind == 1 && requested == row_url));
+    if !covers {
+        "idle"
+    } else if phase == 2 {
+        "running"
+    } else {
+        "queued"
+    }
+}
+
+/// The slot phase as a status word. Anything other than queued or running
+/// is idle.
+pub fn block_fetch_word(phase: u8) -> &'static str {
+    match phase {
+        1 => "queued",
+        2 => "running",
+        _ => "idle",
+    }
+}
+
 /// Validate `upload` and store the pretty text. `Err` leaves `stored` as
 /// it was, so a rejected upload does not replace a good document.
 pub fn commit_block_upload(stored: &mut Option<String>, upload: &str) -> Result<(), Error> {
@@ -3057,6 +3138,109 @@ mod tests {
             doc.lists.last().unwrap().url,
             "https://example.com/one-more.txt"
         );
+    }
+
+    fn sample_doc() -> BlockDoc {
+        let mut doc = BlockDoc::empty();
+        doc.enabled = true;
+        doc = apply_block_edit(&doc, add("http://10.0.2.2/a.txt?x=1", "", true)).unwrap();
+        doc = apply_block_edit(&doc, add("http://10.0.2.2/b.txt", "", true)).unwrap();
+        doc = apply_block_edit(&doc, add("http://10.0.2.2/off.txt", "off", false)).unwrap();
+        doc
+    }
+
+    #[test]
+    fn download_now_parses_the_url_and_refuses_a_list_that_will_not_fetch() {
+        assert!(
+            parse_download_ask("op=add&url=http%3A%2F%2Fexample.com%2Fa")
+                .unwrap()
+                .is_none()
+        );
+        assert!(parse_download_ask("csrf=abcdef&op=settings")
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            parse_download_ask("csrf=tok&op=fetch").unwrap(),
+            Some(DownloadAsk::All)
+        );
+        assert!(parse_download_ask("op=fetch&url=").is_err());
+        assert!(parse_download_ask("op=fetch&url=ftp%3A%2F%2Fexample.com%2Fa").is_err());
+        let one = parse_download_ask("csrf=tok&op=fetch&url=http%3A%2F%2F10.0.2.2%2Fa.txt%3Fx%3D1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            one,
+            DownloadAsk::One(String::from("http://10.0.2.2/a.txt?x=1"))
+        );
+
+        let doc = sample_doc();
+        assert!(accept_download(&doc, &DownloadAsk::All).is_ok());
+        assert!(accept_download(&doc, &one).is_ok());
+        let off = DownloadAsk::One(String::from("http://10.0.2.2/off.txt"));
+        assert_eq!(
+            accept_download(&doc, &off).unwrap_err().text(),
+            "lists: list is disabled"
+        );
+        let missing = DownloadAsk::One(String::from("http://10.0.2.2/gone.txt"));
+        assert_eq!(
+            accept_download(&doc, &missing).unwrap_err().text(),
+            "lists: list is not in BLOCK.JSN"
+        );
+        let mut stopped = doc.clone();
+        stopped.enabled = false;
+        assert_eq!(
+            accept_download(&stopped, &DownloadAsk::All)
+                .unwrap_err()
+                .text(),
+            "enabled: blocking is off"
+        );
+        let mut none = doc.clone();
+        for list in &mut none.lists {
+            list.enabled = false;
+        }
+        assert_eq!(
+            accept_download(&none, &DownloadAsk::All)
+                .unwrap_err()
+                .text(),
+            "lists: no enabled list"
+        );
+
+        assert_eq!(
+            block_fetch_label(
+                1,
+                1,
+                "http://10.0.2.2/a.txt?x=1",
+                "http://10.0.2.2/a.txt?x=1",
+                true
+            ),
+            "queued"
+        );
+        assert_eq!(
+            block_fetch_label(
+                2,
+                1,
+                "http://10.0.2.2/a.txt?x=1",
+                "http://10.0.2.2/b.txt",
+                true
+            ),
+            "idle"
+        );
+        assert_eq!(
+            block_fetch_label(2, 0, "", "http://10.0.2.2/b.txt", true),
+            "running"
+        );
+        assert_eq!(
+            block_fetch_label(2, 0, "", "http://10.0.2.2/off.txt", false),
+            "idle"
+        );
+        assert_eq!(
+            block_fetch_label(0, 0, "", "http://10.0.2.2/b.txt", true),
+            "idle"
+        );
+        assert_eq!(block_fetch_word(1), "queued");
+        assert_eq!(block_fetch_word(2), "running");
+        assert_eq!(block_fetch_word(0), "idle");
+        assert_eq!(block_fetch_word(9), "idle");
     }
 
     #[test]
