@@ -3,12 +3,12 @@
 `display.hdmi_warm_native` is a Pi 4 warm-handover key. It is omitted
 when it is 0. Values outside 0..=2 are rejected.
 
-- 0 is the 0.2.25 path. Nothing in this document runs.
+- 0 is the firmware path. Nothing in this document runs.
 - 1 waits until hot-plug is stable, reads the EDID, and logs the modeset
   plan Linux vc4 would use. It does not program clocks, the PHY, the
   pixel valve, or the HVS, and it does not allocate a framebuffer.
 - 2 does the same log, then applies the plan so HDMI1 scans our
-  framebuffer. A failure logs the step and leaves the 0.2.25 path to
+  framebuffer. A failure logs the step and leaves the firmware path to
   run. Cold boot, Pi 5, and virt are unchanged. When the apply returns
   ok and the late `b` sample shows channel 0 in RUN (both
   `SCALER_DISPSTAT0` reads have bits 31:30 equal to 2, and the line

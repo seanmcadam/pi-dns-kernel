@@ -1,8 +1,0 @@
-# Raspberry Pi 4 Boot Configuration
-# hdmi_force_hotplug stays out. On 0.1.67 it reported 640x480
-# and left the monitor on the firmware rainbow.
-arm_64bit=1
-kernel=kernel8.img
-disable_commandline_tags=1
-enable_uart=1
-uart_2ndstage=1

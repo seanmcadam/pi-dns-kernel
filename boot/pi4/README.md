@@ -31,21 +31,20 @@ posted once the log task is running, so `/logs` and `LOG.TXT` keep it.
 `/json/status` `hdmi_diag` is the HDMI1 line when that port returned a
 block.
 
-0.1.73 cold-booted with `hdmi_recoveries` 1 and `hdmi_port`
-`hdmi0+hdmi1` while the pre-write dump was `p=-` (no hot-plug and no
-pixel-valve enable) and the HVS was still on. The first size miss is
-what arms recovery, and "no port" was then treated as both ports. That
-PHY and DVP pulse, plus the domain mailbox tags, ran against the
-firmware's scanout. 0.1.72 never entered that path (`recoveries` 0,
-1824x984 kept).
-
 A watchdog or tryboot reboot stores the same read-only line in
-`HDMISHUT.TXT`, sends `NOTIFY_REBOOT` (`0x00030048`, no payload), and
-arms the watchdog the way Linux does: `PM_RSTS` masked with
-`0xfffffaaa`, `PM_WDOG` password plus 10, `PM_RSTC` password with
-`WRCFG` `0x20`. No HDMI, PHY, DVP, blank, or power-domain step.
-`display.hdmi_reset` set to 1 in `CONFIG.JSN` turns those extra steps
-back on for an A/B test. The default omits the key. `/status`
+`HDMISHUT.TXT`, then `prepare_reboot` calls
+`hdmi_hw::clean_shutdown_before_reboot` unless `display.hdmi_reset` is
+1 and a port was detected. The mode is `display.hdmi_warm_reboot_mode`.
+Missing is 0: blank, release, `HD_VID_CTL` cleared, both pixel clocks
+stopped, both PHYs reset (`0xf`) and powered off. Mode 1 follows the
+Linux disable sequence. Mode 2 writes no HDMI registers.
+`display.hdmi_skip_phy_powerdown` with mode 0 selects mode 2. When
+`hdmi_reset` is 1 and a port was detected, that call is skipped: the
+path runs `boot_recover`, blanks, releases the framebuffer, and turns
+firmware domains 6 and 4 on. It then sends `NOTIFY_REBOOT`
+(`0x00030048`, no payload) and arms the watchdog the way Linux does:
+`PM_RSTS` masked with `0xfffffaaa`, `PM_WDOG` password plus 10,
+`PM_RSTC` password with `WRCFG` `0x20`. The default omits `hdmi_reset`. `/status`
 `hdmi_port` is `hdmi0`, `hdmi1`, `hdmi0+hdmi1`, or `none`.
 `hdmi_regs` and `hdmi_last_shut` label `h0`/`h1`, `phy0`/`pwr0`,
 `phy1`/`pwr1`, `pv0`/`pv1`, `hvs`, `hc0`, `hsm`, `pm`, `dvp4`, and
@@ -54,10 +53,8 @@ plus the assert log when it is present. The address comes from
 `/chosen/log` and from mailbox `GET_VC_MEMORY` (`0x00010006`), which is
 the property tag `vclog` sends through `/dev/vcio`. That window is
 mapped Device-nGnRE and read-only, and every load uses the high alias.
-0.1.77 loaded physical `0x3ffa4164` directly (`ELR 0xffff00000009dc5c`
-in `read_ring`) and took a level-0 translation fault. A range outside
-the device-tree and mailbox windows is skipped, with the reason in
-`vclog_status`. The kernel keeps 256 KiB. `/status` `vclog` is the
+A range outside the device-tree and mailbox windows is skipped, with
+the reason in `vclog_status`. The kernel keeps 256 KiB. `/status` `vclog` is the
 first line, `vclog_bytes` the rendered length, and `vclog_status`
 whether the ring wrapped or the copy was short, plus the `/chosen/log`
 start, size, and bytes copied. `VCLOG.TXT` is written at boot.
@@ -97,21 +94,6 @@ finishing the read. Raspberry Pi OS on another card reaches a login
 prompt on this board, so the board, the monitor, the cable, and the
 EEPROM are fine.
 
-The card that left the rainbow up used firmware master `start4.elf`
-and `fixup4.dat` and did not have `bcm2711-rpi-4-b.dtb`. That pair is
-matched to itself. It is not the March 2025 pair. With the March 2025
-trio, the same diagnostic did start: after the firmware's solid LED
-there was a quick blink, GPIO 42 stayed solid on, and HDMI went from
-the rainbow to no signal. That image asked for a 640x480 framebuffer
-and sent a blank tag before it cleared the pin. The diagnostic now
-toggles GPIO 42 from `CNTPCT_EL0` before any mailbox call, then
-allocates the firmware's current framebuffer without setting a new
-mode. Setting that same size is the fallback. There is no blank tag.
-1280x720 is used only when the firmware reports no size. The panel is
-filled red. A rainbow that stays, with no toggle, still means
-the firmware did not enter the file. The diagnostic build is in
-`boot/pi4-blinktest/README.md`.
-
 ## ACT LED
 
 Current Pi 4 device trees attach the green activity LED to **GPIO 42**,
@@ -124,9 +106,10 @@ and only a fault drives it. Virt and Pi 5 do not touch the pin.
 
 The raw file starts with a Linux arm64 Image header. The first instruction
 is a PC-relative branch over that header. Nothing before the MMU is on
-loads an absolute high address. `kernel_address=0x80000` asks for the
-link address. If the firmware still enters at `0x200000`, this image
-copies itself to `0x80000` and continues there.
+loads an absolute high address. `kernel_address=0x80000` is the load
+address. The link address is `0xFFFF000000080000`. If the firmware
+still enters at `0x200000`, this image copies itself to `0x80000` and
+continues there.
 
 `VBAR_EL1` and `VBAR_EL2` point at a physical vector table before the
 cache invalidate returns and before the MMU is enabled. A fault in that
@@ -225,43 +208,13 @@ for `dtoverlay=` lines, which this config does not use. `cmdline.txt`
 is for Linux. `armstub8-gic.bin` is not required; the firmware has its
 own stub.
 
-The two `start4.elf` files are not the same build, and the failing pair
-was not mixed.
+The card uses the March 2025 matched set from `raspberrypi/firmware` commit `80f23d4be5`:
 
-| Card | `start4.elf` | `fixup4.dat` | `bcm2711-rpi-4-b.dtb` |
-| --- | --- | --- | --- |
-| Raspberry Pi OS, boots to a login prompt | 2263840 bytes, built Mar 19 2025, `VC_BUILD_ID` `ca6e8171a80ea46924ffaa629250bfb482f3a02c` | 5459 bytes | 56211 bytes |
-| Public firmware commit `80f23d4be5` (Mar 19 2025) | 2263840 | 5459 | 56211 |
-| Bare-metal card that left the rainbow up | 2289248 bytes, `VC_BUILD_ID` `fed420a1c80559ebb4830efe4d8073976d3ae518` (Nov 16 2026) | 5413 bytes | absent |
-| Public firmware master `d131b57900` (Nov 16 2026) | 2289248 | 5413 | 56431, not copied onto the card |
+- `start4.elf`, 2263840 bytes, `VC_BUILD_ID` `ca6e8171`
+- `fixup4.dat`, 5459 bytes
+- `bcm2711-rpi-4-b.dtb`, 56211 bytes
 
-`ca6e8171` and `fed420a1` are the `VC_BUILD_ID_VERSION` strings inside
-`start4.elf`. They are not commits in `raspberrypi/firmware`. The public
-commit that contains the working bytes is `80f23d4be5`. The public
-commit that contains the failing bytes is master `d131b57900`, and its
-`fixup4.dat` is the 5413-byte file. Those two files were published
-together. The missing piece on that card is the dtb, which master does
-ship.
-
-Both binaries log `Failed to load Device Tree file` and, separately,
-`Starting ARM`. The March 2025 firmware that boots this Pi has the same
-two strings, so a missing dtb is not a new master-only refusal that can
-be read out of the file. `os_check` is the Pi 5 "no compatible kernel"
-check. The Pi OS `config.txt` does not set it, and it does set
-`arm_boost=1`, `disable_overscan=1`, and `dtoverlay=vc4-kms-v3d`. It
-does not set `kernel_address`, `core_freq`, or the UART lines. Do not
-copy that `config.txt`: `dtoverlay=vc4-kms-v3d` needs `overlays/` and
-the Linux display stack. Do not set `device_tree=` to an empty value.
-
-Use the March 2025 trio from the working card. Do not pair master's
-`start4.elf` with the March dtb or fixup. A Pi 400 uses
-`bcm2711-rpi-400.dtb`. A CM4 uses `bcm2711-rpi-cm4.dtb`. Every Pi 4B
-revision, including rev 1.5 and the 8 GB boards, uses
-`bcm2711-rpi-4-b.dtb`.
-
-`./scripts/fetch-pi4-boot.sh` downloads the March 2025 trio from
-`80f23d4be5` when that card is not mounted. The test already running
-uses the card's copies, which are the same bytes.
+`./scripts/fetch-pi4-boot.sh` downloads that trio. Do not pair a newer `start4.elf` with these `fixup4.dat` and dtb files. A Pi 400 uses `bcm2711-rpi-400.dtb`. A CM4 uses `bcm2711-rpi-cm4.dtb`. Every Pi 4B revision uses `bcm2711-rpi-4-b.dtb`. Do not copy a Raspberry Pi OS `config.txt`: `dtoverlay=vc4-kms-v3d` needs `overlays/`. Do not set `device_tree=` to an empty value.
 
 `config.txt` for that test is:
 
@@ -272,25 +225,23 @@ kernel_address=0x80000
 enable_uart=1
 ```
 
-`kernel_address=0x80000` is the link address. `enable_uart=1` turns the
-PL011 on. `hdmi_force_hotplug` stays out. On 0.1.67 it made a power-on
-boot report 640x480 and left the rainbow up. A soft reboot that still
-sees 0x0 is handled in the kernel: release the framebuffer before
-reset, then power-cycle and re-query at the next boot. The console is
+`kernel_address=0x80000` is the load address. The image is linked at
+`0xFFFF000000080000`. `enable_uart=1` turns the PL011 on.
+`hdmi_force_hotplug` stays out. On 0.1.67 it made a power-on boot
+report 640x480 and left the rainbow up. A soft reboot calls
+`clean_shutdown_before_reboot` before the watchdog, unless
+`display.hdmi_reset` is 1 and a port was detected. The console is
 output-only: this does not enable a keyboard, a mouse, or the KMS
-overlay. These lines stay out until the
-image is known to start: `os_check=0`, `uart_2ndstage=1`,
+overlay. These lines stay out: `os_check=0`, `uart_2ndstage=1`,
 `core_freq=250`, `init_uart_clock=48000000`, `disable_overscan=1`,
 `arm_boost=1`, and `dtoverlay=vc4-kms-v3d`.
-After the LED blinks, add `init_uart_clock=48000000` and `core_freq=250`
-before trusting the serial baud. The PL011 divisor assumes 48 MHz.
 
 The boot FAT root for this test should contain `start4.elf`,
 `fixup4.dat`, `bcm2711-rpi-4-b.dtb`, `config.txt`, and `kernel8.img`.
 
 ### Blink test
 
-On desktop2, from a current tree:
+From a current tree:
 
 ```
 sudo apt-get install gcc-aarch64-linux-gnu
