@@ -88,9 +88,6 @@ version = "0.1.0"
 [[package]]
 name = "dns-protocol"
 version = "0.1.0"
-dependencies = [
- "heapless",
-]
 
 [[package]]
 name = "edid"
@@ -166,9 +163,6 @@ checksum = "6fe2267d4ed49bc07b63801559be28c718ea06c4738b7a03c94df7386d2cde46"
 [[package]]
 name = "http-server"
 version = "0.1.0"
-dependencies = [
- "heapless",
-]
 
 [[package]]
 name = "kalloc"
@@ -212,12 +206,10 @@ dependencies = [
  "cortex-a",
  "display-console",
  "edid",
- "embedded-hal",
  "embedded-sdmmc",
  "fwupd",
  "hdmi-native",
  "hdmi-record",
- "heapless",
  "kalloc",
  "log",
  "minfmt",
