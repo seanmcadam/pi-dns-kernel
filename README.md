@@ -2,7 +2,7 @@
 
 A purpose-built, bare-metal kernel written in Rust (no Linux, `no_std`) for the Raspberry Pi 4 (BCM2711, AArch64) that implements a complete DNS server appliance.
 
-**Version**: `0.1.<pull request>`, defined once in `version/src/lib.rs`. Bump that patch number to the PR number when opening a pull request. The boot banner, the telnet log, `/status`, and the firmware page print the same string.
+**Version**: `0.5.<n>`, defined once in `version/src/lib.rs` (this tree is `0.5.10`). Major stays 0 and minor stays 5. The patch starts at 0 and increases by one for each later pull request. Bump the `release!()` literal when opening a pull request. The boot banner, the telnet log, `/status`, and the firmware page print the same string.
 
 **Current Status**: QEMU virt image serves local DNS, forwards other names, answers HTTP, can take a DHCP lease, and stores records on a FAT32 virtio-blk disk. The DNS resolver runs at EL0. The kernel is linked in the upper half. Board code lives in `kernel/src/board/{virt,pi4,pi5}` and is selected with a Cargo feature (`board-virt` is the default). A separate Pi 4 image is linked at `0xFFFF000000080000` and the firmware still loads that raw file at physical `0x80000`. That image has not been tested on hardware. QEMU 9.0 or newer can boot it on `-M raspi4b` (UART, MMU, four cores, SD). That machine has no GENET. A Pi 5 image is linked at `0xFFFF000000200000` and named `kernel_2712.img`. QEMU has no Pi 5 machine, and that image has not been run on hardware. Its RP1 Ethernet is not driven.
 
@@ -28,7 +28,7 @@ A purpose-built, bare-metal kernel written in Rust (no Linux, `no_std`) for the 
 ### Implemented
 - ✅ Bare-metal boot on Raspberry Pi 4 (AArch64)
 - ✅ Serial UART output for debugging (115200 baud)
-- ✅ Memory allocation (bump allocator)
+- ✅ Memory allocation (first-fit heap, `kalloc`)
 - ✅ Logging infrastructure
 - ✅ Timer support
 - ✅ DNS protocol implementation (parsing and building packets)
@@ -125,13 +125,39 @@ The user program puts the number in `x8`, arguments in `x0`–`x5`, and reads th
 | 55 | `display_io(op, a, b, c)` | `op` 0 hotplug (1 connected, 0 not, -1 no controller), 1 mailbox property buffer, 2 map a firmware framebuffer, 3 unmap it. Ops 0–3 are the HDMI task only. `op` 4 returns the VNC port, 5 copies the VNC password, 6 is 1 when the VNC process is running, 7 is 1 when this board has HDMI |
 | 56 | `display_set(vnc, port, pass, pass_len, hdmi, err)` | `0` applied, `-4` out of bounds. Writes `display` in `CONFIG.JSN` and queues the supervisor. It does not start the process itself |
 | 57 | `set_dns_top(ptr, len)` | DNS task only. Publishes the fixed top-N blob (queries, rate, names, types, sources) |
-| 58 | `power(action)` | HTTP task only. `0` queries, `1` queues shutdown, `2` queues reboot. The poll loop applies it after 300 ms so the HTTP response can leave first. The board call stops or resets this guest and does not target the host |
+| 58 | `power(action)` | HTTP task only. `0` queries, `1` queues shutdown, `2` queues reboot, `3` queues a tryboot reboot. The poll loop applies it after 300 ms so the HTTP response can leave first. The board call stops or resets this guest and does not target the host |
 | 59 | `vnc_ctrl(op)` | HTTP task only. `0` is the live supervisor state (`0` off, `1` running, `2` starting, `3` stopping, `4` failed), `1` queues start, `2` queues stop. The label follows that state, not the saved `display.vnc` flag alone |
+| 60 | `set_upstream_health(ptr, len)` | DNS task. `0`. Publishes count, then count pairs of IPv4 and up |
+| 61 | `upstream_health(buf, cap)` | length of that blob, or `0` before the first publish |
+| 62 | `config_probe_secs` | upstream probe interval, 1..=3600 |
+| 63 | `net_ready` | `1` once the interface has an address, else `0` |
+| 64 | `net_counters(buf, cap)` | `48`. Six little-endian `u64`s: NIC IRQs, block IRQs, RX packets, TX packets, busy ms, idle ms |
+| 65 | `set_dns_load(inflight, timeouts, forward_full, reply_drops)` | DNS task. `0` |
+| 66 | `net_extra(buf, cap)` | `136`. Seventeen little-endian `u64`s: ARP, DNS load, RX faults, poll time, IRQ rearms, TX stalls |
+| 67 | `firmware(op, ...)` | staged SD updates. Op 10 promotes, op 11 rolls back |
+| 68 | `sd_status(buf, cap)` | `80`. state, error, blocks, mounted, mode, clock |
+| 69 | `hdmi_console(buf, cap)` | `836`. state, size, recoveries, diag, last shut, regs, port, vclog line, `vclog_bytes`, `vclog_status` |
+| 70 | `vclog_read(buf, cap, offset)` | next bytes of the rendered firmware log. `0` is the end. Virt and Pi 5 return `0` |
+| 71 | `crash(op, ...)` | op 0 arms, 1 copies status, 2 last text, 3 the file list, 4 clears the crash files |
+| 72 | `boot(op, kind, ptr, cap)` | op 0 arms a hang (`kind` 1) or a failed boot (`kind` 2). Op 1 copies 80 status bytes. HTTP task only for op 0 |
+| 73 | `board(ptr, cap)` | revision, model, and source |
+| 74 | `csrf(ptr, cap)` | `16`. the per-boot token |
+| 75 | `net_arm` | `1` after it writes `NET.PND` for a confirmed static-address change that needs a reboot. `0` otherwise |
+| 76 | `clock(buf, cap)` | `100`. synced, stratum, offset, UTC, last sync, server |
+| 77 | `clock_prefix(buf, cap)` | length. Empty until time is synced |
+| 78 | `heap(buf, cap)` | `24`. used, peak, and size, each a little-endian `u64` |
+| 79 | `tcp_connect(ip, port)` | fd. The handshake waits in the socket job |
+| 80 | `block(op, ...)` | block-list ops. Lookups fail open |
+| 81 | `log_file(op, ...)` | read-only `LOG.TXT` and `LOG1.TXT` through `LOG16.TXT`. Op 0 lists, 1 reads, 2 returns the length |
+| 82 | `http_hold(op)` | HTTP task. Op 1 holds a finished close, op 0 releases it, op 2 reads the hold |
+| 83 | `panel(op, ptr, len)` | op 0 copies the snapshot. Op 1 is the DNS task publishing the query book |
+| 84 | `random(ptr, cap)` | DNS task. `n` bytes, `cap` is 1..=32. Any other task gets `-4` |
+| 85 | `ntp(op, ptr, len)` | op 0 copies the NTP view. Op 1 installs one sample, NTP task only. Op 2 is `ntp(2, deadline_ms)` and holds that task until `time_ms` reaches the deadline |
 | other | | `-1` |
 
 Errors: `-1` unknown number, `-2` bad pointer, `-3` bad fd, `-4` bad argument, `-5` I/O, `-6` too many fds or threads, `-7` the config text does not fit, `-11` try again. Packet and config buffers are at most 4096 bytes. Each task has 24 fds. `tcp_recv`'s fourth argument is `1` to return `-11` instead of sleeping. Telnet listens on guest port 23. `run-local.sh` forwards host port 2323 (`TELNET_HOST_PORT`).
 
-Syscall 76 `clock(buf, cap)` is still the 100-byte clock status read. Syscall 85 `ntp(op, ptr, len)` is the user-space SNTP task. Op 0 copies the NTP view. Op 1 reports one accepted sample and only that task may call it. `ntp-el0` is slot 8. It uses UDP 12300 and UDP 123, not the DNS sockets. The kernel keeps the clock.
+`ntp-el0` is slot 8. It uses UDP 12300 and UDP 123, not the DNS sockets. The kernel keeps the clock.
 
 ### Pi 4 image (untested on hardware)
 - Linked at `0xFFFF000000080000`. The firmware loads the raw image at physical `0x80000`.
@@ -162,7 +188,7 @@ Syscall 76 `clock(buf, cap)` is still the 100-byte clock status read. Syscall 85
 │         Network Layer                │
 │  ┌──────────────────────────────────┐│
 │  │      smoltcp TCP/IP Stack       ││
-│  │   (IPv4/IPv6, TCP/UDP, DHCP)    ││
+│  │   (IPv4, TCP/UDP, DHCP)         ││
 │  └──────────────────────────────────┘│
 │  ┌──────────────┐  ┌──────────────┐ │
 │  │GENET Driver  │  │QEMU VirtIO   │ │
@@ -244,7 +270,7 @@ curl -u admin:admin http://127.0.0.1:8080/status
 # Build the kernel
 ./scripts/build.sh
 
-# Run in QEMU (raspi3b model for testing)
+# Run in QEMU (`virt` machine)
 ./scripts/run-qemu.sh
 
 # Run integration tests. Pass numbers or a group to run a subset.
@@ -285,7 +311,7 @@ All tests run with `std` feature for host-side validation.
 - adding a record in the web UI, rebooting the same FAT disk, and resolving that name
 - the Pi 4 image links at `0xFFFF000000080000` and `boot/pi4/config.txt` names `kernel8.img`
 - when `qemu-system-aarch64 -machine help` lists `raspi4b` (QEMU 9.0 or newer), the Pi 4 image boots on that machine: UART, upper-half MMU, four cores, FAT `CONFIG.TXT`, and the EL0 log task. The stage skips with a message on an older QEMU. raspi4b does not emulate GENET, so DNS, HTTP, and telnet are not part of that stage
-- the Pi 5 image links at `0xFFFF000000200000` and `boot/pi5/config.txt` names `kernel_2712.img`. QEMU has no Pi 5 machine, so that image is not booted. The same stage boots the virt image with `-cpu cortex-a76` to run the shared code on the Pi 5 CPU. A pass of that stage does not change the 26 virt results
+- the Pi 5 image links at `0xFFFF000000200000` and `boot/pi5/config.txt` names `kernel_2712.img`. QEMU has no Pi 5 machine, so that image is not booted. The same stage boots the virt image with `-cpu cortex-a76` to run the shared code on the Pi 5 CPU. A pass of that stage does not change the numbered virt results
 
 ### Running a subset
 
@@ -303,13 +329,13 @@ Pass test numbers or a group name to run the tests that cover a change. The chos
 ./scripts/test-integration.sh --list
 ```
 
-`--list` prints every number, the group names, and which tests share a guest. The numbers are 1–31 and 52–70. A range stays inside one of those spans.
+`--list` prints every number, the group names, and which tests share a guest. The numbers are 1–31 and 52–73. A range stays inside one of those spans.
 
 The early tests share the first QEMU guest (no disk, serial log `qemu/boot-output.txt`): 1, 2, 3, 4, 5, 6, 7, 8, 15, 17, 18, 19, 22, 23, 24, 25, 52, 55, 56, 58, 59, 62, and 65. Selecting any of them still boots that guest. The tests on it that were not named are skipped. Test 19 reads the boot log after the guest stops. Tests 24 and 25 are one check and run together. Test 18 reads the log line left by test 2, so select 2 as well. The `dns` group includes both.
 
 Tests 30, 53, and 54 share the JSON-disk guest. Test 30's second boot, which checks that log settings survived a reboot, runs only when test 30 itself is selected. Tests 16 and 21 share the EL0 guest. Test 21 reads that guest's serial log. Every other numbered test boots its own QEMU, or only builds, and that QEMU stays down when the test is not selected.
 
-`block` is tests 64, 67, 69, and 70. `firmware` is test 57. `hdmi` is tests 30 and 27: the `display.hdmi_skip_phy_powerdown` and `hdmi_warm_reboot_mode` checks live inside test 30, and test 27 checks the Pi 4 HDMI console line.
+`block` is tests 64, 67, 69, 70, 71, and 72. `firmware` is test 57. `hdmi` is tests 30 and 27: the `display.hdmi_skip_phy_powerdown` and `hdmi_warm_reboot_mode` checks live inside test 30, and test 27 checks the Pi 4 HDMI console line.
 
 ## Boards
 
@@ -417,7 +443,7 @@ Left to do before the port can pass a packet:
 Verified on QEMU, without executing any Pi 5 board file:
 
 - `./scripts/build-pi5.sh` is warning-clean and `_start` is `0xffff000000200000`.
-- The virt image, which shares `boot.s`, the MMU, the GIC driver, and the scheduler, still passes the 26 virt tests on Cortex-A72.
+- The virt image, which shares `boot.s`, the MMU, the GIC driver, and the scheduler, still passes the virt integration tests on Cortex-A72.
 - That same virt image boots on `-cpu cortex-a76` far enough to enable the MMU, reach EL1, bring up four cores, and print `DNS Server ready`. Cortex-A76 enforces PAN. The user loads and stores stay between the PAN clear and the PAN set. QEMU's Cortex-A72 does not enforce PAN, so this ordering is what the A76 boot checks.
 
 Not verified:
@@ -463,7 +489,7 @@ upstream=1.1.1.1
 upstream=10.0.2.3
 ```
 
-`10.0.2.3` is QEMU's user-net DNS proxy. Build with `--features dhcp-default` to request a lease first and fall back to `10.0.2.15/24` after three seconds. Config files are JSON, schema version 1. `CONFIG.JSN` holds the network, DNS, HTTP, and display settings. `display.vnc` and `display.hdmi` are 0 or 1 and default to 0, so a missing monitor does not start a display process. `display.vnc_port` is 1..=65535 and defaults to 5900. `display.vnc_password` is 0..=8 printable bytes; empty means RFB security type None. The HTTP form at `/display` stores the object and the supervisor starts or stops the VNC process on the next poll. The home page shows one VNC button, Start or Stop, from the live process rather than from the saved flag, and posts that change to `/vnc`. Shutdown and Reboot on the same page post to `/power` and do nothing unless the confirm field matches. They stop or reset the guest only. HDMI is built only into the Pi 4 and Pi 5 images. QEMU virt has no HDMI process; a saved `hdmi` value of 1 stays in the file and the page reports the process unavailable. `run-local.sh` and the integration script forward host port 15900 (`VNC_HOST_PORT`) to guest port 5900. DNS `cache_size` is 1..=1024 (default 1024) and `cache_reap_interval_secs` is 1..=3600 (default 5). The cache reserves that many fixed slots at dns-el0 start; a size change needs that task to restart, and the reap interval is read on each pass. If `CONFIG.JSN` is missing and `CONFIG.TXT` is still the old `key=value` file, that file is read once and written out as `CONFIG.JSN`. `LOG.JSN` holds `max_bytes` (4096..=65536) and `archives` (0..=16). `max_bytes * (archives + 1)` must be at most 1048576 bytes, which fits the 8 MiB raspi4b card and the 64 MiB virt disk. A missing or unreadable `LOG.JSN` is replaced with `{"version":1,"max_bytes":4096,"archives":3}`. When `LOG.TXT` reaches `max_bytes` it is renamed to `LOG1.TXT` and older archives shift up; the oldest past `archives` is deleted. `archives` of 0 truncates `LOG.TXT` instead. Authenticated `GET /log-config` edits the log fields. `GET /dns-config` edits `cache_size` and `cache_reap_interval_secs` and shows their bounds. `/debug` includes `cache slots= used= free= hits= misses= evictions= reaped= bytes=`. The pool is a hash table with index chains. A full free list evicts the least recently used live entry. The reaper returns expired slots to the free list. A reply bigger than 512 bytes, or a name longer than 255 bytes, is not stored. 1024 slots reserve 823296 bytes. `GET /config/file/config` and `GET /config/file/log` download the files. `POST` of either path replaces the file only after the JSON parses, every required field is present, types and bounds match, and no key is unknown. A bad upload is HTTP 400 with the field error and does not change the file. Writes go to a temp name and then the directory entry is renamed, so a power loss keeps the previous file. Log settings apply on the next append; the log task also re-reads `LOG.JSN` when it starts. The dashboard at `/` adds and removes records; `DELETE /records` with `name=` removes one.
+`10.0.2.3` is QEMU's user-net DNS proxy. Build with `--features dhcp-default` to request a lease first and fall back to `10.0.2.15/24` after three seconds. Config files are JSON, schema version 1. `CONFIG.JSN` holds the network, DNS, HTTP, and display settings. `display.vnc` and `display.hdmi` are 0 or 1 and default to 0, so a missing monitor does not start a display process. `display.vnc_port` is 1..=65535 and defaults to 5900. `display.vnc_password` is 0..=8 printable bytes; empty means RFB security type None. The HTTP form at `/display` stores the object and the supervisor starts or stops the VNC process on the next poll. The home page shows one VNC button, Start or Stop, from the live process rather than from the saved flag, and posts that change to `/vnc`. Shutdown and Reboot on the same page post to `/power` and do nothing unless the confirm field matches. They stop or reset the guest only. HDMI is built only into the Pi 4 and Pi 5 images. QEMU virt has no HDMI process; a saved `hdmi` value of 1 stays in the file and the page reports the process unavailable. `scripts/run-qemu.sh` and `scripts/test-integration.sh` forward host port 15900 (`VNC_HOST_PORT`) to guest port 5900. DNS `cache_size` is 1..=1024 (default 1024) and `cache_reap_interval_secs` is 1..=3600 (default 5). The cache reserves that many fixed slots at dns-el0 start; a size change needs that task to restart, and the reap interval is read on each pass. If `CONFIG.JSN` is missing and `CONFIG.TXT` is still the old `key=value` file, that file is read once and written out as `CONFIG.JSN`. `LOG.JSN` holds `max_bytes` (4096..=65536) and `archives` (0..=16). `max_bytes * (archives + 1)` must be at most 1048576 bytes, which fits the 8 MiB raspi4b card and the 64 MiB virt disk. A missing or unreadable `LOG.JSN` is replaced with `{"version":1,"max_bytes":4096,"archives":3}`. When `LOG.TXT` reaches `max_bytes` it is renamed to `LOG1.TXT` and older archives shift up; the oldest past `archives` is deleted. `archives` of 0 truncates `LOG.TXT` instead. Authenticated `GET /log-config` edits the log fields. `GET /dns-config` edits `cache_size` and `cache_reap_interval_secs` and shows their bounds. `/debug` includes `cache slots= used= free= hits= misses= evictions= reaped= bytes=`. The pool is a hash table with index chains. A full free list evicts the least recently used live entry. The reaper returns expired slots to the free list. A reply bigger than 512 bytes, or a name longer than 255 bytes, is not stored. 1024 slots reserve 823296 bytes. `GET /config/file/config` and `GET /config/file/log` download the files. `POST` of either path replaces the file only after the JSON parses, every required field is present, types and bounds match, and no key is unknown. A bad upload is HTTP 400 with the field error and does not change the file. Writes go to a temp name and then the directory entry is renamed, so a power loss keeps the previous file. Log settings apply on the next append; the log task also re-reads `LOG.JSN` when it starts. The dashboard at `/` adds and removes records; `DELETE /records` with `name=` removes one.
 
 ## Project Structure
 
@@ -482,7 +508,7 @@ upstream=10.0.2.3
 │   │   ├── dns/                # DNS service
 │   │   ├── http/               # HTTP service
 │   │   └── fs/                 # FAT32 on the board block device
-│   └── build.rs                # Copies the selected board link script
+│   └── build.rs                # Copies the board link script and builds the EL0 programs
 ├── dns-protocol/               # DNS packet parser (with std tests)
 ├── http-server/                # HTTP handler (with std tests)
 ├── dns-cache/                  # DNS cache (with std tests)
@@ -491,84 +517,6 @@ upstream=10.0.2.3
 └── scripts/                    # build.sh virt|pi4|pi5, build-pi4.sh, build-pi5.sh, tests
 
 ```
-
-## Limitations and Known Issues
-
-### What Works
-- ✅ Boots on QEMU (raspi3b model)
-- ✅ Serial console output
-- ✅ Memory allocation
-- ✅ Unit tests for all protocol layers
-
-### What's Tested in QEMU
-- ✅ Boot process
-- ✅ Serial output
-- ⚠️  Network stack (requires virtio-net setup)
-- ❌ DNS queries (network not yet working in QEMU)
-- ❌ HTTP requests (network not yet working in QEMU)
-- ❌ SD card operations (QEMU SD support incomplete)
-
-### What Requires Real Hardware
-- ⚠️  GENET Ethernet driver (not yet implemented)
-- ⚠️  EMMC2 SD card driver (not yet implemented)
-- ⚠️  Full interrupt handling (GIC-400)
-- ❌ Real-world network performance testing
-- ❌ Real-world DNS query load testing
-
-### Current Blockers
-1. **Network device abstraction**: GENET driver for Pi 4 not implemented
-2. **QEMU network testing**: Need to set up virtio-net configuration
-3. **SD card driver**: EMMC2 driver not implemented
-4. **Filesystem**: FAT32 support not wired up
-5. **DHCP**: Client implementation incomplete
-
-## Development Roadmap
-
-### Phase 1: Foundation ✅
-- [x] Boot code and serial output
-- [x] Memory allocator
-- [x] Logger and timer
-- [x] Protocol parsers with unit tests
-
-### Phase 2: Network Stack 🚧
-- [ ] Complete smoltcp integration
-- [ ] QEMU virtio-net driver
-- [ ] Basic UDP socket handling
-- [ ] DNS query/response in QEMU
-
-### Phase 3: DNS Server 🚧
-- [ ] Authoritative record lookup
-- [ ] Query forwarding
-- [ ] Cache integration
-- [ ] DNS integration tests
-
-### Phase 4: Storage 📋
-- [ ] EMMC2 SD card driver
-- [ ] FAT32 filesystem
-- [ ] Configuration loading/saving
-- [ ] Log file rotation
-
-### Phase 5: Web UI 📋
-- [ ] HTTP TCP socket handling
-- [ ] Basic web pages (status, logs)
-- [ ] Configuration editing
-- [ ] Authentication
-
-### Phase 6: Hardware 📋
-- [ ] GENET Ethernet driver
-- [ ] DHCP client
-- [ ] Pi 4 testing and optimization
-- [ ] Performance tuning
-
-## Contributing
-
-This is a learning/demonstration project showing bare-metal Rust on AArch64. Contributions are welcome, especially for:
-
-- GENET Ethernet driver implementation
-- EMMC2 SD card driver
-- QEMU network test infrastructure
-- Additional DNS record types
-- Performance optimizations
 
 ## License
 
@@ -589,4 +537,4 @@ Built with:
 - Rust `no_std` ecosystem
 - `smoltcp` for networking
 - `embedded-sdmmc` for FAT32
-- `cortex-a`, `aarch64-cpu`, `tock-registers` for AArch64 support
+- `cortex-a` for AArch64 support

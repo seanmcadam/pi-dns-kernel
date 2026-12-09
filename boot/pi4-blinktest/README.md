@@ -41,7 +41,7 @@ The March 2025 boot trio plus the previous build of this file did the
 second row: the LED went solid on and HDMI left the rainbow. That build
 sent the framebuffer request first.
 
-## Build on desktop2
+## Build
 
 The script uses the system AArch64 binutils. It does not use rustc.
 

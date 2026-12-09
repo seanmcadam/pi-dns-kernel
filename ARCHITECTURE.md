@@ -96,13 +96,28 @@ Syscall numbers are in `x8`, arguments in `x0`–`x5`, and the result in `x0`. A
 | 58 | `power`. 0 queries, 1 shutdown, 2 reboot, 3 tryboot |
 | 59 | `vnc_ctrl` |
 | 60–63 | upstream health publish and read, probe interval, `net_ready` |
-| 64 | `net_counters`. Five `u64`s: IRQs, RX, TX, busy ms, idle ms |
+| 64 | `net_counters`. 48 bytes, six `u64`s: NIC IRQs, block IRQs, RX, TX, busy ms, idle ms |
 | 65 | `set_dns_load` |
 | 66 | `net_extra`. ARP, DNS load, RX faults, poll time, IRQ rearms, TX stalls |
 | 67 | `firmware`. Staged SD updates. Op 10 promotes, op 11 rolls back |
 | 68 | `sd_status` |
 | 69 | `hdmi_console`. 836 bytes: state, size, recoveries, diag, last shut, regs, port, vclog line, `vclog_bytes`, `vclog_status` |
 | 70 | `vclog_read`. A window of the rendered firmware log |
+| 71 | `crash`. Op 0 arms, 1 status, 2 last text, 3 list, 4 clears the files |
+| 72 | `boot`. Op 0 arms a hang or a failed boot. Op 1 copies 80 status bytes. HTTP task only for op 0 |
+| 73 | `board`. Revision, model, and source |
+| 74 | `csrf`. 16-byte per-boot token |
+| 75 | `net_arm`. Writes `NET.PND` after a confirmed static-address change that needs a reboot |
+| 76 | `clock`. 100-byte status: synced, stratum, offset, UTC, last sync, server |
+| 77 | `clock_prefix`. Empty until time is synced |
+| 78 | `heap`. 24 bytes: used, peak, size |
+| 79 | `tcp_connect(ip, port)` |
+| 80 | `block`. Lookups fail open |
+| 81 | `log_file`. Read-only `LOG.TXT` and `LOG1.TXT` through `LOG16.TXT`. Op 0 lists, 1 reads, 2 returns the length |
+| 82 | `http_hold`. HTTP task. Op 1 holds a finished close, op 0 releases it, op 2 reads the hold |
+| 83 | `panel`. Op 0 copies the snapshot. Op 1 is the DNS task publishing the query book |
+| 84 | `random`. DNS task only. 1..=32 bytes. Any other task gets `-4` |
+| 85 | `ntp`. Op 0 copies the view. Op 1 installs one sample, NTP task only. Op 2 holds that task until `time_ms` reaches the deadline |
 
 `log_publish` is the log task only. It copies one line into a kernel ring and returns. `thread_create` checks that `entry` is a 4-byte-aligned address in the user code window and that the top 256 bytes of `stack` are writable and 16-byte aligned.
 
@@ -161,9 +176,9 @@ The default soft reboot matches the Linux Pi watchdog. `prepare_reboot` stores a
 - `PM_WDOG = 0x5a000000 | 10`
 - `PM_RSTC = 0x5a000000 | (PM_RSTC & 0xffffffcf) | 0x20`
 
-There is no HDMI, PHY, DVP, blank, release, or power-domain step on that path. Tryboot sets `SET_REBOOT_FLAGS` (`0x00038064`, bit 0) first. A refused flag does not reset. The next boot samples that bit and `PM_RSTS` partition bits `0x555`, then clears both, before it reads the firmware log. Pi 4 rev 1.0 and 1.1 store the flag in EEPROM, so a crash that never clears it keeps loading `tryboot.txt` after a power cycle. `fw_tryboot` is 1 only for a boot that was a tryboot. `fw_tryboot_hw` is the sampled mailbox bit, so a normal boot is 0 while `TRYBOOT.TXT` remains. If the clear is refused, `TRYBOOT.TXT` is rewritten in place so it boots `kernel8.img`. A stuck flag with no `tryboot.txt` leaves the firmware on the rainbow. A FAT32 directory walk stops at the end marker and after 64 clusters, so a cyclic chain is an error instead of a hang. Halt ORs `0x555` into the masked `PM_RSTS` and does not call `prepare_reboot`, so a halt leaves the panel text up. Panic and exception halt do not reboot and do not release HDMI. The watchdog reason bits in `PM_RSTS` are set by the reset itself, so the next boot does not look like power-on to `start4.elf`.
+On a Pi 4 reboot, `prepare_reboot` calls `hdmi_hw::clean_shutdown_before_reboot` unless `display.hdmi_reset` is 1 and a port was detected (`hdmi_hw::port_mask` is not zero). The mode is `display.hdmi_warm_reboot_mode`. Missing is 0: blank, release, `HD_VID_CTL` cleared, both pixel clocks stopped, both PHYs reset (`0xf`) and powered off. Mode 1 follows the Linux disable sequence (PHY power `0x400`). Mode 2 writes no HDMI, PHY, or pixel-valve registers. `display.hdmi_skip_phy_powerdown` with mode 0 selects mode 2. Tryboot sets `SET_REBOOT_FLAGS` (`0x00038064`, bit 0) first. A refused flag does not reset. The next boot samples that bit and `PM_RSTS` partition bits `0x555`, then clears both, before it reads the firmware log. Pi 4 rev 1.0 and 1.1 store the flag in EEPROM, so a crash that never clears it keeps loading `tryboot.txt` after a power cycle. `fw_tryboot` is 1 only for a boot that was a tryboot. `fw_tryboot_hw` is the sampled mailbox bit, so a normal boot is 0 while `TRYBOOT.TXT` remains. If the clear is refused, `TRYBOOT.TXT` is rewritten in place so it boots `kernel8.img`. A stuck flag with no `tryboot.txt` leaves the firmware on the rainbow. A FAT32 directory walk stops at the end marker and after 64 clusters, so a cyclic chain is an error instead of a hang. Halt ORs `0x555` into the masked `PM_RSTS` and does not call `prepare_reboot`, so a halt leaves the panel text up. Panic and exception halt do not reboot and do not release HDMI. The watchdog reason bits in `PM_RSTS` are set by the reset itself, so the next boot does not look like power-on to `start4.elf`.
 
-`display.hdmi_reset` set to 1 is the only way to get the extra shutdown: per-port PHY and DVP reset, blank, release, then `SET_DOMAIN_STATE` on for firmware domain 6 (HDMI) and domain 4 (HVS). It does not run when no port was detected, so a dark hot-plug sample cannot pulse both ports. The key is optional. The saved `CONFIG.JSN` omits it when it is 0. Domain 6 is shared by both HDMI ports. The old `SET_POWER_STATE` id 5 is I2C1 and is not used. `PM_HDMI` is a diagnostic, not a power switch.
+When `display.hdmi_reset` is 1 and a port was detected, `prepare_reboot` skips `clean_shutdown_before_reboot`. It runs `boot_recover`, blanks, releases the framebuffer, and turns firmware domain 6 (HDMI) and domain 4 (HVS) on with `SET_DOMAIN_STATE`. No detected port keeps the clean-shutdown call, so a dark hot-plug sample does not take the domain path. The key is optional. The saved `CONFIG.JSN` omits it when it is 0. Domain 6 is shared by both HDMI ports. The old `SET_POWER_STATE` id 5 is I2C1 and is not used. `PM_HDMI` is a diagnostic, not a power switch.
 
 ### Diagnostics
 
@@ -293,7 +308,7 @@ A 15 second watchdog is armed at the start of `kernel_main`, after one bounded f
 
 ## Version, build, and tests
 
-The version is `0.1.<pull request>`. Major stays 0 and minor stays 1. The only literal is `release!()` in `version/src/lib.rs`. The boot banner, the telnet preface, `/status`, the firmware page, and `.bootid` all read it. Bump that literal, and the copies in `scripts/test-integration.sh`, when opening a pull request.
+The version is `0.5.<n>` (this tree is `0.5.10`). Major stays 0 and minor stays 5. The patch starts at 0 and increases by one for each later pull request. The only literal is `release!()` in `version/src/lib.rs`. The boot banner, the telnet preface, `/status`, the firmware page, and `.bootid` all read it. Bump that literal, and the copies in `scripts/test-integration.sh`, when opening a pull request.
 
 Host tests are `RUSTFLAGS="-D warnings" cargo test --lib`. That does not compile the kernel binary. `cargo test --bin kernel8` is not a supported check. Release checks are `cargo check --release --target aarch64-unknown-none` three ways: virt with default features, Pi 4 with `board-pi4,dhcp-default`, and Pi 5 with `board-pi5`. `RUSTFLAGS="-D warnings"` replaces the flags in `.cargo/config.toml`, so the check has to pass with that variable set.
 
