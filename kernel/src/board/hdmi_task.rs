@@ -65,6 +65,7 @@ pub fn image() -> crate::board::HdmiImage {
     }
 }
 
+#[cfg(lab_halt)]
 pub fn code_ptr() -> *mut u8 {
     unsafe { addr_of_mut!(MEM.code).cast() }
 }

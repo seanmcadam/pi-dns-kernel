@@ -283,6 +283,7 @@ extern "C" {
 
 fn enter(ctx: *mut TaskContext, ksp: u64) -> u64 {
     crate::percpu::set_slice(0);
+    #[cfg(lab_halt)]
     redirect_ctx(ctx);
     unsafe { enter_user(ctx, ksp) }
 }
@@ -445,6 +446,7 @@ pub extern "C" fn el0_dispatch(kind: u64) -> u64 {
         if stop_user() {
             return FAULT;
         }
+        #[cfg(lab_halt)]
         if redirect_current() {
             return RESUME;
         }
@@ -467,6 +469,7 @@ pub extern "C" fn el0_dispatch(kind: u64) -> u64 {
     if stop_user() {
         return FAULT;
     }
+    #[cfg(lab_halt)]
     if redirect_current() {
         return RESUME;
     }
@@ -1659,7 +1662,9 @@ struct PoolThread {
 
 static SCHED: crate::spin::IrqSpin = crate::spin::IrqSpin::new();
 static DOOMED: AtomicU32 = AtomicU32::new(0);
+#[cfg(lab_halt)]
 static MAIN_INJECT: [AtomicU64; TASK_SLOTS] = [const { AtomicU64::new(0) }; TASK_SLOTS];
+#[cfg(lab_halt)]
 static THREAD_INJECT: [AtomicBool; MAX_THREADS] = [const { AtomicBool::new(false) }; MAX_THREADS];
 
 pub fn with_sched<R>(f: impl FnOnce() -> R) -> R {
@@ -1742,6 +1747,7 @@ pub fn kill_slot(slot: usize) {
                             sev();
                         }
                     }
+                    #[cfg(lab_halt)]
                     THREAD_INJECT[i].store(false, Ordering::Release);
                     if THREADS[i].state == ST_RUNNING {
                         DOOMED.fetch_or(1u32 << i, Ordering::Release);
@@ -1758,6 +1764,7 @@ pub fn kill_slot(slot: usize) {
             if slot < TASK_SLOTS {
                 MAIN_BLOCKED[slot].store(false, Ordering::Release);
                 MAIN_FUTEX[slot] = 0;
+                #[cfg(lab_halt)]
                 MAIN_INJECT[slot].store(0, Ordering::Release);
             }
         }
@@ -1829,6 +1836,7 @@ pub fn inject_worker(slot: usize) -> i64 {
     0
 }
 
+#[cfg(lab_halt)]
 pub fn nudge_injected(now: u64) {
     let mut slot = 0;
     while slot < TASK_SLOTS {
@@ -1840,6 +1848,7 @@ pub fn nudge_injected(now: u64) {
     }
 }
 
+#[cfg(lab_halt)]
 fn nudge_slot(slot: usize) {
     if slot >= TASK_SLOTS {
         return;
@@ -1868,10 +1877,12 @@ fn stop_user() -> bool {
     DOOMED.load(Ordering::Acquire) & (1u32 << mine) != 0
 }
 
+#[cfg(lab_halt)]
 fn redirect_current() -> bool {
     redirect_ctx(crate::percpu::current())
 }
 
+#[cfg(lab_halt)]
 fn redirect_ctx(ctx: *mut TaskContext) -> bool {
     if ctx.is_null() {
         return false;
@@ -1906,6 +1917,7 @@ fn redirect_ctx(ctx: *mut TaskContext) -> bool {
     true
 }
 
+#[cfg(lab_halt)]
 fn plant_fault(slot: usize) {
     let len = code_bytes(slot);
     if len < 8 {
@@ -1941,10 +1953,12 @@ fn plant_fault(slot: usize) {
     }
 }
 
+#[cfg(lab_halt)]
 fn fault_va(slot: usize) -> u64 {
     crate::mmu::USER_CODE_VA + code_bytes(slot) as u64 - 8
 }
 
+#[cfg(lab_halt)]
 fn code_bytes(slot: usize) -> usize {
     match slot {
         LOG_SLOT => LOG_CODE_BYTES,
@@ -1957,6 +1971,7 @@ fn code_bytes(slot: usize) -> usize {
     }
 }
 
+#[cfg(lab_halt)]
 fn code_ptr(slot: usize) -> *mut u8 {
     unsafe {
         match slot {
@@ -2194,6 +2209,7 @@ pub fn schedule_one() -> bool {
             if THREADS[index].state == ST_DYING || doomed || crate::supervisor::dead(slot) {
                 THREADS[index].state = ST_EMPTY;
                 DOOMED.fetch_and(!(1u32 << index), Ordering::Release);
+                #[cfg(lab_halt)]
                 THREAD_INJECT[index].store(false, Ordering::Release);
                 return true;
             }
@@ -2225,6 +2241,7 @@ pub fn schedule_one() -> bool {
             THREADS[index].state = ST_EMPTY;
             THREADS[index].waiter = WAITER_NONE;
             DOOMED.fetch_and(!(1u32 << index), Ordering::Release);
+            #[cfg(lab_halt)]
             THREAD_INJECT[index].store(false, Ordering::Release);
             return true;
         }

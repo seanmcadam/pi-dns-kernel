@@ -29,6 +29,7 @@ mod pi5;
 #[cfg(feature = "board-pi5")]
 use pi5::Pi5 as Active;
 
+#[cfg(lab_halt)]
 use core::ptr::addr_of_mut;
 
 use crate::net::NetworkMode;
@@ -54,6 +55,7 @@ pub const HDMI_STACK_BYTES: usize = 64 * 1024;
 pub const HDMI_PAGES: u32 = 41;
 
 /// Fault-injection stub for a board with no HDMI image.
+#[cfg(lab_halt)]
 static mut HDMI_STUB: [u8; 4096] = [0; 4096];
 
 /// What a device interrupt was. The shared handler counts it and wakes the owner.
@@ -162,10 +164,12 @@ pub trait Board {
         None
     }
 
+    #[cfg(lab_halt)]
     fn hdmi_code_ptr() -> *mut u8 {
         addr_of_mut!(HDMI_STUB).cast()
     }
 
+    #[cfg(lab_halt)]
     fn hdmi_code_bytes() -> usize {
         4096
     }
@@ -413,10 +417,12 @@ pub fn hdmi_image() -> Option<HdmiImage> {
     <Active as Board>::hdmi_image()
 }
 
+#[cfg(lab_halt)]
 pub fn hdmi_code_ptr() -> *mut u8 {
     <Active as Board>::hdmi_code_ptr()
 }
 
+#[cfg(lab_halt)]
 pub fn hdmi_code_bytes() -> usize {
     <Active as Board>::hdmi_code_bytes()
 }
