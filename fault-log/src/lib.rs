@@ -40,6 +40,9 @@ mod failover;
 #[path = "../../dns-el0/src/health.rs"]
 mod health;
 
+#[path = "../../dns-el0/src/ipv6.rs"]
+mod ipv6;
+
 #[cfg(test)]
 mod early_boot;
 
