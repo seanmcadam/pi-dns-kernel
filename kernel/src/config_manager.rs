@@ -907,8 +907,8 @@ fn vnc_password_ok(text: &str) -> bool {
 }
 
 /// Write `name TYPE value ttl` lines. `None` if `out` is too small.
-/// These writers do not allocate: the kernel heap never frees, and the DNS
-/// program asks for this text on every query.
+/// These writers do not allocate. The DNS program asks for this text on
+/// every query.
 pub fn write_records(out: &mut [u8]) -> Option<usize> {
     let current = CURRENT.lock();
     let Some(config) = current.as_ref() else {

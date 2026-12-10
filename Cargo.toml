@@ -31,7 +31,6 @@ authors = ["DNS Server Project"]
 smoltcp = { version = "0.11", default-features = false, features = ["proto-ipv4", "proto-dhcpv4", "socket-dhcpv4", "socket-tcp", "socket-udp", "medium-ethernet", "alloc"] }
 spin = "0.9"
 log = "0.4"
-cortex-a = { version = "8.1", default-features = false }
 
 [profile.dev]
 panic = "abort"

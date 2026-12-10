@@ -135,9 +135,6 @@ static mut PROBE_RECOVER: u64 = 0;
 
 /// Read one word. An external abort returns `None` instead of halting.
 ///
-/// The Pi 4 GENET probe is the caller. The virt image has no such probe.
-#[allow(dead_code)]
-///
 /// Only the caller that stored `PROBE_RECOVER` is resumed. A fault on
 /// another core during that window would resume there too, so this is for
 /// the boot probe, before other cores run device code.

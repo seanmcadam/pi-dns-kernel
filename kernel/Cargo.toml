@@ -24,7 +24,6 @@ board-pi5 = []
 phy-100 = []
 
 [dependencies]
-cortex-a = { workspace = true }
 smoltcp = { workspace = true }
 spin = { workspace = true }
 log = { workspace = true }

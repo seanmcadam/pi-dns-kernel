@@ -1909,8 +1909,8 @@ pub struct NtpHost {
 
 /// Host, port, and an IPv4 when the host is one. The host borrows `text`.
 ///
-/// The kernel heap never frees. The network poll copies this into a fixed
-/// buffer and must not build a `String` for a name it already holds.
+/// The network poll copies this into a fixed buffer and must not build a
+/// `String` for a name it already holds.
 pub fn ntp_server_parts(text: &str) -> Option<(&str, u16, Option<[u8; 4]>)> {
     let text = text.trim().trim_end_matches('.');
     if text.is_empty() || text.len() > NTP_NAME_MAX {

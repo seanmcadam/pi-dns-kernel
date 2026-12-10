@@ -540,4 +540,3 @@ Built with:
 - Rust `no_std` ecosystem
 - `smoltcp` for networking
 - `embedded-sdmmc` for FAT32
-- `cortex-a` for AArch64 support

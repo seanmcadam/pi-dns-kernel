@@ -32,12 +32,6 @@ name = "config"
 version = "0.1.0"
 
 [[package]]
-name = "cortex-a"
-version = "8.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8256fd5103e10027467cc7a97c9ff27fcc4547ea24864da0aff2e7aef6e18e28"
-
-[[package]]
 name = "defmt"
 version = "0.3.101"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -203,7 +197,6 @@ version = "0.1.0"
 dependencies = [
  "blocklist",
  "config",
- "cortex-a",
  "display-console",
  "edid",
  "embedded-sdmmc",

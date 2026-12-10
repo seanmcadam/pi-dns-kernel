@@ -54,13 +54,9 @@
 //!  65  set_dns_load(inflight, timeouts, forward_full, reply_drops). DNS task.
 //!      Pending count, upstream timeouts, forward-table full events, and
 //!      client replies that the UDP queue would not take.
-//!  66  net_extra(buf, cap) -> 88. Eleven little-endian u64s:
-//!      arp_requests_tx, arp_replies_rx, arp_cache_hits, arp_cache_misses,
-//!      dns_inflight, upstream_timeouts, rx_drops, rx_overruns, rx_queued,
-//!      forward_full, reply_drops, poll_count, poll_us, poll_max_us,
-//!      irq_rearms, tx_full, tx_slow. `dns_inflight` is the forward queue depth.
+//!  66  net_extra(buf, cap)
 //!  67  firmware(op, ...). Staged SD updates. Op 10 promotes, op 11 rolls back. See `fw::syscall`.
-//!  68  sd_status(buf, cap) -> 64. state[16], error[32], blocks u32, mounted u32.
+//!  68  sd_status(buf, cap)
 //!  69  hdmi_console(buf, cap) -> 836. Four little-endian u32s
 //!      (state, width, height, recoveries), then 80 bytes of `hdmi_diag`,
 //!      then 192 bytes of `hdmi_last_shut`, then 192 bytes of `hdmi_regs`,
