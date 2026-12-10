@@ -291,7 +291,7 @@ Every JSON document has `version` 1. It is accepted only when it is well formed,
 - `network`: `mode` (`static` or `dhcp`), `ip`, `netmask`, `gateway`, `timeout_ms`. Optional `speed` (0..=1000) and `arp_secs` (0..=60).
 - `dns`: `cache_size`, `cache_reap_interval_secs`, `upstreams` (1..=8), `blocklist` (0..=32), `records` (0..=64). Optional `probe_interval_secs`.
 - `http`: `port`, `username`, `password`.
-- `display`: `vnc`, `vnc_port`, `vnc_password` (at most 8 bytes), `hdmi`. Optional `hdmi_reset`, omitted from the file when 0.
+- `display`: `vnc`, `vnc_port`, `vnc_password` (at most 8 bytes), `hdmi`. Optional `hdmi_reset` (omitted from the file when 0), `hdmi_skip_phy_powerdown`, `hdmi_warm_reboot_mode`, `hdmi_reboot_notify`, `hdmi_warm_rebringup`, `hdmi_hpd_wait_ms`, `hdmi_warm_fw_reprobe`, `hdmi_warm_native`.
 
 `LOG.JSN` is `version`, `max_bytes` (4096..=65536), and `archives` (0..=16). The default is 4096 bytes and 3 archives.
 

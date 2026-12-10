@@ -31,7 +31,7 @@ Run: `cargo test -p http-server`
 Run: `cargo test -p dns-cache`
 
 #### Config (`config`)
-- **Parsing**: JSON/key-value configuration (minimal implementation)
+- **Parsing**: versioned JSON schema
 
 Run: `cargo test -p config`
 
@@ -41,7 +41,7 @@ All together: `cargo test --lib`
 
 `./scripts/test-integration.sh` is the suite. What it covers is in `ARCHITECTURE.md` (Version, build, and tests).
 
-Pass test numbers or a group name to run a subset (`./scripts/test-integration.sh 57`, `./scripts/test-integration.sh block`). `./scripts/test-integration.sh --list` prints the numbers and groups. With no arguments the script runs the full suite, which is what CI runs. The numbers are 1–31 and 52–73.
+Pass test numbers or a group name to run a subset (`./scripts/test-integration.sh 57`, `./scripts/test-integration.sh block`). `./scripts/test-integration.sh --list` prints the numbers and groups. With no arguments the script runs the full suite, which is what CI runs. The numbers are 1–31 and 52–74.
 
 #### Pi 5 stage
 
@@ -98,7 +98,7 @@ Not covered by any test: Pi 5 UART, GIC-400, SDHCI, PSCI over SMC, DRAM above 4 
 - ⚠️  DNS protocol handling (with virtio-net)
 - ⚠️  HTTP server (with virtio-net)
 - ❌ GENET driver
-- ❌ SD card driver
+- ⚠️  raspi4b legacy SDHCI FAT fallback (test 27). EMMC2 still needs hardware
 - ❌ Real-world load
 
 ## Continuous Integration
@@ -130,19 +130,11 @@ mod tests {
 
 ### Adding an Integration Test
 
-1. Update `scripts/test-integration.sh`:
-   ```bash
-   # Add new test case
-   echo "Testing feature X..."
-   timeout 5 nc 127.0.0.1 4444 > qemu/test-x.txt &
-   # ... verify output
-   ```
-
-2. Update CI workflow if needed
+In `scripts/test-integration.sh`, add the number to `ALL_TESTS` and `SUITE_ORDER`, a `test_title` line, and an `if want` body (`if need` when it shares another test's guest). CI runs `./scripts/test-integration.sh` with no arguments.
 
 ### Adding a Hardware Test
 
-Document in this file under "Hardware Testing Procedures" with:
+Document in this file under "Hardware Testing (Raspberry Pi 4)" with:
 - Required setup
 - Step-by-step procedure
 - Expected output
