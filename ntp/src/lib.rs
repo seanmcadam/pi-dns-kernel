@@ -252,28 +252,6 @@ pub fn civil_from_unix(secs: i64) -> Option<Civil> {
     })
 }
 
-/// FAT date then FAT time. Years outside 1980..=2107 do not fit.
-pub fn fat_words(civil: Civil) -> Option<(u16, u16)> {
-    if !(1980..=2107).contains(&civil.year) {
-        return None;
-    }
-    if !(1..=12).contains(&civil.month) || !(1..=31).contains(&civil.day) {
-        return None;
-    }
-    if civil.hour > 23 || civil.minute > 59 || civil.second > 59 {
-        return None;
-    }
-    let date = ((civil.year - 1980) << 9) | (u16::from(civil.month) << 5) | u16::from(civil.day);
-    let time = (u16::from(civil.hour) << 11)
-        | (u16::from(civil.minute) << 5)
-        | u16::from(civil.second / 2);
-    Some((date, time))
-}
-
-pub fn fat_from_unix(secs: i64) -> Option<(u16, u16)> {
-    fat_words(civil_from_unix(secs)?)
-}
-
 pub fn format_utc(unix_secs: i64, out: &mut [u8]) -> usize {
     let Some(civil) = civil_from_unix(unix_secs) else {
         return 0;
@@ -990,7 +968,7 @@ mod tests {
     }
 
     #[test]
-    fn fat_words_encode_the_unix_and_the_fallback_date() {
+    fn civil_from_unix_and_format_utc() {
         let civil = civil_from_unix(1_609_459_200).unwrap();
         assert_eq!(
             civil,
@@ -1003,18 +981,7 @@ mod tests {
                 second: 0,
             }
         );
-        assert_eq!(fat_from_unix(1_609_459_200), Some((21025, 0)));
-        let fallback = Civil {
-            year: 2026,
-            month: 11,
-            day: 5,
-            hour: 0,
-            minute: 0,
-            second: 0,
-        };
-        assert_eq!(fat_words(fallback), Some((23909, 0)));
         assert_eq!(civil_from_unix(0).unwrap().year, 1970);
-        assert!(fat_from_unix(0).is_none());
         let mut text = [0u8; 20];
         assert_eq!(format_utc(1_609_459_200, &mut text), 20);
         assert_eq!(&text, b"2021-01-01T00:00:00Z");

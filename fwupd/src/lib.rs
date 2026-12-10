@@ -1120,69 +1120,6 @@ fn write_u_pad(out: &mut [u8], n: &mut usize, mut value: u32, width: usize) {
     }
 }
 
-/// Oldest firmware messages that fit in `out`. `buf` is the circular
-/// buffer already unwrapped, or a linear slice whose messages do not
-/// wrap. `read_off` is the oldest byte and `write_off` is where the
-/// firmware will write next. Each message is `vclog`'s `msg_hdr_t` plus
-/// a 4-byte payload prefix and a C string. The text is ASCII, with
-/// quotes and backslashes turned into spaces so it can sit in JSON.
-pub fn vclog_tail(buf: &[u8], read_off: usize, write_off: usize, out: &mut [u8]) -> usize {
-    if buf.is_empty() || out.is_empty() || read_off > buf.len() || write_off > buf.len() {
-        return 0;
-    }
-    let mut pos = read_off;
-    let mut n = 0usize;
-    let mut steps = 0u32;
-    while pos != write_off && pos < buf.len() && steps < 400 {
-        steps += 1;
-        if pos + 8 > buf.len() {
-            break;
-        }
-        let size = u16::from_le_bytes([buf[pos + 6], buf[pos + 7]]) as usize;
-        if size < 8 || pos + size > buf.len() {
-            break;
-        }
-        let payload = &buf[pos + 8..pos + size];
-        if payload.len() > 4 {
-            let text = &payload[4..];
-            let end = text
-                .iter()
-                .position(|byte| *byte == 0)
-                .unwrap_or(text.len());
-            if end > 0 {
-                if n > 0 {
-                    if n + 3 >= out.len() {
-                        break;
-                    }
-                    out[n] = b' ';
-                    out[n + 1] = b'|';
-                    out[n + 2] = b' ';
-                    n += 3;
-                }
-                let mut i = 0;
-                while i < end {
-                    if n >= out.len() {
-                        return n;
-                    }
-                    out[n] = json_safe(text[i]);
-                    n += 1;
-                    i += 1;
-                }
-            }
-        }
-        pos += size;
-    }
-    n
-}
-
-fn json_safe(byte: u8) -> u8 {
-    if byte.is_ascii_graphic() && byte != b'"' && byte != b'\\' {
-        byte
-    } else {
-        b' '
-    }
-}
-
 /// Pi `config.txt` / `tryboot.txt` lines. This is not the DNS JSON schema
 /// and it does not accept the legacy `CONFIG.TXT` record format.
 pub fn validate_boot(text: &str) -> Result<(), &'static str> {
@@ -2021,8 +1958,7 @@ mod fat {
 mod fdt_tests {
     use super::{
         bootloader_tryboot, chosen_log, vclog_assert_addr, vclog_covers, vclog_linearize,
-        vclog_msg_addr, vclog_msg_range, vclog_render_asserts, vclog_render_messages, vclog_tail,
-        vclog_window, VclogDeny,
+        vclog_render_asserts, vclog_render_messages, vclog_window, VclogDeny,
     };
 
     fn be(n: u32) -> [u8; 4] {
@@ -2238,35 +2174,6 @@ mod fdt_tests {
         assert_eq!(tail.start, 0x3FF0_0000);
         assert_eq!(tail.end, 0x4000_0000);
         assert!(vclog_covers(FAR, 4, tail));
-    }
-
-    #[test]
-    fn vclog_keeps_the_oldest_firmware_lines() {
-        let mut toc = [0u8; 56];
-        toc[0..4].copy_from_slice(&0x564c_4f47u32.to_le_bytes());
-        toc[44..48].copy_from_slice(&0x1000u32.to_le_bytes());
-        assert_eq!(vclog_msg_addr(&toc), Some(0x1000));
-        let mut hdr = [0u8; 20];
-        hdr[0..4].copy_from_slice(&0x5353_454du32.to_le_bytes());
-        hdr[4..8].copy_from_slice(&0u32.to_le_bytes());
-        hdr[8..12].copy_from_slice(&64u32.to_le_bytes());
-        hdr[12..16].copy_from_slice(&0u32.to_le_bytes());
-        hdr[16..20].copy_from_slice(&0u32.to_le_bytes());
-        assert_eq!(vclog_msg_range(&hdr), Some((0, 64, 0, 0)));
-        let mut buf = Vec::new();
-        for text in ["HDMI1:EDID", "hdmi: clock off \"x\""] {
-            let payload = 4 + text.len() + 1;
-            let size = 8 + payload;
-            buf.extend_from_slice(&0u32.to_le_bytes());
-            buf.extend_from_slice(&0u16.to_le_bytes());
-            buf.extend_from_slice(&(size as u16).to_le_bytes());
-            buf.extend_from_slice(&[9, 9, 9, 9]);
-            buf.extend_from_slice(text.as_bytes());
-            buf.push(0);
-        }
-        let mut out = [0u8; 64];
-        let n = vclog_tail(&buf, 0, buf.len(), &mut out);
-        assert_eq!(&out[..n], b"HDMI1:EDID | hdmi: clock off  x ");
     }
 
     fn push_entry(buf: &mut Vec<u8>, time_ms: u32, text: &str) {
