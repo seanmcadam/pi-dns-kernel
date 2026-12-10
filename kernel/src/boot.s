@@ -864,7 +864,7 @@ clean_page:
     ret
 
 // Cortex-A72 bring-up. No braces: this file is included from global_asm.
-// Clobbers x0-x7, x9-x13, x16, x17, and x30. Leaves x18, x20, x21, x22.
+// Clobbers x0-x7, x11-x13, x16, x17, and x30. Leaves x18, x20, x21, x22.
 //
 // The Pi armstub, at EL3, writes CPUECTLR_EL1 = 0x40 (SMPEN, bit 6) and
 // ACTLR_EL3 = bits 0, 1, 4, 5, and 6. Bit 0 lets a lower EL touch
@@ -874,16 +874,9 @@ clean_page:
 // at EL1 for QEMU virt. A read is attempted first. A set SMPEN bit is
 // left alone. CPUACTLR bit 32 (erratum 859971, A72 r0p3 and earlier;
 // Pi 4 MIDR is 0x410FD083) is set only when the read shows it clear.
-// The early vector skips a trapped MRS or MSR, and the bit is then
-// reported trapped instead of written. A core that never ran the stub
-// keeps the reset value if the read itself traps.
-//
-// A72_RESULT, written by the primary only:
-//   bit 0  probe ran
-//   bit 1  CPUECTLR read or write trapped
-//   bit 2  SMPEN reads as 1
-//   bit 3  CPUACTLR read or write trapped
-//   bit 4  instruction-prefetch disable reads as 1
+// The early vector skips a trapped MRS or MSR, so that access is not
+// written. A core that never ran the stub keeps the reset value if the
+// read itself traps.
 a72_cpu_setup:
     mrs     x0, midr_el1
     lsr     x1, x0, #24
@@ -924,24 +917,17 @@ a72_cpu_setup:
     adrp    x2, a72_skip_on
     add     x2, x2, :lo12:a72_skip_on
     str     w1, [x2, x11, lsl #2]
-    mov     x10, #1
     mov     x4, xzr
     mrs     x1, S3_1_C15_C2_1
-    cbnz    x4, 96f
-    tbnz    x1, #6, 97f
+    cbnz    x4, 98f
+    tbnz    x1, #6, 98f
     orr     x1, x1, #0x40
     mov     x4, xzr
     msr     S3_1_C15_C2_1, x1
-    cbnz    x4, 96f
+    cbnz    x4, 98f
     mov     x4, xzr
     mrs     x1, S3_1_C15_C2_1
-    cbnz    x4, 96f
-97:
-    tbz     x1, #6, 98f
-    orr     x10, x10, #4
-    b       98f
-96:
-    orr     x10, x10, #2
+    cbnz    x4, 98f
 98:
     ubfx    x1, x0, #20, #4
     cbnz    x1, 90f
@@ -950,21 +936,15 @@ a72_cpu_setup:
     b.hi    90f
     mov     x4, xzr
     mrs     x1, S3_1_C15_C2_0
-    cbnz    x4, 89f
-    tbnz    x1, #32, 88f
+    cbnz    x4, 90f
+    tbnz    x1, #32, 90f
     orr     x1, x1, #(1 << 32)
     mov     x4, xzr
     msr     S3_1_C15_C2_0, x1
-    cbnz    x4, 89f
+    cbnz    x4, 90f
     mov     x4, xzr
     mrs     x1, S3_1_C15_C2_0
-    cbnz    x4, 89f
-88:
-    tbz     x1, #32, 90f
-    orr     x10, x10, #16
-    b       90f
-89:
-    orr     x10, x10, #8
+    cbnz    x4, 90f
 90:
     str     wzr, [x2, x11, lsl #2]
     cmp     x7, #2
@@ -975,14 +955,6 @@ a72_cpu_setup:
     msr     vbar_el2, x6
 86:
     isb
-    mrs     x9, mpidr_el1
-    and     x1, x9, #0xff
-    cbnz    x1, 99f
-    ubfx    x1, x9, #8, #8
-    cbnz    x1, 99f
-    adrp    x1, A72_RESULT
-    add     x1, x1, :lo12:A72_RESULT
-    str     x10, [x1]
 99:
     ret
 
@@ -1032,10 +1004,6 @@ a72_skip_on:
     .word 0
     .word 0
     .word 0
-.balign 8
-.global A72_RESULT
-A72_RESULT:
-    .quad 0
 
 // Secondary cores arrive here with the MMU off. x0 is the PSCI context
 // id. QEMU virt passes the cpu id there, so that path is unchanged.

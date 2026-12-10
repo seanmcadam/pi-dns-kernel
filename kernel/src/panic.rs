@@ -70,7 +70,9 @@ fn halt() -> ! {
     crate::act::halt_blink();
     #[cfg(not(feature = "board-pi4"))]
     loop {
-        cortex_a::asm::wfe();
+        unsafe {
+            core::arch::asm!("wfe", options(nomem, nostack, preserves_flags));
+        }
     }
 }
 
