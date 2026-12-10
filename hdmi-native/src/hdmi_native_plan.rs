@@ -1063,10 +1063,26 @@ pub fn bvb_rate(tmds: u64) -> u64 {
     }
 }
 
+/// `vc5_hdmi_phy_init`, including `vc5_hdmi_reset_phy`.
+///
+/// `lanes` is the variant `phy_lane_mapping`. `None` when `tmds` is 0,
+/// a lane is above the clock lane, or the VCO divider does not fit.
+pub fn phy_init(tmds: u64, lanes: [u8; 4]) -> Option<Plan> {
+    let mut b = Builder::new();
+    phy_lanes(&mut b, tmds, lanes)?;
+    b.finish()
+}
+
 fn phy(b: &mut Builder, tmds: u64) -> Option<()> {
+    // HDMI1 `{1, 0, CK, 2}` (`bcm2711_hdmi1_variant`).
+    phy_lanes(b, tmds, [1, 0, 3, 2])
+}
+
+fn phy_lanes(b: &mut Builder, tmds: u64, lanes: [u8; 4]) -> Option<()> {
+    if lanes.iter().any(|lane| *lane > 3) {
+        return None;
+    }
     let vco = vco_freq(tmds)?;
-    // HDMI1 lane map: {1, 0, CK, 2}. vc4_hdmi.c bcm2711_hdmi1_variant.
-    let lanes = [1u8, 0, 3, 2];
     b.push(
         Phy,
         0x000,
@@ -1487,6 +1503,565 @@ fn crc_byte(mut crc: u32, byte: u8) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Hardware effect of one PHY init op. Kernel `Modify { clear: 0 }` is
+    /// the plan's `Op::Or` (`cur | set`, mask equal to that set). A kernel
+    /// write is a full replace, so its comparable mask is all-ones.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct Step {
+        bank: u8,
+        off: u16,
+        kind: u8,
+        value: u32,
+        mask: u32,
+    }
+
+    const WRITE: u8 = 1;
+    const OR: u8 = 2;
+    const RMW: u8 = 3;
+    const PHY: u8 = 0;
+    const RM: u8 = 1;
+
+    impl core::fmt::Debug for Step {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            let bank = if self.bank == PHY { "phy" } else { "rm" };
+            let kind = match self.kind {
+                WRITE => "write",
+                OR => "or",
+                _ => "rmw",
+            };
+            write!(
+                f,
+                "{kind} {bank}+{:#06x} value={:#010x} mask={:#010x}",
+                self.off, self.value, self.mask
+            )
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct Seq {
+        steps: [Step; 24],
+        len: usize,
+    }
+
+    impl Seq {
+        fn steps(&self) -> &[Step] {
+            &self.steps[..self.len]
+        }
+    }
+
+    fn blank_seq() -> Seq {
+        Seq {
+            steps: [Step {
+                bank: 0,
+                off: 0,
+                kind: 0,
+                value: 0,
+                mask: 0,
+            }; 24],
+            len: 0,
+        }
+    }
+
+    /// `phy_only` keeps Phy and Rm writes and skips the rest of a modeset.
+    fn from_writes(writes: &[Write], phy_only: bool) -> Seq {
+        let mut out = blank_seq();
+        for write in writes {
+            let bank = match write.block {
+                Block::Phy => PHY,
+                Block::Rm => RM,
+                _ if phy_only => continue,
+                other => panic!("phy sequence pushed {other:?}"),
+            };
+            let (kind, value, mask) = match write.op {
+                Op::Write => (WRITE, write.value, write.mask),
+                Op::Or => (OR, write.value, write.mask),
+                Op::Rmw => (RMW, write.value, write.mask),
+            };
+            out.steps[out.len] = Step {
+                bank,
+                off: write.offset,
+                kind,
+                value,
+                mask,
+            };
+            out.len += 1;
+        }
+        out
+    }
+
+    fn init_seq(tmds: u64, lanes: [u8; 4]) -> Option<Seq> {
+        let built = phy_init(tmds, lanes)?;
+        Some(from_writes(built.writes(), false))
+    }
+
+    /// `phy`, the helper `plan` pushes. Key 2 writes that list.
+    fn native_seq(tmds: u64) -> Option<Seq> {
+        let mut b = Builder::new();
+        phy(&mut b, tmds)?;
+        Some(from_writes(&b.writes[..b.len], false))
+    }
+
+    fn plan_phy_seq(khz: u32) -> Option<Seq> {
+        let input = Input {
+            timing: Timing {
+                clock_khz: khz,
+                h_active: 1920,
+                h_front: 88,
+                h_sync: 44,
+                h_back: 148,
+                v_active: 1080,
+                v_front: 4,
+                v_sync: 5,
+                v_back: 36,
+                hsync_pos: true,
+                vsync_pos: true,
+                interlace: false,
+            },
+            hdmi: true,
+            limited_range: true,
+            fb_addr: 0,
+        };
+        let built = plan(&input)?;
+        Some(from_writes(built.writes(), true))
+    }
+
+    fn assert_same(tmds: u64, kernel: Option<&Seq>, native: Option<&Seq>, which: &str) {
+        match (kernel, native) {
+            (None, None) => {}
+            (Some(k), Some(n)) => {
+                if k.len != n.len {
+                    panic!(
+                        "{which} at {tmds} Hz: left len {} right len {}",
+                        k.len, n.len
+                    );
+                }
+                for i in 0..k.len {
+                    if k.steps[i] != n.steps[i] {
+                        panic!(
+                            "{which} at {tmds} Hz op {i}\n  left {:?}\n  right {:?}",
+                            k.steps[i], n.steps[i]
+                        );
+                    }
+                }
+            }
+            (Some(k), None) => {
+                panic!(
+                    "{which} at {tmds} Hz: left produced {} ops, right rejected",
+                    k.len
+                )
+            }
+            (None, Some(n)) => {
+                panic!(
+                    "{which} at {tmds} Hz: right produced {} ops, left rejected",
+                    n.len
+                )
+            }
+        }
+    }
+
+    fn lane_offset(off: u16) -> bool {
+        matches!(off, 0x008 | 0x00c | 0x010 | 0x04c)
+    }
+
+    fn field(word: u32, shift: u32, width: u32) -> u32 {
+        (word >> shift) & ((1u32 << width) - 1)
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    struct Chan {
+        pre: u32,
+        main: u32,
+        res: u32,
+        term: u32,
+    }
+
+    struct Packed {
+        c0: Chan,
+        c1: Chan,
+        c2: Chan,
+        ck: Chan,
+        gain: u32,
+        swap: u32,
+    }
+
+    fn packed(seq: &Seq) -> Packed {
+        let mut ctl0 = None;
+        let mut ctl1 = None;
+        let mut ctl2 = None;
+        let mut swap = None;
+        for step in seq.steps() {
+            match (step.off, step.kind) {
+                (0x008, WRITE) => ctl0 = Some(step.value),
+                (0x00c, OR) => ctl1 = Some(step.value),
+                (0x010, WRITE) => ctl2 = Some(step.value),
+                (0x04c, WRITE) => swap = Some(step.value),
+                _ => {}
+            }
+        }
+        let ctl0 = ctl0.expect("PHY_CTL_0");
+        let ctl1 = ctl1.expect("PHY_CTL_1");
+        let ctl2 = ctl2.expect("PHY_CTL_2");
+        let chan = |main_at, pre_at, res_at, term_at| Chan {
+            pre: field(ctl0, pre_at, 3),
+            main: field(ctl0, main_at, 5),
+            res: field(ctl1, res_at, 5),
+            term: field(ctl2, term_at, 4),
+        };
+        Packed {
+            ck: chan(0, 5, 0, 0),
+            c0: chan(8, 13, 5, 4),
+            c1: chan(16, 21, 10, 8),
+            c2: chan(24, 29, 15, 12),
+            gain: ctl2 >> 16,
+            swap: swap.expect("CHANNEL_SWAP"),
+        }
+    }
+
+    /// HDMI0 uses lanes `{0, 1, 2, CK}`. The native plan hardcodes HDMI1
+    /// `{1, 0, CK, 2}`. Data lanes in a row are one setting, so HDMI0 is
+    /// that same row with the clock lane in `ck` instead of `c2`.
+    fn assert_hdmi0_is_hdmi1_lane_remap(tmds: u64) {
+        let hdmi0 = init_seq(tmds, crate::kernel_phy::HDMI0_LANES);
+        let hdmi1 = init_seq(tmds, crate::kernel_phy::HDMI1_LANES);
+        let (Some(hdmi0), Some(hdmi1)) = (hdmi0, hdmi1) else {
+            assert!(
+                hdmi0.is_none() && hdmi1.is_none(),
+                "reject mismatch at {tmds}"
+            );
+            return;
+        };
+        if hdmi0.len != hdmi1.len {
+            panic!(
+                "HDMI0 len {} vs HDMI1 len {} at {tmds} Hz",
+                hdmi0.len, hdmi1.len
+            );
+        }
+        for i in 0..hdmi0.len {
+            let a = hdmi0.steps[i];
+            let b = hdmi1.steps[i];
+            if a.bank != b.bank || a.off != b.off || a.kind != b.kind {
+                panic!("HDMI0 op shape {i} at {tmds} Hz\n  hdmi0 {a:?}\n  hdmi1 {b:?}");
+            }
+            if !lane_offset(a.off) && (a.value != b.value || a.mask != b.mask) {
+                panic!("HDMI0 non-lane op {i} at {tmds} Hz\n  hdmi0 {a:?}\n  hdmi1/native {b:?}");
+            }
+        }
+        let p0 = packed(&hdmi0);
+        let p1 = packed(&hdmi1);
+        if p0.swap != 0x3210 || p1.swap != 0x2301 {
+            panic!(
+                "channel swap at {tmds} Hz: HDMI0 {:#x} HDMI1 {:#x}",
+                p0.swap, p1.swap
+            );
+        }
+        if p0.gain != p1.gain
+            || p0.c0 != p1.c0
+            || p0.c1 != p1.c1
+            || p0.c2 != p1.ck
+            || p0.ck != p1.c2
+        {
+            panic!(
+                "HDMI0 lane remap at {tmds} Hz\n  hdmi0 c0={:?} c1={:?} c2={:?} ck={:?} gain={:#x}\n  hdmi1 c0={:?} c1={:?} c2={:?} ck={:?} gain={:#x}",
+                p0.c0, p0.c1, p0.c2, p0.ck, p0.gain, p1.c0, p1.c1, p1.c2, p1.ck, p1.gain
+            );
+        }
+        if p0.c0 != p0.c1 || p0.c0 != p0.c2 {
+            panic!(
+                "HDMI0 data lanes diverge at {tmds} Hz: {:?} {:?} {:?}",
+                p0.c0, p0.c1, p0.c2
+            );
+        }
+    }
+
+    fn check_clock(tmds: u64) {
+        let kernel = init_seq(tmds, crate::kernel_phy::HDMI1_LANES);
+        let native = native_seq(tmds);
+        assert_same(tmds, kernel.as_ref(), native.as_ref(), "HDMI1 phy()");
+        assert_hdmi0_is_hdmi1_lane_remap(tmds);
+    }
+
+    #[test]
+    fn phy_sequences_match_for_every_kernel_clock() {
+        // Warm path: `phy_init` with the kernel lane maps, at firmware
+        // `clock_khz` * 1000 or the pixel clock in Hz. Key 2: `plan` /
+        // `phy` on HDMI1, at an EDID clock (a multiple of 10 kHz).
+        let mut accepted = 0u32;
+        let mut rejected = 0u32;
+        let mut hz = 0u64;
+        while hz <= 650_000_000 {
+            let kernel = init_seq(hz, crate::kernel_phy::HDMI1_LANES);
+            if kernel.is_some() {
+                accepted += 1;
+            } else {
+                rejected += 1;
+            }
+            check_clock(hz);
+            hz += 1_000;
+        }
+        let mut hz = 1u64;
+        while hz < 2_000_000 {
+            check_clock(hz);
+            hz += 1;
+        }
+        // One 100 kHz window in each lane-table row, at 1 Hz, so an
+        // `rm_offset` typo is not hidden by the 1 kHz stride.
+        let windows = [
+            25_000_000u64,
+            60_000_000,
+            148_500_000,
+            200_000_000,
+            300_000_000,
+            400_000_000,
+            500_000_000,
+        ];
+        for start in windows {
+            let mut hz = start;
+            while hz < start + 100_000 {
+                check_clock(hz);
+                hz += 1;
+            }
+        }
+        // Table edges, the 340 MHz word-select edge, and the VCO
+        // divider / gain / charge-pump / sel thresholds for every divider.
+        let edges = [
+            0u64,
+            50_000_000,
+            50_000_001,
+            75_000_000,
+            75_000_001,
+            165_000_000,
+            165_000_001,
+            250_000_000,
+            250_000_001,
+            339_999_999,
+            340_000_000,
+            340_000_001,
+            450_000_000,
+            450_000_001,
+            600_000_000,
+            600_000_001,
+            1_176_470,
+            1_176_471,
+        ];
+        for edge in edges {
+            check_clock(edge);
+        }
+        let thresholds = [
+            3_000_000_000u64,
+            3_350_000_000,
+            3_700_000_000,
+            4_050_000_000,
+            4_500_000_000,
+            4_800_000_000,
+            5_200_000_000,
+        ];
+        let mut div = 1u64;
+        while div <= 255 {
+            for threshold in thresholds {
+                let denom = div * 10;
+                let clock = threshold / denom;
+                check_clock(clock);
+                check_clock(clock.saturating_add(1));
+                if clock > 0 {
+                    check_clock(clock - 1);
+                }
+            }
+            div += 1;
+        }
+        // CEA / firmware clocks the two boot paths actually program,
+        // checked through `plan` (what key 2 writes) as well as `phy`.
+        let modes_khz = [
+            25_170u32, 25_180, 25_200, 27_000, 27_027, 54_000, 59_340, 59_400, 74_176, 74_250,
+            108_000, 148_352, 148_500, 162_000, 165_000, 198_000, 241_500, 296_703, 297_000,
+            593_407, 594_000,
+        ];
+        for khz in modes_khz {
+            let tmds = u64::from(khz) * 1_000;
+            let from_plan = plan_phy_seq(khz);
+            let direct = native_seq(tmds);
+            assert_same(tmds, from_plan.as_ref(), direct.as_ref(), "plan() vs phy()");
+            check_clock(tmds);
+        }
+        // EDID clocks are multiples of 10 kHz. Compare the plan's PHY
+        // writes, not only the private helper.
+        let mut khz = 10_000u32;
+        while khz <= 600_000 {
+            let tmds = u64::from(khz) * 1_000;
+            let from_plan = plan_phy_seq(khz);
+            let kernel = init_seq(tmds, crate::kernel_phy::HDMI1_LANES);
+            assert_same(tmds, kernel.as_ref(), from_plan.as_ref(), "HDMI1 plan()");
+            khz += 10;
+        }
+        assert!(rejected > 0, "no clock was rejected");
+        assert!(accepted > 1000, "sweep did not accept clocks");
+    }
+
+    #[test]
+    fn vco_for_148_5_mhz() {
+        let v = vco_freq(148_500_000).unwrap();
+        assert_eq!(v.freq, 4_455_000_000);
+        assert_eq!(v.sel, 0);
+        assert_eq!(v.div, 3);
+        assert_eq!(cp_current(v.freq), 0x18);
+        assert_eq!(vco_gain(v.freq), 0x5);
+        assert_eq!(rm_offset(v.freq), 0x0a50_0000);
+    }
+
+    #[test]
+    fn zero_clock_and_a_bad_lane_are_rejected() {
+        assert!(vco_freq(0).is_none());
+        assert!(phy_init(0, crate::kernel_phy::HDMI0_LANES).is_none());
+        assert!(phy_init(148_500_000, [0, 1, 2, 4]).is_none());
+    }
+
+    #[test]
+    fn hdmi0_reset_and_lane_words() {
+        let seq = phy_init(148_500_000, crate::kernel_phy::HDMI0_LANES).unwrap();
+        let ops = seq.writes();
+        assert!(matches!(
+            ops[0],
+            Write {
+                block: Block::Phy,
+                op: Op::Write,
+                offset: 0x000,
+                value: 0x0f,
+                ..
+            }
+        ));
+        assert!(matches!(
+            ops[1],
+            Write {
+                block: Block::Phy,
+                op: Op::Write,
+                offset: 0x004,
+                value: 0x400,
+                ..
+            }
+        ));
+        assert!(matches!(
+            ops[2],
+            Write {
+                block: Block::Phy,
+                op: Op::Write,
+                offset: 0x004,
+                value: 0x10,
+                ..
+            }
+        ));
+        assert!(ops.iter().any(|op| matches!(
+            op,
+            Write {
+                block: Block::Phy,
+                op: Op::Write,
+                offset: 0x05c,
+                value: 0x0e14_e147,
+                ..
+            }
+        )));
+        assert!(ops.iter().any(|op| matches!(
+            op,
+            Write {
+                block: Block::Phy,
+                op: Op::Write,
+                offset: 0x01c,
+                value: 0x2060,
+                ..
+            }
+        )));
+        assert!(ops.iter().any(|op| matches!(
+            op,
+            Write {
+                block: Block::Phy,
+                op: Op::Write,
+                offset: 0x044,
+                value: 0,
+                ..
+            }
+        )));
+        assert!(ops.iter().any(|op| matches!(
+            op,
+            Write {
+                block: Block::Rm,
+                op: Op::Write,
+                offset: 0x018,
+                value: 0x8a50_0000,
+                ..
+            }
+        )));
+        assert!(ops.iter().any(|op| matches!(
+            op,
+            Write {
+                block: Block::Phy,
+                op: Op::Write,
+                offset: 0x008,
+                value: 0x0909_090c,
+                ..
+            }
+        )));
+        assert!(ops.iter().any(|op| matches!(
+            op,
+            Write {
+                block: Block::Phy,
+                op: Op::Write,
+                offset: 0x04c,
+                value: 0x3210,
+                ..
+            }
+        )));
+        let last = ops[ops.len() - 1];
+        assert!(matches!(
+            last,
+            Write {
+                block: Block::Phy,
+                op: Op::Or,
+                offset: 0x000,
+                value: 0x30,
+                mask: 0x30,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn hdmi1_swaps_clock_lane() {
+        let seq = phy_init(148_500_000, crate::kernel_phy::HDMI1_LANES).unwrap();
+        assert!(seq.writes().iter().any(|op| matches!(
+            op,
+            Write {
+                block: Block::Phy,
+                op: Op::Write,
+                offset: 0x008,
+                value: 0x0c09_0909,
+                ..
+            }
+        )));
+        assert!(seq.writes().iter().any(|op| matches!(
+            op,
+            Write {
+                block: Block::Phy,
+                op: Op::Write,
+                offset: 0x04c,
+                value: 0x2301,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn word_sel_at_340_mhz() {
+        let seq = phy_init(340_000_000, crate::kernel_phy::HDMI0_LANES).unwrap();
+        assert!(seq.writes().iter().any(|op| matches!(
+            op,
+            Write {
+                block: Block::Phy,
+                op: Op::Write,
+                offset: 0x044,
+                value: 3,
+                ..
+            }
+        )));
+    }
 
     fn hdmi_1080p() -> Input {
         Input {
