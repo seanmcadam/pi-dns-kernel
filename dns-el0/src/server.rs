@@ -827,6 +827,9 @@ fn lookup_local(name: &str, qtype: QueryType) -> Option<ResourceRecord> {
         if !type_matches {
             continue;
         }
+        let Some(rdata) = parse_rdata(&record.kind, &record.value) else {
+            continue;
+        };
         return Some(ResourceRecord {
             name: name.to_string(),
             rtype: match record.kind.as_str() {
@@ -837,28 +840,28 @@ fn lookup_local(name: &str, qtype: QueryType) -> Option<ResourceRecord> {
             },
             rclass: RecordClass::IN,
             ttl: record.ttl,
-            rdata: parse_rdata(&record.kind, &record.value),
+            rdata,
         });
     }
     None
 }
 
-fn parse_rdata(kind: &str, value: &str) -> RData {
+fn parse_rdata(kind: &str, value: &str) -> Option<RData> {
     match kind {
         "A" => {
             let mut parts = value.split('.');
             let parse = |text: Option<&str>| text.and_then(|part| part.parse().ok()).unwrap_or(0);
-            RData::A([
+            Some(RData::A([
                 parse(parts.next()),
                 parse(parts.next()),
                 parse(parts.next()),
                 parse(parts.next()),
-            ])
+            ]))
         }
-        "AAAA" => RData::AAAA([0; 16]),
-        "CNAME" => RData::CNAME(value.to_string()),
-        "PTR" => RData::PTR(value.to_string()),
-        _ => RData::A([0, 0, 0, 0]),
+        "AAAA" => ipv6::parse_ipv6(value).map(RData::AAAA),
+        "CNAME" => Some(RData::CNAME(value.to_string())),
+        "PTR" => Some(RData::PTR(value.to_string())),
+        _ => Some(RData::A([0, 0, 0, 0])),
     }
 }
 
@@ -1215,6 +1218,9 @@ fn load_upstreams() -> Vec<[u8; 4]> {
     }
     list
 }
+
+#[path = "ipv6.rs"]
+mod ipv6;
 
 fn parse_ip(text: &str) -> Option<[u8; 4]> {
     let mut parts = text.split('.');

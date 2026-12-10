@@ -117,6 +117,7 @@ fn build_dns(out_dir: &Path, manifest_dir: &Path) {
         "src/server.rs",
         "src/failover.rs",
         "src/health.rs",
+        "src/ipv6.rs",
     ] {
         println!("cargo:rerun-if-changed={}", dir.join(rel).display());
     }
