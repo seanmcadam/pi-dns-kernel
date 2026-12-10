@@ -152,10 +152,12 @@ impl Board for Pi5 {
         Some(hdmi_task::image())
     }
 
+    #[cfg(lab_halt)]
     fn hdmi_code_ptr() -> *mut u8 {
         hdmi_task::code_ptr()
     }
 
+    #[cfg(lab_halt)]
     fn hdmi_code_bytes() -> usize {
         crate::board::HDMI_CODE_BYTES
     }

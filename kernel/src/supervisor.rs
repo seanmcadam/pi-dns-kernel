@@ -317,6 +317,7 @@ pub fn tick() {
     let now = crate::timer::millis();
     bounce_stalled_http(now);
     bounce_stalled_dns(now);
+    #[cfg(lab_halt)]
     crate::task::nudge_injected(now);
     let mut slot = 0;
     while slot < SLOTS {
