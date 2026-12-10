@@ -1540,7 +1540,6 @@ fn apply_phy(phy: u64, rm: u64, tmds: u64, lanes: [u8; 4]) -> u8 {
 }
 
 fn apply_phy_op(phy: u64, rm: u64, op: &Write) -> bool {
-    // The register-file `Block` above is a different type.
     use hdmi_native::hdmi_native_plan::Block;
     let base = match op.block {
         Block::Phy => phy,
