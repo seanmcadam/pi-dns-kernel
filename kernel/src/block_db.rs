@@ -1,7 +1,7 @@
 //! `BLOCK.DB` on the card, and the boot load into `.hashes`.
 //!
-//! The bytes are the stage 3 image: a 32-byte `BLKDB1` header and then
-//! the sorted hashes. A publish writes that image to `BLKDB.TMP` and
+//! The bytes are the 32-byte `BLKDB1` layout and then the sorted hashes.
+//! A publish writes that image to `BLKDB.TMP` and
 //! renames it onto `BLOCK.DB` only after the whole body is on the card.
 //! Boot publishes the image only after the header, the length, the
 //! checksum, and the hash order all match. A miss, a short file, or a
