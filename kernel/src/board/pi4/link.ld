@@ -11,8 +11,7 @@ SECTIONS
 {
     /* The Pi 4 firmware loads the raw kernel8.img at physical 0x80000.
        The link address is that physical address in the upper half (TTBR1).
-       boot.s does drop EL2 to EL1 before the MMU is on. This image has not
-       been tested on hardware. */
+       boot.s does drop EL2 to EL1 before the MMU is on. */
     . = 0xFFFF000000080000;
     __stack_top = .;
 

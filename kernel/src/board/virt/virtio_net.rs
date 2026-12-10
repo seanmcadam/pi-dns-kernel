@@ -2,8 +2,8 @@
 ///
 /// Supports both the modern (MMIO version 2) and legacy (version 1) layouts.
 /// RX and TX use a single descriptor per packet: a 10-byte virtio-net header
-/// followed by the Ethernet frame. Buffers live in BSS so they are in guest RAM
-/// and stay put for the life of the kernel.
+/// followed by the Ethernet frame. Rings and packet buffers live in the
+/// non-cacheable `.dma` section and stay put for the life of the kernel.
 use core::ptr::{addr_of_mut, read_volatile, write_volatile};
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
@@ -128,7 +128,7 @@ impl VirtioNetDevice {
     pub fn new() -> Option<Self> {
         let base = find_net_device()?;
         let version = read_reg(base, REG_VERSION);
-        log_num("VirtIO net version ", version as u64);
+        log::info!("VirtIO net version {}", version);
 
         write_reg(base, REG_STATUS, 0);
 
@@ -139,7 +139,10 @@ impl VirtioNetDevice {
 
         let dev_lo = device_features(base, 0);
         let dev_hi = device_features(base, 1);
-        log_hex("VirtIO features ", ((dev_hi as u64) << 32) | dev_lo as u64);
+        log::info!(
+            "VirtIO features {:#x}",
+            ((dev_hi as u64) << 32) | dev_lo as u64
+        );
 
         let drv_lo = dev_lo & VIRTIO_NET_F_MAC;
         let drv_hi = if version >= 2 {
@@ -155,25 +158,33 @@ impl VirtioNetDevice {
             write_reg(base, REG_STATUS, status);
             let got = read_reg(base, REG_STATUS);
             if got & STATUS_FEATURES_OK == 0 {
-                uart_log("VirtIO rejected features\r\n");
+                log::warn!("VirtIO rejected features");
                 write_reg(base, REG_STATUS, 128);
                 return None;
             }
         }
 
         let mac = read_mac(base);
-        log_mac(&mac);
+        log::info!(
+            "MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+            mac[0],
+            mac[1],
+            mac[2],
+            mac[3],
+            mac[4],
+            mac[5]
+        );
 
         init_queue(addr_of_mut!(RXQ));
         init_queue(addr_of_mut!(TXQ));
 
         let legacy = version < 2;
         if !install_queue(base, 0, addr_of_mut!(RXQ), legacy) {
-            uart_log("VirtIO RX queue rejected\r\n");
+            log::warn!("VirtIO RX queue rejected");
             return None;
         }
         if !install_queue(base, 1, addr_of_mut!(TXQ), legacy) {
-            uart_log("VirtIO TX queue rejected\r\n");
+            log::warn!("VirtIO TX queue rejected");
             return None;
         }
 
@@ -197,7 +208,7 @@ impl VirtioNetDevice {
         dev.kick(0);
         register_irq(base);
 
-        uart_log("VirtIO net ready\r\n");
+        log::info!("VirtIO net ready");
         crate::dhcp_rx::arm(&mac);
         Some(dev)
     }
@@ -493,7 +504,7 @@ fn find_net_device() -> Option<usize> {
             return Some(base);
         }
     }
-    uart_log("VirtIO net device not found\r\n");
+    log::warn!("VirtIO net device not found");
     None
 }
 
@@ -516,7 +527,7 @@ fn install_queue(base: usize, index: u32, q: *mut QueueArea, legacy: bool) -> bo
     write_reg(base, REG_QUEUE_SEL, index);
     let max = read_reg(base, REG_QUEUE_NUM_MAX);
     if max < QSIZE as u32 {
-        log_num("VirtIO queue too small ", max as u64);
+        log::warn!("VirtIO queue too small {}", max);
         return false;
     }
     write_reg(base, REG_QUEUE_NUM, QSIZE as u32);
@@ -656,72 +667,4 @@ fn barrier() {
     unsafe {
         core::arch::asm!("dmb sy", options(nostack, preserves_flags));
     }
-}
-
-fn uart_log(s: &str) {
-    unsafe {
-        let uart = crate::addr::phys_to_virt(0x0900_0000) as *mut u32;
-        for byte in s.bytes() {
-            write_volatile(uart, byte as u32);
-        }
-    }
-}
-
-fn log_num(prefix: &str, n: u64) {
-    uart_log(prefix);
-    uart_dec(n);
-    uart_log("\r\n");
-}
-
-fn log_hex(prefix: &str, n: u64) {
-    uart_log(prefix);
-    uart_log("0x");
-    uart_hex(n);
-    uart_log("\r\n");
-}
-
-fn log_mac(mac: &[u8; 6]) {
-    uart_log("MAC ");
-    for (i, byte) in mac.iter().enumerate() {
-        if i != 0 {
-            uart_log(":");
-        }
-        uart_hex8(*byte);
-    }
-    uart_log("\r\n");
-}
-
-fn uart_dec(mut n: u64) {
-    let mut buf = [0u8; 20];
-    let mut i = buf.len();
-    if n == 0 {
-        uart_log("0");
-        return;
-    }
-    while n > 0 {
-        i -= 1;
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-    }
-    uart_log(core::str::from_utf8(&buf[i..]).unwrap_or("?"));
-}
-
-fn uart_hex(n: u64) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut started = false;
-    let mut tmp = [0u8; 1];
-    for shift in (0..16).rev() {
-        let nib = ((n >> (shift * 4)) & 0xf) as usize;
-        if nib != 0 || started || shift == 0 {
-            started = true;
-            tmp[0] = HEX[nib];
-            uart_log(core::str::from_utf8(&tmp).unwrap_or("?"));
-        }
-    }
-}
-
-fn uart_hex8(b: u8) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let tmp = [HEX[(b >> 4) as usize], HEX[(b & 0xf) as usize]];
-    uart_log(core::str::from_utf8(&tmp).unwrap_or("??"));
 }
