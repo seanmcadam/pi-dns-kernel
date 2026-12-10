@@ -1,7 +1,7 @@
 //! DES as used by VNC authentication.
 //!
 //! The cipher is FIPS 46-3. VNC reverses the bits in each key byte before
-//! the key schedule. `encrypt_block` does not reverse bits; `vnc_encrypt` does.
+//! the key schedule. `encrypt_block` does not reverse bits; `vnc_block` does.
 
 #![allow(clippy::all)]
 

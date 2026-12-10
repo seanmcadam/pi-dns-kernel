@@ -27,8 +27,7 @@
 //! on a counter timeout and a spin budget and leaves the firmware
 //! scanout alone.
 //!
-//! This has not been run on a Pi 4. QEMU raspi4b emulates the property
-//! channel and the framebuffer.
+//! QEMU raspi4b emulates the property channel and the framebuffer.
 //!
 //! A cold boot only reads. Hot-plug, PHY, pixel valve, HVS, HSM, PM, and
 //! DVP are sampled even when `CM_HSMCTL` bit 4 is clear: on a live
@@ -37,11 +36,12 @@
 //! is kept. A missed size query is retried and then given up. It does
 //! not blank, program a mode, or reset the PHY, DVP, or a power domain.
 //!
-//! A soft reboot reads the same registers into `HDMISHUT.TXT`, performs
-//! clean HDMI shutdown (blank, release, clock-stop, PHY power-down), sends
-//! `NOTIFY_REBOOT` (`0x00030048`, no payload), and arms the watchdog the
-//! way Linux does. The `display.hdmi_reset` `1` path adds per-port reset
-//! and firmware domain power-on after the clean shutdown.
+//! A soft reboot reads the same registers into `HDMISHUT.TXT`. It runs
+//! clean HDMI shutdown (blank, release, clock-stop, PHY power-down) unless
+//! `display.hdmi_reset` is 1 and a port was detected. That path skips the
+//! clean shutdown and runs `boot_recover`, blank, release, and domain tags.
+//! Then it sends `NOTIFY_REBOOT` (`0x00030048`, no payload) and arms the
+//! watchdog the way Linux does.
 //! Halt and panic do not reboot. None of this runs on virt or Pi 5.
 //!
 //! The firmware message log is copied here, before the allocator, through
@@ -153,7 +153,6 @@ const _: () = assert!(core::mem::size_of::<Prop>() % 64 == 0);
 static mut PROP: Prop = Prop { words: [0; 48] };
 
 const MBOX_TIMEOUT: u8 = 1;
-const MBOX_ALIGN: u8 = 2;
 const MBOX_MISMATCH: u8 = 3;
 static MBOX_FAIL: AtomicU8 = AtomicU8::new(0);
 
@@ -1191,9 +1190,8 @@ fn push_dec_u(buf: &mut [u8], n: &mut usize, value: u32) {
 
 /// Tell the firmware a restart is coming. IRQs stay unmasked. The
 /// register dump is stored for `HDMISHUT.TXT` before any optional HDMI
-/// write. The default path now includes clean HDMI shutdown (blank, release,
-/// clock-stop, PHY power-down) before NOTIFY_REBOOT and the watchdog.
-/// `display.hdmi_reset` `1` keeps the extra shutdown for an A/B test.
+/// write. Clean shutdown runs unless `hdmi_reset` is 1 and a port was
+/// detected; that path runs `boot_recover`, blank, release, and domain tags.
 pub fn prepare_reboot() {
     report_shut("hdmi shut start", true);
     if crate::percpu::live() {
@@ -3246,7 +3244,6 @@ fn emit_probe(try_n: u32) {
 
 fn fail_name() -> &'static str {
     match MBOX_FAIL.load(Ordering::Relaxed) {
-        MBOX_ALIGN => "align",
         MBOX_MISMATCH => "mismatch",
         MBOX_TIMEOUT => "timeout",
         _ => "no-reply",
@@ -3504,11 +3501,6 @@ fn exchange(msg: &mut [u32], bus_alias: bool) -> bool {
     unsafe {
         let prop = addr_of_mut!(PROP);
         let virt = prop as usize;
-        if virt % 64 != 0 {
-            MBOX_FAIL.store(MBOX_ALIGN, Ordering::Relaxed);
-            log_mbox(bus_alias, "align");
-            return false;
-        }
         let dst = addr_of_mut!((*prop).words).cast::<u32>();
         let words = core::mem::size_of::<Prop>() / 4;
         // The older path wrote the message over whatever was already in

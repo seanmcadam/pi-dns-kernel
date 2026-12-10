@@ -40,9 +40,6 @@ pub fn run(base: u64, words: &mut [u32]) -> i64 {
     let start = crate::timer::get_ticks();
     unsafe {
         let prop = addr_of_mut!(PROP);
-        if (prop as usize) % 64 != 0 {
-            return -6;
-        }
         let dst = addr_of_mut!((*prop).words);
         copy_nonoverlapping(words.as_ptr(), dst.cast(), words.len());
         // The mailbox write is Device memory. Without this barrier the GPU
