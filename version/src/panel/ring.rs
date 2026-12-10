@@ -204,6 +204,7 @@ pub struct QueryBook {
     ring: Ring,
 }
 
+// `new` without `Default` fails clippy in CI. Callers use `new()`.
 impl Default for QueryBook {
     fn default() -> Self {
         Self::new()
