@@ -204,12 +204,6 @@ pub struct QueryBook {
     ring: Ring,
 }
 
-impl Default for QueryBook {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl QueryBook {
     pub const fn new() -> Self {
         Self {

@@ -232,49 +232,9 @@ fn peer_open(fd: i64) -> bool {
         if n == EAGAIN {
             return true;
         }
-        let _ = strip_iac(&buf[..n as usize]);
         spins += 1;
     }
     true
-}
-
-fn strip_iac(bytes: &[u8]) -> usize {
-    let mut kept = 0;
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != 0xff {
-            kept += 1;
-            i += 1;
-            continue;
-        }
-        if i + 1 >= bytes.len() {
-            break;
-        }
-        let cmd = bytes[i + 1];
-        if cmd == 0xff {
-            kept += 1;
-            i += 2;
-            continue;
-        }
-        if cmd == 0xfa {
-            i += 2;
-            while i + 1 < bytes.len() {
-                if bytes[i] == 0xff && bytes[i + 1] == 0xf0 {
-                    i += 2;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        i += 2;
-        if cmd == 0xfb || cmd == 0xfc || cmd == 0xfd || cmd == 0xfe {
-            if i < bytes.len() {
-                i += 1;
-            }
-        }
-    }
-    kept
 }
 
 fn send_line(fd: i64, line: &[u8]) -> bool {

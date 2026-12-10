@@ -1010,7 +1010,9 @@ extern "C" fn cache_reaper(_arg: u64) {
 /// Decide which upstreams need a probe. The send itself happens after
 /// the DNS lock is released, so a probe cannot stall a client lookup.
 fn plan_probes(shared: &mut Shared, now: u64, jobs: &mut [Option<ProbeJob>; crate::health::MAX]) {
-    if !crate::health::probes_allowed(sys(NET_READY, 0, 0, 0, 0, 0, 0) != 0) {
+    // Probes need a route. Until the interface has an address they only
+    // time out and condemn servers that are about to be replaced.
+    if sys(NET_READY, 0, 0, 0, 0, 0, 0) == 0 {
         return;
     }
     let secs = sys(CONFIG_PROBE_SECS, 0, 0, 0, 0, 0, 0);

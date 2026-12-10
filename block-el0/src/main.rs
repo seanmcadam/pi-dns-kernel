@@ -114,8 +114,7 @@ struct Cfg {
     allow: Vec<alloc::string::String>,
 }
 
-/// The kernel text is longer than one 2 KiB buffer once there are dozens of
-/// lists. Read it in slices. A short read is the end, not a silent cut.
+/// Block handoff (syscall op 5) in 1024-byte slices. A short read is the end, not a silent cut.
 fn load_cfg() -> Cfg {
     let mut raw = Vec::new();
     let mut buf = [0u8; 1024];
@@ -1004,7 +1003,6 @@ pub extern "C" fn rust_main() -> ! {
             }
         }
         note_lists(&cfg, &counts, &errors, &next, &stamp);
-        let _ = now;
         sleep_ms(1000);
     }
 }

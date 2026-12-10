@@ -50,10 +50,6 @@ impl Health {
         }
     }
 
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
     pub fn is_up(&self, index: usize) -> bool {
         index < self.len && self.up[index]
     }
@@ -175,20 +171,6 @@ impl Health {
         None
     }
 
-    pub fn mark_up_ip(&mut self, ip: [u8; 4], now_ms: u64) -> Transition {
-        let mut i = 0;
-        while i < self.len {
-            if self.ip[i] == ip {
-                return self.mark_up(i, now_ms);
-            }
-            i += 1;
-        }
-        Transition {
-            changed: false,
-            log: false,
-        }
-    }
-
     pub fn mark_down_ip(&mut self, ip: [u8; 4], now_ms: u64) -> Transition {
         let mut i = 0;
         while i < self.len {
@@ -264,12 +246,6 @@ impl Health {
         self.log_ms[index] = now_ms;
         true
     }
-}
-
-/// Probes need a route. Until the interface has an address they only
-/// time out and condemn servers that are about to be replaced.
-pub fn probes_allowed(network_ready: bool) -> bool {
-    network_ready
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -503,12 +479,6 @@ mod tests {
         assert!(!health.note_failure(ips[1], 5_000).changed);
         assert!(health.is_up(1));
         assert!(!health.note_success(ips[1], 6_000).changed);
-    }
-
-    #[test]
-    fn probes_wait_until_the_network_is_configured() {
-        assert!(!probes_allowed(false));
-        assert!(probes_allowed(true));
     }
 
     #[test]
