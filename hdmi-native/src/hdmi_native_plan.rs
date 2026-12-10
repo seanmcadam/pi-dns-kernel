@@ -1063,10 +1063,24 @@ pub fn bvb_rate(tmds: u64) -> u64 {
     }
 }
 
+/// `vc5_hdmi_phy_init` for one port. `None` when `tmds` is 0, a lane is
+/// above the clock lane, or the VCO divider does not fit.
+pub fn phy_init(tmds: u64, lanes: [u8; 4]) -> Option<Plan> {
+    let mut b = Builder::new();
+    phy_lanes(&mut b, tmds, lanes)?;
+    b.finish()
+}
+
 fn phy(b: &mut Builder, tmds: u64) -> Option<()> {
+    // HDMI1 `{1, 0, CK, 2}` (`bcm2711_hdmi1_variant`).
+    phy_lanes(b, tmds, [1, 0, 3, 2])
+}
+
+fn phy_lanes(b: &mut Builder, tmds: u64, lanes: [u8; 4]) -> Option<()> {
+    if lanes.iter().any(|lane| *lane > 3) {
+        return None;
+    }
     let vco = vco_freq(tmds)?;
-    // HDMI1 lane map: {1, 0, CK, 2}. vc4_hdmi.c bcm2711_hdmi1_variant.
-    let lanes = [1u8, 0, 3, 2];
     b.push(
         Phy,
         0x000,

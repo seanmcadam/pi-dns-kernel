@@ -48,7 +48,7 @@ use hdmi_decision::{
     HpdTrack, WarmAfter, WarmPath, FW_POWER_SETTLE_MS, HPD_COLD_POLL_MS, HPD_COLD_WAIT_MS,
     REPROBE_LINES,
 };
-use hdmi_native::hdmi_native_plan::{bvb_rate, hsm_rate, HSM_MIN_HZ};
+use hdmi_native::hdmi_native_plan::{bvb_rate, hsm_rate, phy_init, Op, Write, HSM_MIN_HZ};
 
 pub use hdmi_decision::{
     fb_size_from_phys, release_buffer, FbSize, ReprobeView, FW_HDMI0, FW_HDMI1,
@@ -1528,41 +1528,41 @@ fn phy_init_ports(rates: &PixelRates) -> u8 {
 }
 
 fn apply_phy(phy: u64, rm: u64, tmds: u64, lanes: [u8; 4]) -> u8 {
-    let Some(seq) = hdmi_phy::phy_init_ops(tmds, lanes) else {
+    let Some(seq) = phy_init(tmds, lanes) else {
         return 2;
     };
-    for op in seq.ops() {
-        if !apply_op(phy, rm, *op) {
+    for op in seq.writes() {
+        if !apply_phy_op(phy, rm, op) {
             return 3;
         }
     }
     0
 }
 
-fn apply_op(phy: u64, rm: u64, op: hdmi_phy::PhyOp) -> bool {
-    let (bank, off, value) = match op {
-        hdmi_phy::PhyOp::Write { bank, off, value } => (bank, off, value),
-        hdmi_phy::PhyOp::Modify {
-            bank,
-            off,
-            clear,
-            set,
-        } => {
-            let base = phy_bank(bank, phy, rm);
-            let Some(cur) = read_ok(base + u64::from(off)) else {
+fn apply_phy_op(phy: u64, rm: u64, op: &Write) -> bool {
+    use hdmi_native::hdmi_native_plan::Block;
+    let base = match op.block {
+        Block::Phy => phy,
+        Block::Rm => rm,
+        _ => return false,
+    };
+    let pa = base + u64::from(op.offset);
+    let value = match op.op {
+        Op::Write => op.value,
+        Op::Or => {
+            let Some(cur) = read_ok(pa) else {
                 return false;
             };
-            (bank, off, (cur & !clear) | set)
+            cur | op.value
+        }
+        Op::Rmw => {
+            let Some(cur) = read_ok(pa) else {
+                return false;
+            };
+            (cur & !op.mask) | op.value
         }
     };
-    write(phy_bank(bank, phy, rm) + u64::from(off), value)
-}
-
-fn phy_bank(bank: hdmi_phy::Bank, phy: u64, rm: u64) -> u64 {
-    match bank {
-        hdmi_phy::Bank::Phy => phy,
-        hdmi_phy::Bank::Rm => rm,
-    }
+    write(pa, value)
 }
 
 fn hpd_any() -> bool {
