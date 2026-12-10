@@ -47,7 +47,7 @@ The script uses the system AArch64 binutils. It does not use rustc.
 
 ```
 sudo apt-get install gcc-aarch64-linux-gnu
-cd pi4-dns-kernel
+cd pi-dns-kernel
 ./scripts/build-pi4-blinktest.sh
 ```
 
