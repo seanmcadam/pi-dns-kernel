@@ -9,7 +9,3 @@
 
 pub mod hdmi_native_apply;
 pub mod hdmi_native_plan;
-
-#[cfg(test)]
-#[path = "../../kernel/src/hdmi_phy.rs"]
-mod kernel_phy;
