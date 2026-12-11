@@ -26,14 +26,9 @@ pub enum FaultAction {
     Queue,
     /// UART now. The queue was down, busy, or full.
     Direct,
-    /// Already inside a fault report. UART a fixed nested line only.
-    Nested,
 }
 
-pub fn action(first: bool, log_live: bool, queue_free: bool, queue_full: bool) -> FaultAction {
-    if !first {
-        return FaultAction::Nested;
-    }
+pub fn action(log_live: bool, queue_free: bool, queue_full: bool) -> FaultAction {
     if log_live && queue_free && !queue_full {
         FaultAction::Queue
     } else {
@@ -335,11 +330,10 @@ mod tests {
 
     #[test]
     fn action_matrix() {
-        assert_eq!(action(false, true, true, false), FaultAction::Nested);
-        assert_eq!(action(true, false, true, false), FaultAction::Direct);
-        assert_eq!(action(true, true, false, false), FaultAction::Direct);
-        assert_eq!(action(true, true, true, true), FaultAction::Direct);
-        assert_eq!(action(true, true, true, false), FaultAction::Queue);
+        assert_eq!(action(false, true, false), FaultAction::Direct);
+        assert_eq!(action(true, false, false), FaultAction::Direct);
+        assert_eq!(action(true, true, true), FaultAction::Direct);
+        assert_eq!(action(true, true, false), FaultAction::Queue);
     }
 
     #[test]

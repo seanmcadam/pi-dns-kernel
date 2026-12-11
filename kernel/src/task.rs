@@ -1,4 +1,4 @@
-//! Two EL0 tasks: the boot test, then DNS and HTTP.
+//! Nine EL0 slots. The boot self-test runs on slot 0, then DNS reuses it.
 //!
 //! Each task has its own user pages, TTBR0 root, ASID, kernel stack, and fd
 //! table. They share the virtual window at `0x1_0000_0000`. Switching tasks
@@ -12,27 +12,10 @@
 //! only touched from the poll loop. The boot test still watches the tick
 //! count, and it now does so across a preemption.
 //!
-//! Syscall number in x8, arguments in x0-x5, result in x0.
-//!   0 log(ptr, len)
-//!   1 yield
-//!   2 uptime_ticks
-//!   3 exit(code)
-//!   4-33 sockets, time, config, files, and the log task. See user_fd.
-//!   34 thread_create(entry, stack, arg) -> tid
-//!   35 thread_exit(code)
-//!   36 thread_join(tid) -> exit code
-//!   37 futex_wait(addr, expected) -> 0, or 1 if the word changed
-//!   38 futex_wake(addr, n) -> count
-//!   39 log_publish(ptr, len). Log task only. Never waits.
-//!   40 log_follow(cursor, buf, cap, drops, flags) -> len.
-//!      The caller sleeps when the ring is idle. flags 1 returns 0 instead.
-//!   41 log_wake(). Wakes log followers. Does not publish a line.
-//!   42 debug_status(buf, cap) -> length of the supervisor page
-//!   43 debug_crash(slot, worker) -> 0. worker 1 faults one pool thread
-//!   44 thread_try_join(tid) -> exit code, -11 if it is still running, -4 if empty
-//! Anything else returns -1. A log pointer outside the user window returns -2.
-//! Neither path faults. The boot program proves the round trip on slot 0.
-//! DNS reuses that slot. HTTP uses slot 1.
+//! Syscall number in x8, arguments in x0-x5, result in x0. `syscall` handles
+//! 0 through 42, 44 through 85, and 43 in a lab build. An unknown number
+//! returns -1. A log pointer outside the user window returns -2. Neither
+//! path faults.
 
 use core::ptr::{addr_of, addr_of_mut};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};

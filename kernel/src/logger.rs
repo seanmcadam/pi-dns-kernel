@@ -174,7 +174,7 @@ pub fn try_queue_fault(text: &str) -> bool {
     } else {
         false
     };
-    match crate::fault_log::action(true, live, queue_free, full) {
+    match crate::fault_log::action(live, queue_free, full) {
         crate::fault_log::FaultAction::Queue => stored,
         crate::fault_log::FaultAction::Direct => {
             if full {
@@ -182,7 +182,6 @@ pub fn try_queue_fault(text: &str) -> bool {
             }
             false
         }
-        crate::fault_log::FaultAction::Nested => false,
     }
 }
 
@@ -196,16 +195,12 @@ pub fn direct_fault(text: &str) {
     }
 }
 
-/// Best-effort fault record. Matches `fault_log::action`: a nested call
-/// only writes a fixed UART line, and a busy, full, or down queue falls
-/// back to the UART. The queue itself is never waited on.
+/// Best-effort fault record. A nested call writes one fixed UART line.
+/// A busy, full, or down queue falls back to the UART. The queue itself
+/// is never waited on.
 pub fn note_fault(text: &str) {
     if !crate::fault_log::enter() {
-        if crate::fault_log::action(false, false, false, false)
-            == crate::fault_log::FaultAction::Nested
-        {
-            crate::console::write_str("\r\nnested fault log\r\n");
-        }
+        crate::console::write_str("\r\nnested fault log\r\n");
         return;
     }
     // The UART line is written even when the queue accepts the record.
