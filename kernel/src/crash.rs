@@ -386,7 +386,7 @@ pub fn flush_user() {
         safe: 0,
         seq,
         core: core_id(),
-        uptime_ms: crate::timer::millis(),
+        uptime_ms: crate::timer::uptime_ms(),
         esr: USER_ESR.load(Ordering::Relaxed),
         elr: USER_ELR.load(Ordering::Relaxed),
         far: USER_FAR.load(Ordering::Relaxed),
@@ -515,7 +515,7 @@ fn capture(
         safe: 0,
         seq: 0,
     });
-    let uptime = crate::timer::millis();
+    let uptime = crate::timer::uptime_ms();
     let decision = crash_rec::decide(prev, uptime);
     let mut log_buf = [0u8; 512];
     let log_n = crate::logger::recent_best_effort(&mut log_buf);

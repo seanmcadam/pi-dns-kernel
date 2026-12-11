@@ -22,6 +22,8 @@ pub extern "C" fn rust_main() -> ! {
 }
 
 fn run() -> ! {
+    #[cfg(lab_halt)]
+    probe_unmapped_heap();
     let _ = sys(LOG_RELOAD, 0, 0, 0, 0, 0, 0);
     let mut raw = [0u8; 96];
     let mut persisted = 0u32;
@@ -114,6 +116,28 @@ fn file_write(name: &[u8], data: &[u8], append: bool) -> i64 {
 
 fn yield_now() {
     syscall::yield_now();
+}
+
+/// Lab image only. `USER_HEAP_VA` is inside the DNS window and outside this
+/// task's map. The kernel must return -2 and keep running.
+#[cfg(lab_halt)]
+fn probe_unmapped_heap() {
+    const HEAP: u64 = 0x1_000A_0000;
+    let rc = sys(syscall::LOG, HEAP, 8, 0, 0, 0, 0);
+    let msg: &[u8] = if rc == -2 {
+        b"tail pointer -2"
+    } else {
+        b"tail pointer bad"
+    };
+    let _ = sys(
+        syscall::LOG,
+        msg.as_ptr() as u64,
+        msg.len() as u64,
+        0,
+        0,
+        0,
+        0,
+    );
 }
 
 #[panic_handler]

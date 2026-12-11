@@ -45,10 +45,12 @@ pub struct HdmiImage {
 }
 
 /// Code window reserved for the HDMI program. The binary has to fit.
-pub const HDMI_CODE_BYTES: usize = 128 * 1024;
-pub const HDMI_DATA_BYTES: usize = 4096;
-pub const HDMI_HEAP_BYTES: usize = 16 * 1024;
-pub const HDMI_STACK_BYTES: usize = 64 * 1024;
+/// The lengths are `fault_log::slot_span` for slot 6, the same table the
+/// pointer check uses. `task::HDMI_SLOT` is 6.
+pub const HDMI_CODE_BYTES: usize = crate::fault_log::slot_span(6).code as usize;
+pub const HDMI_DATA_BYTES: usize = crate::fault_log::slot_span(6).data as usize;
+pub const HDMI_HEAP_BYTES: usize = crate::fault_log::slot_span(6).heap as usize;
+pub const HDMI_STACK_BYTES: usize = crate::fault_log::slot_span(6).stack as usize;
 /// 32 code pages, one data page, four heap pages, four stack pages.
 /// Virt does not call `hdmi_pages`, so this constant is unused in that image.
 #[allow(dead_code)]

@@ -87,6 +87,22 @@ pub fn decide(prev: LoopState, uptime_ms: u64) -> Decision {
     }
 }
 
+/// Milliseconds from a boot sample to `now` on one counter.
+///
+/// `freq` is that counter's frequency in Hz. A zero frequency, or a `now`
+/// that is still behind `boot`, is 0. The crash path passes `CNTVCT` and
+/// the sample taken at `timer::init`, the same pair `uptime_secs` uses.
+/// The raw `CNTPCT` reading is not time since kernel start: QEMU does not
+/// clear it on reset, and the Pi firmware runs before the kernel. `CNTPCT`
+/// equals `CNTVCT` only when `CNTVOFF_EL2` is zero, which the EL2 entry
+/// path sets.
+pub fn uptime_ms_from(now: u64, boot: u64, freq: u64) -> u64 {
+    if freq == 0 {
+        return 0;
+    }
+    now.saturating_sub(boot).saturating_mul(1000) / freq
+}
+
 /// `CRASH000.TXT` .. `CRASH007.TXT`. `seq` 1 is the first file.
 pub fn file_name(seq: u32) -> [u8; 12] {
     let slot = if seq == 0 { 0 } else { (seq - 1) % KEEP };
@@ -661,6 +677,55 @@ mod tests {
         assert!(later.reboot);
         assert_eq!(later.streak, 1);
         assert_eq!(later.safe, 0);
+    }
+
+    #[test]
+    fn uptime_since_boot_is_quick_when_the_raw_counter_is_not() {
+        // 62.5 MHz, the counter already 400s in when the kernel starts,
+        // then a crash 5s later.
+        let freq = 62_500_000u64;
+        let boot = 400 * freq;
+        let now = boot + 5 * freq;
+        let uptime = uptime_ms_from(now, boot, freq);
+        assert_eq!(uptime, 5_000);
+        assert!(uptime < QUICK_MS);
+        let raw = now * 1000 / freq;
+        assert!(raw >= QUICK_MS);
+        assert_ne!(raw, uptime);
+
+        let mut state = LoopState {
+            streak: 0,
+            safe: 0,
+            seq: 0,
+        };
+        let mut n = 0;
+        while n < 3 {
+            let decision = decide(state, uptime);
+            state.streak = decision.streak;
+            state.safe = decision.safe;
+            n += 1;
+        }
+        assert_eq!(state.streak, LOOP_LIMIT);
+        assert_eq!(state.safe, 1);
+
+        let mut raw_state = LoopState {
+            streak: 0,
+            safe: 0,
+            seq: 0,
+        };
+        n = 0;
+        while n < 3 {
+            let decision = decide(raw_state, raw);
+            raw_state.streak = decision.streak;
+            raw_state.safe = decision.safe;
+            n += 1;
+        }
+        assert_eq!(raw_state.safe, 0);
+        assert_eq!(raw_state.streak, 1);
+
+        assert_eq!(uptime_ms_from(now, boot, 0), 0);
+        assert_eq!(uptime_ms_from(boot - 1, boot, freq), 0);
+        assert_eq!(uptime_ms_from(0, 1, freq), 0);
     }
 
     #[test]

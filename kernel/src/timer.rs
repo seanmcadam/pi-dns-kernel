@@ -14,8 +14,10 @@ pub const TICK_HZ: u64 = 100;
 
 static TICKS: AtomicU64 = AtomicU64::new(0);
 static INTERVAL: AtomicU64 = AtomicU64::new(0);
-/// `CNTVCT` at boot. QEMU does not clear that counter on reset, so uptime is
-/// the difference, not the raw value.
+/// `CNTVCT` at boot. QEMU does not clear that counter on reset, and the Pi
+/// firmware runs before the kernel, so uptime is the difference, not the
+/// raw value. `uptime_secs` and `uptime_ms` subtract it. `millis` does not:
+/// it converts raw `CNTPCT`, and its callers only use a difference.
 static BOOT_COUNT: AtomicU64 = AtomicU64::new(0);
 
 pub fn init() {
@@ -97,6 +99,18 @@ pub fn uptime_secs() -> u64 {
     let now = virtual_count();
     let boot = BOOT_COUNT.load(Ordering::Acquire);
     now.saturating_sub(boot) / freq
+}
+
+/// Milliseconds since `init` on `CNTVCT`, the same counter and boot sample
+/// as [`uptime_secs`]. Crash records and the quick-crash decision use this.
+/// [`millis`] stays the raw `CNTPCT` conversion. Those agree only after the
+/// EL2 entry path zeroes `CNTVOFF_EL2`.
+pub fn uptime_ms() -> u64 {
+    crate::crash_rec::uptime_ms_from(
+        virtual_count(),
+        BOOT_COUNT.load(Ordering::Acquire),
+        get_timer_frequency(),
+    )
 }
 
 fn virtual_count() -> u64 {
