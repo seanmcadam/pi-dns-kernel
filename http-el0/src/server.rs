@@ -1,6 +1,6 @@
-//! Web UI. Same routes as the old kernel HTTP loop. Records, upstreams,
-//! the blocklist, and the login check go through syscalls, so a change is
-//! visible to the DNS task on its next lookup and is saved by the kernel.
+//! Web UI. Records, upstreams, the blocklist, and the login check go
+//! through syscalls, so a change is visible to the DNS task on its next
+//! lookup and is saved by the kernel.
 
 use alloc::format;
 use alloc::string::{String, ToString};
