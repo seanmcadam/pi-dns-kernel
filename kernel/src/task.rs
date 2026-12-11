@@ -111,10 +111,10 @@ const _: () = assert!(core::mem::offset_of!(TaskContext, q) == 288);
 
 #[repr(C, align(4096))]
 struct UserMem {
-    code: [u8; 512 * 1024],
-    data: [u8; 64 * 1024],
-    heap: [u8; 1536 * 1024],
-    stack: [u8; 64 * 1024],
+    code: [u8; crate::fault_log::USER_CODE_BYTES as usize],
+    data: [u8; crate::fault_log::USER_DATA_BYTES as usize],
+    heap: [u8; crate::fault_log::USER_HEAP_BYTES as usize],
+    stack: [u8; crate::fault_log::USER_STACK_BYTES as usize],
 }
 
 const KSTACK_BYTES: usize = 64 * 1024;
@@ -241,20 +241,27 @@ pub const BLOCK_SLOT: usize = 7;
 pub const NTP_SLOT: usize = 8;
 const TASK_SLOTS: usize = 9;
 
-const LOG_CODE_BYTES: usize = 128 * 1024;
-const LOG_DATA_BYTES: usize = 4096;
-const LOG_STACK_BYTES: usize = 64 * 1024;
-const TELNET_CODE_BYTES: usize = 128 * 1024;
-const TELNET_DATA_BYTES: usize = 4096;
-const TELNET_HEAP_BYTES: usize = crate::fault_log::TELNET_HEAP_BYTES as usize;
-const TELNET_STACK_BYTES: usize = 64 * 1024;
-const VNC_CODE_BYTES: usize = 128 * 1024;
-const VNC_DATA_BYTES: usize = 4096;
-const VNC_HEAP_BYTES: usize = 1280 * 1024;
-const VNC_STACK_BYTES: usize = 64 * 1024;
-const NTP_CODE_BYTES: usize = 128 * 1024;
-const NTP_DATA_BYTES: usize = 4096;
-const NTP_STACK_BYTES: usize = 64 * 1024;
+const LOG_CODE_BYTES: usize = crate::fault_log::slot_span(LOG_SLOT).code as usize;
+const LOG_DATA_BYTES: usize = crate::fault_log::slot_span(LOG_SLOT).data as usize;
+const LOG_STACK_BYTES: usize = crate::fault_log::slot_span(LOG_SLOT).stack as usize;
+const TELNET_CODE_BYTES: usize = crate::fault_log::slot_span(TELNET_SLOT).code as usize;
+const TELNET_DATA_BYTES: usize = crate::fault_log::slot_span(TELNET_SLOT).data as usize;
+const TELNET_HEAP_BYTES: usize = crate::fault_log::slot_span(TELNET_SLOT).heap as usize;
+const TELNET_STACK_BYTES: usize = crate::fault_log::slot_span(TELNET_SLOT).stack as usize;
+const VNC_CODE_BYTES: usize = crate::fault_log::slot_span(VNC_SLOT).code as usize;
+const VNC_DATA_BYTES: usize = crate::fault_log::slot_span(VNC_SLOT).data as usize;
+const VNC_HEAP_BYTES: usize = crate::fault_log::slot_span(VNC_SLOT).heap as usize;
+const VNC_STACK_BYTES: usize = crate::fault_log::slot_span(VNC_SLOT).stack as usize;
+const NTP_CODE_BYTES: usize = crate::fault_log::slot_span(NTP_SLOT).code as usize;
+const NTP_DATA_BYTES: usize = crate::fault_log::slot_span(NTP_SLOT).data as usize;
+const NTP_STACK_BYTES: usize = crate::fault_log::slot_span(NTP_SLOT).stack as usize;
+
+const _: () = assert!(
+    crate::board::HDMI_CODE_BYTES as u64 == crate::fault_log::slot_span(HDMI_SLOT).code
+        && crate::board::HDMI_DATA_BYTES as u64 == crate::fault_log::slot_span(HDMI_SLOT).data
+        && crate::board::HDMI_HEAP_BYTES as u64 == crate::fault_log::slot_span(HDMI_SLOT).heap
+        && crate::board::HDMI_STACK_BYTES as u64 == crate::fault_log::slot_span(HDMI_SLOT).stack
+);
 
 /// `b .` — a task that never makes a syscall. Preemption is the only way out.
 const SPIN_CODE: [u8; 4] = [0x00, 0x00, 0x00, 0x14];
@@ -761,16 +768,16 @@ fn hex(mut n: u64) {
 }
 
 static mut USER_MEM: UserMem = UserMem {
-    code: [0; 512 * 1024],
-    data: [0; 64 * 1024],
-    heap: [0; 1536 * 1024],
-    stack: [0; 64 * 1024],
+    code: [0; crate::fault_log::USER_CODE_BYTES as usize],
+    data: [0; crate::fault_log::USER_DATA_BYTES as usize],
+    heap: [0; crate::fault_log::USER_HEAP_BYTES as usize],
+    stack: [0; crate::fault_log::USER_STACK_BYTES as usize],
 };
 
 #[repr(C, align(4096))]
 struct SpinMem {
-    code: [u8; 4096],
-    stack: [u8; 4096],
+    code: [u8; crate::fault_log::slot_span(SPIN_SLOT).code as usize],
+    stack: [u8; crate::fault_log::slot_span(SPIN_SLOT).stack as usize],
 }
 
 #[repr(C, align(4096))]
@@ -840,22 +847,22 @@ static mut NTP_MEM: NtpMem = NtpMem {
 };
 
 static mut SPIN_MEM: SpinMem = SpinMem {
-    code: [0; 4096],
-    stack: [0; 4096],
+    code: [0; crate::fault_log::slot_span(SPIN_SLOT).code as usize],
+    stack: [0; crate::fault_log::slot_span(SPIN_SLOT).stack as usize],
 };
 
 static mut BLOCK_MEM: UserMem = UserMem {
-    code: [0; 512 * 1024],
-    data: [0; 64 * 1024],
-    heap: [0; 1536 * 1024],
-    stack: [0; 64 * 1024],
+    code: [0; crate::fault_log::USER_CODE_BYTES as usize],
+    data: [0; crate::fault_log::USER_DATA_BYTES as usize],
+    heap: [0; crate::fault_log::USER_HEAP_BYTES as usize],
+    stack: [0; crate::fault_log::USER_STACK_BYTES as usize],
 };
 
 static mut HTTP_MEM: UserMem = UserMem {
-    code: [0; 512 * 1024],
-    data: [0; 64 * 1024],
-    heap: [0; 1536 * 1024],
-    stack: [0; 64 * 1024],
+    code: [0; crate::fault_log::USER_CODE_BYTES as usize],
+    data: [0; crate::fault_log::USER_DATA_BYTES as usize],
+    heap: [0; crate::fault_log::USER_HEAP_BYTES as usize],
+    stack: [0; crate::fault_log::USER_STACK_BYTES as usize],
 };
 
 fn map_window() {
@@ -1485,19 +1492,20 @@ pub fn start_spin() -> Result<(), ()> {
             return Ok(());
         }
         let code = addr_of_mut!(SPIN_MEM.code) as *mut u8;
-        core::ptr::write_bytes(code, 0, 4096);
+        let code_len = crate::fault_log::slot_span(SPIN_SLOT).code as usize;
+        core::ptr::write_bytes(code, 0, code_len);
         core::ptr::copy_nonoverlapping(SPIN_CODE.as_ptr(), code, SPIN_CODE.len());
         crate::mmu::map_user_stub(
             SPIN_SLOT,
             addr_of!(SPIN_MEM.code) as u64,
             addr_of!(SPIN_MEM.stack) as u64,
         );
-        maintain_code(code, 4096);
+        maintain_code(code, code_len);
         let ctx = addr_of_mut!(SPIN_TASK.ctx);
         core::ptr::write_bytes(ctx, 0, 1);
         (*ctx).elr = crate::mmu::USER_CODE_VA;
         (*ctx).spsr = 0;
-        (*ctx).sp_el0 = crate::mmu::USER_STACK_VA + 4096;
+        (*ctx).sp_el0 = crate::mmu::USER_STACK_VA + crate::fault_log::slot_span(SPIN_SLOT).stack;
         SPIN_LIVE = true;
         crate::supervisor::begin(SPIN_SLOT);
         Ok(())
@@ -1948,7 +1956,7 @@ fn code_bytes(slot: usize) -> usize {
         TELNET_SLOT => TELNET_CODE_BYTES,
         VNC_SLOT => VNC_CODE_BYTES,
         HDMI_SLOT => crate::board::hdmi_code_bytes(),
-        SPIN_SLOT => 4096,
+        SPIN_SLOT => crate::fault_log::slot_span(SPIN_SLOT).code as usize,
         NTP_SLOT => NTP_CODE_BYTES,
         _ => crate::mmu::USER_CODE_BYTES as usize,
     }

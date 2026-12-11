@@ -58,12 +58,14 @@ const PXN: u64 = 1 << 53;
 const UXN: u64 = 1 << 54;
 
 /// EL0 window. Not an identity map: the physical pages are kernel RAM.
-/// Code ends at `USER_CODE_VA + USER_CODE_BYTES`. The next page is unmapped
-/// so a pointer just past the code is a fault, not a heap address.
-pub const USER_CODE_VA: u64 = 0x1_0000_0000;
-pub const USER_CODE_BYTES: u64 = 512 * 1024;
-pub const USER_DATA_VA: u64 = 0x1_0009_0000;
-pub const USER_DATA_BYTES: u64 = 64 * 1024;
+/// These are the full DNS, HTTP, and block spans. Other slots map
+/// [`crate::fault_log::slot_span`], and pointer checks use that same table.
+/// Code for a full window ends at `USER_CODE_VA + USER_CODE_BYTES`. The next
+/// page is unmapped so a pointer just past the code is a fault, not data.
+pub const USER_CODE_VA: u64 = crate::fault_log::USER_CODE_VA;
+pub const USER_CODE_BYTES: u64 = crate::fault_log::USER_CODE_BYTES;
+pub const USER_DATA_VA: u64 = crate::fault_log::USER_DATA_VA;
+pub const USER_DATA_BYTES: u64 = crate::fault_log::USER_DATA_BYTES;
 pub const USER_HEAP_VA: u64 = crate::fault_log::USER_HEAP_VA;
 pub const USER_HEAP_BYTES: u64 = crate::fault_log::USER_HEAP_BYTES;
 pub const USER_STACK_VA: u64 = crate::fault_log::USER_STACK_VA;
@@ -288,45 +290,51 @@ fn pan_supported() -> bool {
     (mmfr >> 4) & 0xf != 0
 }
 
+/// Lengths `map_user_*` is about to install. They have to be [`crate::fault_log::slot_span`]
+/// for this slot, so the page tables and `user_slice_ok` cannot drift apart.
+fn mapped_span(
+    slot: usize,
+    code: u64,
+    data: u64,
+    heap: u64,
+    stack: u64,
+) -> crate::fault_log::SlotSpan {
+    if slot >= USER_SLOTS {
+        give_up("user slot out of range");
+    }
+    let span = crate::fault_log::slot_span(slot);
+    if code != span.code || data != span.data || heap != span.heap || stack != span.stack {
+        give_up("user map does not match slot span");
+    }
+    span
+}
+
 /// Map one task's EL0 code, data, heap, and stack.
 ///
 /// `slot` is 0 through 8. The arguments are kernel virtual addresses of that
 /// task's backing pages. Descriptors store physical addresses. TTBR0 is
 /// pointed at this slot with ASID slot+1, which is the id `claim_asid`
 /// prefers. The old ASID is invalidated before the new root is used.
+/// Only a slot whose span is the full window can use this.
 pub fn map_user_window(slot: usize, code_va: u64, data_va: u64, heap_va: u64, stack_va: u64) {
-    if slot >= USER_SLOTS {
-        give_up("user slot out of range");
-    }
+    let span = mapped_span(
+        slot,
+        USER_CODE_BYTES,
+        USER_DATA_BYTES,
+        USER_HEAP_BYTES,
+        USER_STACK_BYTES,
+    );
     prepare_user_root(slot);
     let code = user_leaf(true);
     let data = user_leaf(false);
-    map_user_span(
-        slot,
-        USER_CODE_VA,
-        virt_to_phys(code_va),
-        USER_CODE_BYTES,
-        code,
-    );
-    map_user_span(
-        slot,
-        USER_DATA_VA,
-        virt_to_phys(data_va),
-        USER_DATA_BYTES,
-        data,
-    );
-    map_user_span(
-        slot,
-        USER_HEAP_VA,
-        virt_to_phys(heap_va),
-        USER_HEAP_BYTES,
-        data,
-    );
+    map_user_span(slot, USER_CODE_VA, virt_to_phys(code_va), span.code, code);
+    map_user_span(slot, USER_DATA_VA, virt_to_phys(data_va), span.data, data);
+    map_user_span(slot, USER_HEAP_VA, virt_to_phys(heap_va), span.heap, data);
     map_user_span(
         slot,
         USER_STACK_VA,
         virt_to_phys(stack_va),
-        USER_STACK_BYTES,
+        span.stack,
         data,
     );
     // Stacks grow down. Leave the page under each stack unmapped, and the
@@ -337,6 +345,7 @@ pub fn map_user_window(slot: usize, code_va: u64, data_va: u64, heap_va: u64, st
 }
 
 /// Map a task that does not need the full DNS/HTTP windows.
+/// The lengths must equal [`crate::fault_log::slot_span`] for `slot`.
 pub fn map_user_sized(
     slot: usize,
     code_va: u64,
@@ -348,20 +357,24 @@ pub fn map_user_sized(
     heap_va: u64,
     heap_len: u64,
 ) {
-    if slot >= USER_SLOTS {
-        give_up("user slot out of range");
-    }
+    let span = mapped_span(slot, code_len, data_len, heap_len, stack_len);
     prepare_user_root(slot);
     let code = user_leaf(true);
     let data = user_leaf(false);
-    map_user_span(slot, USER_CODE_VA, virt_to_phys(code_va), code_len, code);
-    if data_len > 0 {
-        map_user_span(slot, USER_DATA_VA, virt_to_phys(data_va), data_len, data);
+    map_user_span(slot, USER_CODE_VA, virt_to_phys(code_va), span.code, code);
+    if span.data > 0 {
+        map_user_span(slot, USER_DATA_VA, virt_to_phys(data_va), span.data, data);
     }
-    if heap_len > 0 {
-        map_user_span(slot, USER_HEAP_VA, virt_to_phys(heap_va), heap_len, data);
+    if span.heap > 0 {
+        map_user_span(slot, USER_HEAP_VA, virt_to_phys(heap_va), span.heap, data);
     }
-    map_user_span(slot, USER_STACK_VA, virt_to_phys(stack_va), stack_len, data);
+    map_user_span(
+        slot,
+        USER_STACK_VA,
+        virt_to_phys(stack_va),
+        span.stack,
+        data,
+    );
     unmap_user_guards(slot);
     install_user_asid(slot);
     flush_tlb();
@@ -369,14 +382,18 @@ pub fn map_user_sized(
 
 /// Map one code page and one stack page. The spinner has no heap.
 pub fn map_user_stub(slot: usize, code_va: u64, stack_va: u64) {
-    if slot >= USER_SLOTS {
-        give_up("user slot out of range");
-    }
+    let span = mapped_span(slot, PAGE, 0, 0, PAGE);
     prepare_user_root(slot);
     let code = user_leaf(true);
     let data = user_leaf(false);
-    map_user_span(slot, USER_CODE_VA, virt_to_phys(code_va), PAGE, code);
-    map_user_span(slot, USER_STACK_VA, virt_to_phys(stack_va), PAGE, data);
+    map_user_span(slot, USER_CODE_VA, virt_to_phys(code_va), span.code, code);
+    map_user_span(
+        slot,
+        USER_STACK_VA,
+        virt_to_phys(stack_va),
+        span.stack,
+        data,
+    );
     unmap_user_guards(slot);
     install_user_asid(slot);
     flush_tlb();
@@ -501,38 +518,27 @@ fn map_user_span(slot: usize, va: u64, pa: u64, bytes: u64, flags: u64) {
     }
 }
 
-fn in_window(ptr: u64, end: u64, start: u64, bytes: u64) -> bool {
-    ptr >= start && end <= start + bytes
-}
-
+/// Bytes the current task may read. The span is what this slot mapped, not
+/// the full DNS window. A miss returns false so the caller can answer `-2`
+/// instead of faulting at EL1.
 pub fn user_slice_ok(ptr: u64, len: u64) -> bool {
-    let Some(end) = checked_end(ptr, len) else {
-        return false;
-    };
-    let inside = in_window(ptr, end, USER_CODE_VA, USER_CODE_BYTES)
-        || in_window(ptr, end, USER_DATA_VA, USER_DATA_BYTES)
-        || in_window(ptr, end, USER_HEAP_VA, USER_HEAP_BYTES)
-        || in_window(ptr, end, USER_STACK_VA, USER_STACK_BYTES);
-    inside && !crate::fault_log::user_range_hits_guard(crate::percpu::slot(), ptr, end)
+    user_range_for(crate::percpu::slot(), ptr, len, false)
 }
 
-/// Pages EL0 may store to. Code is read-only, so a recv buffer there is rejected
-/// instead of taking an EL1 permission fault.
+/// Pages the current task may store to. Code is read-only, so a recv buffer
+/// there is rejected instead of taking an EL1 permission fault.
 pub fn user_write_ok(ptr: u64, len: u64) -> bool {
-    let Some(end) = checked_end(ptr, len) else {
-        return false;
-    };
-    let inside = in_window(ptr, end, USER_DATA_VA, USER_DATA_BYTES)
-        || in_window(ptr, end, USER_HEAP_VA, USER_HEAP_BYTES)
-        || in_window(ptr, end, USER_STACK_VA, USER_STACK_BYTES);
-    inside && !crate::fault_log::user_range_hits_guard(crate::percpu::slot(), ptr, end)
+    user_range_for(crate::percpu::slot(), ptr, len, true)
 }
 
-fn checked_end(ptr: u64, len: u64) -> Option<u64> {
-    if len == 0 {
-        return None;
-    }
-    ptr.checked_add(len)
+/// Same check for an explicit slot. `copy_out` installs that task's TTBR0
+/// on the network core, whose `percpu` slot may still be whoever ran last.
+pub fn user_write_ok_for(slot: usize, ptr: u64, len: u64) -> bool {
+    user_range_for(slot, ptr, len, true)
+}
+
+fn user_range_for(slot: usize, ptr: u64, len: u64, write: bool) -> bool {
+    crate::fault_log::user_range_ok(slot, ptr, len, write)
 }
 
 /// Preferred ASID for a slot: dns 1, http 2, spin 3, log 4, telnet 5,

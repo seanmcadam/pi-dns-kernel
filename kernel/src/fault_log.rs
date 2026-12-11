@@ -125,11 +125,20 @@ pub fn write_stack_overflow_rows(
     push_hex16(out, n, far)
 }
 
-/// EL0 window shared by every task. Stacks grow down: the guard page under
-/// a stack is the overflow side, and the page at the initial SP is the
-/// guard above. Those pages are left unmapped. The physical frames stay
-/// reserved in the task image; nothing returns them to an allocator.
+/// EL0 virtual window. DNS, HTTP, and the block task map all of it. The
+/// other slots map a prefix; [`slot_span`] is that prefix. Stacks grow
+/// down: the guard page under a stack is the overflow side, and the page
+/// at the initial SP is the guard above. Those pages are left unmapped.
+/// The physical frames stay reserved in the task image; nothing returns
+/// them to an allocator.
+///
+/// Lab builds: `log-el0` calls `log` with [`USER_HEAP_VA`]. The log task
+/// does not map a heap, so that pointer has to come back as an error.
 pub const PAGE: u64 = 4096;
+pub const USER_CODE_VA: u64 = 0x1_0000_0000;
+pub const USER_CODE_BYTES: u64 = 512 * 1024;
+pub const USER_DATA_VA: u64 = 0x1_0009_0000;
+pub const USER_DATA_BYTES: u64 = 64 * 1024;
 pub const USER_HEAP_VA: u64 = 0x1_000A_0000;
 pub const USER_HEAP_BYTES: u64 = 1536 * 1024;
 pub const USER_STACK_VA: u64 = 0x1_0022_0000;
@@ -142,11 +151,92 @@ pub const TELNET_CLIENTS: usize = 16;
 pub const TELNET_STACK_BYTES: u64 = 8 * 1024;
 pub const SPIN_STACK_BYTES: u64 = 4096;
 
+/// Code and data of log, telnet, VNC, HDMI, and NTP. The heap length differs.
+const SMALL_CODE: u64 = 128 * 1024;
+const SMALL_DATA: u64 = PAGE;
+const VNC_HEAP: u64 = 1280 * 1024;
+const HDMI_HEAP: u64 = 16 * 1024;
+
+/// Bytes of code, data, heap, and stack mapped for one supervisor slot.
+/// Zero means that region is absent. Slots are 0 DNS, 1 HTTP, 2 spinner,
+/// 3 log, 4 telnet, 5 VNC, 6 HDMI, 7 block, 8 NTP.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlotSpan {
+    pub code: u64,
+    pub data: u64,
+    pub heap: u64,
+    pub stack: u64,
+}
+
+/// Mapped lengths for one slot. `map_user_window`, `map_user_sized`, and
+/// `map_user_stub` install these counts, and [`user_range_ok`] accepts only
+/// a range inside them. An unknown slot maps nothing.
+pub const fn slot_span(slot: usize) -> SlotSpan {
+    let full = SlotSpan {
+        code: USER_CODE_BYTES,
+        data: USER_DATA_BYTES,
+        heap: USER_HEAP_BYTES,
+        stack: USER_STACK_BYTES,
+    };
+    match slot {
+        0 | 1 | 7 => full,
+        2 => SlotSpan {
+            code: PAGE,
+            data: 0,
+            heap: 0,
+            stack: SPIN_STACK_BYTES,
+        },
+        3 | 8 => SlotSpan {
+            code: SMALL_CODE,
+            data: SMALL_DATA,
+            heap: 0,
+            stack: USER_STACK_BYTES,
+        },
+        4 => SlotSpan {
+            code: SMALL_CODE,
+            data: SMALL_DATA,
+            heap: TELNET_HEAP_BYTES,
+            stack: USER_STACK_BYTES,
+        },
+        5 => SlotSpan {
+            code: SMALL_CODE,
+            data: SMALL_DATA,
+            heap: VNC_HEAP,
+            stack: USER_STACK_BYTES,
+        },
+        6 => SlotSpan {
+            code: SMALL_CODE,
+            data: SMALL_DATA,
+            heap: HDMI_HEAP,
+            stack: USER_STACK_BYTES,
+        },
+        _ => SlotSpan {
+            code: 0,
+            data: 0,
+            heap: 0,
+            stack: 0,
+        },
+    }
+}
+
 const _: () = assert!(heap_alloc_bytes(HTTP_WORKERS) == 0x13_b000);
 const _: () = assert!(heap_alloc_bytes(DNS_WORKERS) == 0x12_a000);
 const _: () = assert!(worker_sp(0) == main_guard_below());
 const _: () = assert!(worker_sp(0) == 0x1_0021_f000);
 const _: () = assert!(telnet_reaper_guard_below() == USER_HEAP_VA);
+const _: () = assert!(slot_span(0).code == USER_CODE_BYTES && slot_span(1).heap == USER_HEAP_BYTES);
+const _: () =
+    assert!(slot_span(7).data == USER_DATA_BYTES && slot_span(7).stack == USER_STACK_BYTES);
+const _: () = assert!(slot_span(2).code == PAGE && slot_span(2).stack == SPIN_STACK_BYTES);
+const _: () = assert!(slot_span(2).data == 0 && slot_span(2).heap == 0);
+const _: () =
+    assert!(slot_span(3).code == SMALL_CODE && slot_span(3).heap == 0 && slot_span(8).heap == 0);
+const _: () = assert!(slot_span(4).heap == TELNET_HEAP_BYTES);
+const _: () = assert!(slot_span(5).heap == VNC_HEAP && slot_span(6).heap == HDMI_HEAP);
+const _: () = assert!(main_stack_bytes(0) == slot_span(0).stack);
+const _: () = assert!(main_stack_bytes(2) == slot_span(2).stack);
+const _: () = assert!(main_stack_bytes(3) == slot_span(3).stack);
+const _: () = assert!(main_stack_bytes(6) == slot_span(6).stack);
 
 pub const fn main_stack_bytes(slot: usize) -> u64 {
     if slot == 2 {
@@ -263,6 +353,31 @@ pub fn user_range_hits_guard(slot: usize, start: u64, end: u64) -> bool {
         index += 1;
     }
     false
+}
+
+/// True when `[ptr, ptr+len)` sits entirely in this slot's mapped span and
+/// misses every guard page. `write` rejects code, which is read-only.
+/// A zero length or a wrapping end is rejected. An unknown slot rejects.
+pub fn user_range_ok(slot: usize, ptr: u64, len: u64, write: bool) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let Some(end) = ptr.checked_add(len) else {
+        return false;
+    };
+    let span = slot_span(slot);
+    let inside = (!write && covers(ptr, end, USER_CODE_VA, span.code))
+        || covers(ptr, end, USER_DATA_VA, span.data)
+        || covers(ptr, end, USER_HEAP_VA, span.heap)
+        || covers(ptr, end, USER_STACK_VA, span.stack);
+    inside && !user_range_hits_guard(slot, ptr, end)
+}
+
+fn covers(ptr: u64, end: u64, start: u64, bytes: u64) -> bool {
+    let Some(limit) = start.checked_add(bytes) else {
+        return false;
+    };
+    bytes != 0 && ptr >= start && end <= limit
 }
 
 fn push_ec(out: &mut [u8], n: usize, ec: u64) -> usize {
@@ -547,5 +662,148 @@ mod tests {
             index += 1;
         }
         n >= 2
+    }
+
+    /// A byte of `bytes` at `start` that this slot actually maps.
+    fn mapped_byte(slot: usize, start: u64, bytes: u64) -> u64 {
+        let mut off = 0u64;
+        while off < bytes {
+            let addr = start + off;
+            if !user_range_hits_guard(slot, addr, addr + 1) {
+                return addr;
+            }
+            off += PAGE;
+        }
+        panic!("slot {slot} has no mapped byte in {start:#x} + {bytes}");
+    }
+
+    #[test]
+    fn unmapped_tails_are_rejected_and_full_windows_stay_open() {
+        // The examples in #80, taken from slot_span rather than copied.
+        assert_eq!(slot_span(3).heap, 0);
+        assert_eq!(slot_span(3).code, 128 * 1024);
+        assert_eq!(slot_span(8).heap, 0);
+        assert_eq!(slot_span(4).heap, 256 * 1024);
+        assert_eq!(slot_span(5).heap, 1280 * 1024);
+        assert_eq!(slot_span(6).heap, 16 * 1024);
+        assert!(!user_range_ok(3, USER_HEAP_VA, 8, false));
+        assert!(!user_range_ok(3, USER_HEAP_VA, 8, true));
+        assert!(!user_range_ok(
+            3,
+            USER_CODE_VA + slot_span(3).code,
+            1,
+            false
+        ));
+        assert!(!user_range_ok(8, USER_HEAP_VA, 8, true));
+        assert!(!user_range_ok(4, USER_HEAP_VA + slot_span(4).heap, 1, true));
+        assert!(!user_range_ok(5, USER_HEAP_VA + slot_span(5).heap, 1, true));
+        assert!(!user_range_ok(6, USER_HEAP_VA + slot_span(6).heap, 1, true));
+
+        let mut slot = 0;
+        while slot < 9 {
+            let span = slot_span(slot);
+            if span.code > 0 {
+                let last = USER_CODE_VA + span.code - 1;
+                assert!(user_range_ok(slot, USER_CODE_VA, 1, false), "{slot} code");
+                assert!(user_range_ok(slot, last, 1, false), "{slot} code end");
+                assert!(
+                    !user_range_ok(slot, USER_CODE_VA, 1, true),
+                    "{slot} code write"
+                );
+                assert!(!user_range_ok(slot, last, 2, false), "{slot} code tail");
+            }
+            if span.code < USER_CODE_BYTES {
+                assert!(
+                    !user_range_ok(slot, USER_CODE_VA + span.code, 1, false),
+                    "{slot} code past map"
+                );
+            }
+            if span.data > 0 {
+                let at = mapped_byte(slot, USER_DATA_VA, span.data);
+                assert!(user_range_ok(slot, at, 1, true), "{slot} data");
+                assert!(user_range_ok(slot, at, 1, false), "{slot} data read");
+            }
+            if span.data < USER_DATA_BYTES {
+                assert!(
+                    !user_range_ok(slot, USER_DATA_VA + span.data, 1, true),
+                    "{slot} data past map"
+                );
+            }
+            if span.heap > 0 {
+                let at = mapped_byte(slot, USER_HEAP_VA, span.heap);
+                assert!(user_range_ok(slot, at, 1, true), "{slot} heap");
+                assert!(user_range_ok(slot, at, 1, false), "{slot} heap read");
+            }
+            if span.heap < USER_HEAP_BYTES {
+                let at = if span.heap == 0 {
+                    USER_HEAP_VA
+                } else {
+                    USER_HEAP_VA + span.heap
+                };
+                assert!(!user_range_ok(slot, at, 8, true), "{slot} heap tail");
+                assert!(!user_range_ok(slot, at, 8, false), "{slot} heap tail read");
+            }
+            if span.stack > 0 {
+                let at = mapped_byte(slot, USER_STACK_VA, span.stack);
+                assert!(user_range_ok(slot, at, 1, true), "{slot} stack");
+            }
+            if span.stack < USER_STACK_BYTES {
+                assert!(
+                    !user_range_ok(slot, USER_STACK_VA + span.stack, 1, true),
+                    "{slot} stack tail"
+                );
+            }
+            slot += 1;
+        }
+
+        for slot in [0usize, 1, 7] {
+            let span = slot_span(slot);
+            assert_eq!(span.code, USER_CODE_BYTES);
+            assert_eq!(span.data, USER_DATA_BYTES);
+            assert_eq!(span.heap, USER_HEAP_BYTES);
+            assert_eq!(span.stack, USER_STACK_BYTES);
+            assert!(user_range_ok(slot, USER_CODE_VA + 128 * 1024, 8, false));
+            assert!(user_range_ok(slot, USER_DATA_VA + PAGE, 8, true));
+            assert!(user_range_ok(slot, USER_HEAP_VA, 8, true));
+            assert!(user_range_ok(slot, USER_HEAP_VA + 16 * 1024, 8, true));
+            // DNS and HTTP unmap worker guards inside the heap. The block
+            // task maps those pages.
+            let guard = worker_guard_below(0);
+            if slot == 7 {
+                assert!(user_range_ok(slot, guard, 8, true));
+            } else {
+                assert!(!user_range_ok(slot, guard, 8, true));
+            }
+            assert!(!user_range_ok(
+                slot,
+                USER_CODE_VA + USER_CODE_BYTES,
+                1,
+                false
+            ));
+            // The byte after the heap is the first stack byte. Past the stack is unmapped.
+            assert!(user_range_ok(slot, USER_STACK_VA, 1, true));
+            assert!(!user_range_ok(
+                slot,
+                USER_STACK_VA + USER_STACK_BYTES,
+                1,
+                true
+            ));
+            assert!(!user_range_ok(
+                slot,
+                USER_DATA_VA + USER_DATA_BYTES - 4,
+                8,
+                true
+            ));
+        }
+
+        assert!(!user_range_ok(4, USER_HEAP_VA, 8, true));
+        let telnet = mapped_byte(4, USER_HEAP_VA, slot_span(4).heap);
+        assert!(user_range_ok(4, telnet, 1, true));
+        assert!(!user_range_ok(9, USER_CODE_VA, 1, false));
+        assert!(!user_range_ok(0, USER_CODE_VA, 0, false));
+        assert!(!user_range_ok(0, u64::MAX, 2, false));
+        assert!(!user_range_ok(2, USER_DATA_VA, 1, true));
+        assert!(!user_range_ok(2, USER_CODE_VA + PAGE, 1, false));
+        assert!(!user_range_ok(2, USER_STACK_VA + PAGE, 1, true));
     }
 }
