@@ -120,8 +120,6 @@ pub const fn dispbase0() -> u32 {
 
 /// HVS channel for HDMI1 alone. See the module docs.
 pub const HVS_CHANNEL: u8 = 0;
-/// Pixelvalve-4 (`bcm2711_pv4_data`).
-pub const PIXELVALVE: u8 = 4;
 /// `bcm2711_pv4_data.pixels_per_clock`.
 pub const PIXELS_PER_CLOCK: u16 = 2;
 

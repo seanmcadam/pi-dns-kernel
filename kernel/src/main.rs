@@ -162,7 +162,7 @@ pub extern "C" fn kernel_main(entry_el: u64) -> ! {
     uart_write("[OK] Interrupts initialized\r\n");
 
     uart_write("[4a] Starting secondary cores...\r\n");
-    smp::boot(entry_el);
+    smp::boot();
     uart_write("cores online ");
     uart_dec(smp::online() as u64);
     uart_write("\r\n");

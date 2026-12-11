@@ -7,9 +7,10 @@
 //!
 //! The first register read uses `read_u32_catching`, so a missing window
 //! is a failed probe instead of a fatal external abort. Card power is
-//! `gio_aon` GPIO 4 and card detect is `gio_aon` GPIO 5. This driver does
-//! not program those pins or the pin mux. It assumes the firmware left the
-//! slot powered, which is true only if the firmware itself used the card.
+//! `gio_aon` GPIO 4 and card detect is `gio_aon` GPIO 5. This driver
+//! selects the SD pin in the cfg block and does not touch gio_aon power
+//! or card detect. It assumes the firmware left the slot powered, which
+//! is true only if the firmware itself used the card.
 //!
 //! After identification, CMD6 requests high speed (SDR25, 50 MHz, 3.3 V).
 //! The divider moves only when the switch status selects function 1.

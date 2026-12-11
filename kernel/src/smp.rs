@@ -85,7 +85,7 @@ pub fn online() -> u32 {
     crate::percpu::online_count()
 }
 
-pub fn boot(entry_el: u64) {
+pub fn boot() {
     if crate::board::el2_blocks_secondaries() {
         // HVC from EL1 is delivered to EL2, and EL2 has no PSCI handler.
         // The default QEMU virt machine does not implement EL2.
@@ -132,7 +132,7 @@ pub fn boot(entry_el: u64) {
     let entry = virt_to_phys(secondary_entry as *const () as u64);
     let mut cpu = 1usize;
     while cpu < NCPU {
-        crate::board::start_secondary(cpu, entry, entry_el);
+        crate::board::start_secondary(cpu, entry);
         cpu += 1;
     }
     let deadline = crate::timer::millis().wrapping_add(1000);

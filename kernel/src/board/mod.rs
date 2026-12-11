@@ -91,7 +91,7 @@ pub trait Board {
         None
     }
     fn early_init();
-    fn start_secondary(cpu: usize, entry: u64, entry_el: u64);
+    fn start_secondary(cpu: usize, entry: u64);
     fn el2_blocks_secondaries() -> bool;
     fn probe_nic() -> Option<Self::Nic>;
     fn nic_name() -> &'static str;
@@ -295,8 +295,8 @@ pub fn early_init() {
     <Active as Board>::early_init();
 }
 
-pub fn start_secondary(cpu: usize, entry: u64, entry_el: u64) {
-    <Active as Board>::start_secondary(cpu, entry, entry_el);
+pub fn start_secondary(cpu: usize, entry: u64) {
+    <Active as Board>::start_secondary(cpu, entry);
 }
 
 pub fn el2_blocks_secondaries() -> bool {
