@@ -234,6 +234,9 @@ pub fn scrub() {
 }
 
 pub fn syscall(args: [u64; 6]) -> i64 {
+    if !blocklist::gate::permit(crate::percpu::slot(), blocklist::gate::Op::Fw) {
+        return blocklist::gate::refusal(blocklist::gate::Op::Fw);
+    }
     match args[0] {
         1 => chunk(args[1], args[2], args[3], args[4], args[5]),
         2 => finish_user(args[1], args[2]),

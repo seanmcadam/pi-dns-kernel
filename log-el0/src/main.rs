@@ -24,6 +24,8 @@ pub extern "C" fn rust_main() -> ! {
 fn run() -> ! {
     #[cfg(lab_halt)]
     probe_unmapped_heap();
+    #[cfg(lab_halt)]
+    probe_slot_gate();
     let _ = sys(LOG_RELOAD, 0, 0, 0, 0, 0, 0);
     let mut raw = [0u8; 96];
     let mut persisted = 0u32;
@@ -116,6 +118,46 @@ fn file_write(name: &[u8], data: &[u8], append: bool) -> i64 {
 
 fn yield_now() {
     syscall::yield_now();
+}
+
+/// Lab image only. This task may append `LOG.TXT` and must not write a boot
+/// file or `CONFIG.JSN`. Both calls return -4. The card is not opened.
+#[cfg(lab_halt)]
+fn probe_slot_gate() {
+    let body = b"{}";
+    let config = sys(
+        syscall::CONFIG_WRITE,
+        0,
+        body.as_ptr() as u64,
+        body.len() as u64,
+        0,
+        0,
+        0,
+    );
+    say(if config == -4 {
+        b"gate config -4"
+    } else {
+        b"gate config bad"
+    });
+    let file = file_write(b"KERNEL8.IMG", b"x", false);
+    say(if file == -4 {
+        b"gate file -4"
+    } else {
+        b"gate file bad"
+    });
+}
+
+#[cfg(lab_halt)]
+fn say(msg: &[u8]) {
+    let _ = sys(
+        syscall::LOG,
+        msg.as_ptr() as u64,
+        msg.len() as u64,
+        0,
+        0,
+        0,
+        0,
+    );
 }
 
 /// Lab image only. `USER_HEAP_VA` is inside the DNS window and outside this

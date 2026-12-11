@@ -15,7 +15,7 @@ pub const HTTP_SLOT: usize = 1;
 /// Supervisor slot of the block-list task.
 pub const BLOCK_SLOT_NUM: usize = BLOCK_SLOT;
 
-/// Wrong task. The slot is not changed.
+/// Wrong task. The slot is not changed. Same value as [`crate::gate::DENIED`].
 pub const DENIED: i64 = -4;
 /// The request does not fit the slot.
 pub const BAD: i64 = -22;
@@ -67,7 +67,7 @@ impl Slot {
     /// HTTP task only. `all` ignores `url` and requires it to be empty.
     /// A one-list request stores `url` and does not replace a busy slot.
     pub fn post(&mut self, caller: usize, all: bool, url: &str) -> i64 {
-        if caller != HTTP_SLOT {
+        if !super::gate::permit(caller, super::gate::Op::BlockPost) {
             return DENIED;
         }
         if all {
@@ -92,7 +92,7 @@ impl Slot {
     /// Block task only. Copies the record with phase running, then marks
     /// the slot running. A short `out` leaves the slot queued.
     pub fn take(&mut self, caller: usize, out: &mut [u8]) -> i64 {
-        if caller != BLOCK_SLOT_NUM {
+        if !super::gate::permit(caller, super::gate::Op::BlockTake) {
             return DENIED;
         }
         if self.phase != PHASE_QUEUED {
@@ -109,7 +109,7 @@ impl Slot {
     /// Block task only. Clears a running request. A queued request stays,
     /// so a restart does not drop a click that has not started.
     pub fn finish(&mut self, caller: usize) -> i64 {
-        if caller != BLOCK_SLOT_NUM {
+        if !super::gate::permit(caller, super::gate::Op::BlockFinish) {
             return DENIED;
         }
         if self.phase == PHASE_RUNNING {

@@ -17,8 +17,8 @@ static AT: AtomicU64 = AtomicU64::new(0);
 /// reboot. Only the HTTP task may call this. `1` means a request is already
 /// waiting.
 pub fn request(action: u8) -> i64 {
-    if crate::percpu::slot() != crate::task::HTTP_SLOT {
-        return -3;
+    if !blocklist::gate::permit(crate::percpu::slot(), blocklist::gate::Op::Power) {
+        return blocklist::gate::refusal(blocklist::gate::Op::Power);
     }
     if action == 0 {
         return status() as i64;

@@ -164,6 +164,12 @@ fn allowed(name: &str) -> bool {
 }
 
 pub fn call(op: u64, args: [u64; 5]) -> i64 {
+    if let Some(gated) = blocklist::gate::block_mutate(op) {
+        let caller = crate::percpu::slot();
+        if !blocklist::gate::permit(caller, gated) {
+            return blocklist::gate::refusal(gated);
+        }
+    }
     match op {
         0 => begin(),
         1 => insert(args[0]),

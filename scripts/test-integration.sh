@@ -17,7 +17,7 @@ set -e
 # The script first builds the release image and checks that
 # `/debug/fault/guard` is not in it, then rebuilds with PI_DNS_LAB=1.
 # The guests boot that lab image. Pi 4 and Pi 5 builds stay release.
-# A range cannot cross the gap: the numbers are 1-31 and 52-75.
+# A range cannot cross the gap: the numbers are 1-31 and 52-76.
 #
 # Three guests are shared. The guest is booted when any of its tests is
 # selected, and a test that was not selected does not count.
@@ -25,6 +25,7 @@ set -e
 #     1 2 3 4 5 6 7 8 15 17 18 19 22 23 24 25 52 55 56 58 59 62 65
 #     Test 19 reads that boot log after the guest stops.
 #     Test 75 reads the log task's unmapped-pointer line from that log.
+#     Test 76 reads the log task's refused file_write and config_write.
 #     Tests 24 and 25 are one check and run together.
 #     Test 18 reads the log line left by test 2.
 #   JSON disk guest: 30 53 54
@@ -37,11 +38,11 @@ set -e
 # lines below are how that skip works. With no arguments they are all
 # entered, so the suite order and the pass/fail counts stay the same.
 
-ALL_TESTS="1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75"
+ALL_TESTS="1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76"
 # The order the bodies below already run in. A selector keeps this order.
-SUITE_ORDER="1 2 18 3 4 5 55 62 56 6 7 8 15 17 22 23 24 25 52 58 59 65 66 29 9 10 30 53 54 57 12 13 16 14 11 19 75 21 20 26 27 28 31 60 61 63 64 67 68 69 70 71 72 73 74"
+SUITE_ORDER="1 2 18 3 4 5 55 62 56 6 7 8 15 17 22 23 24 25 52 58 59 65 66 29 9 10 30 53 54 57 12 13 16 14 11 19 75 76 21 20 26 27 28 31 60 61 63 64 67 68 69 70 71 72 73 74"
 TEST_GROUPS="boot dns http telnet sched dhcp fat config hdmi upstream firmware fault pi4 pi5 smp vnc display crash watchdog ntp block load"
-FIRST_GUEST="1 2 3 4 5 6 7 8 15 17 18 19 22 23 24 25 52 55 56 58 59 62 65 75"
+FIRST_GUEST="1 2 3 4 5 6 7 8 15 17 18 19 22 23 24 25 52 55 56 58 59 62 65 75 76"
 FIRST_NET="2 3 4 5 6 7 8 15 17 18 22 23 24 25 55 56 58 59 62 65"
 JSON_GUEST="30 53 54"
 EL0_GUEST="16 21"
@@ -102,7 +103,7 @@ group_tests() {
         hdmi) echo "30 27" ;;
         upstream) echo "53 54" ;;
         firmware) echo "57" ;;
-        fault) echo "12 13 16 21 75" ;;
+        fault) echo "12 13 16 21 75 76" ;;
         pi4) echo "11 27" ;;
         pi5) echo "28" ;;
         smp) echo "19 20 26" ;;
@@ -189,6 +190,7 @@ test_title() {
         73) echo "Shared state panel on the console model and /status" ;;
         74) echo "Download now fetches one list, then every enabled list" ;;
         75) echo "Log task unmapped pointer returns -2 and the kernel stays up" ;;
+        76) echo "Log task file_write of a boot name and config_write are refused" ;;
         *) echo "" ; return 1 ;;
     esac
 }
@@ -206,13 +208,14 @@ print_list() {
     echo "  ./scripts/test-integration.sh block"
     echo "  ./scripts/test-integration.sh firmware hdmi"
     echo ""
-    echo "Ranges stay inside 1-31 or 52-75. There is no test 32 through 51."
+    echo "Ranges stay inside 1-31 or 52-76. There is no test 32 through 51."
     echo "The virt image is built either way."
     echo ""
     echo "Shared guests. That boot is kept if any of its tests is selected."
     echo "  first  ${FIRST_GUEST}"
     echo "         Test 19 reads this boot log after the guest stops."
     echo "         Test 75 reads the log task's unmapped-pointer line from it."
+    echo "         Test 76 reads the log task's refused config_write and file_write."
     echo "         Tests 24 and 25 are one check and run together."
     echo "         Test 18 reads the log line left by test 2."
     echo "  json   ${JSON_GUEST}"
@@ -259,8 +262,8 @@ parse_token() {
         local lo hi n
         lo="${BASH_REMATCH[1]}"
         hi="${BASH_REMATCH[2]}"
-        if [ "$lo" -gt "$hi" ] || [ "$lo" -lt 1 ] || [ "$hi" -gt 75 ]; then
-            echo "bad range ${tok} (tests are 1-31 and 52-75)" >&2
+        if [ "$lo" -gt "$hi" ] || [ "$lo" -lt 1 ] || [ "$hi" -gt 76 ]; then
+            echo "bad range ${tok} (tests are 1-31 and 52-76)" >&2
             exit 2
         fi
         n="$lo"
@@ -338,6 +341,10 @@ echo "Using host ports DNS ${DNS_HOST_PORT}, HTTP ${HTTP_HOST_PORT}, telnet ${TE
 env -u PI_DNS_LAB ./scripts/build.sh
 if grep -a -F -q '/debug/fault/guard' boot/kernel8.img; then
     echo "✗ release image still contains /debug/fault/guard"
+    exit 1
+fi
+if grep -a -F -q 'gate file -4' boot/kernel8.img; then
+    echo "✗ release image still contains the slot-gate lab probe"
     exit 1
 fi
 echo "✓ release image has no /debug/fault/guard route"
@@ -3975,6 +3982,46 @@ then
     TESTS_PASSED=$((TESTS_PASSED + 1))
 else
     echo "✗ Log task unmapped pointer halted the kernel or was not rejected"
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
+fi # selector
+
+if want 76; then # selector
+echo ""
+echo "Test 76: Log task config_write and file_write of KERNEL8.IMG are refused"
+# Same boot log as test 75. The log task is not HTTP. config_write returns
+# -4 before the document is parsed. file_write of KERNEL8.IMG returns -4
+# before the card is opened. On this diskless guest an ungated write would
+# be -5. DNS and HTTP still start.
+if python3 - qemu/boot-output.txt <<'PY'
+import sys
+text = open(sys.argv[1], errors="replace").read()
+ready = text.find("DNS Server ready")
+if ready < 0:
+    print("DNS never became ready")
+    sys.exit(1)
+head = text[:ready]
+for line in ("user: gate config -4", "user: gate file -4"):
+    if line not in head:
+        print("missing " + line)
+        sys.exit(1)
+if "gate config bad" in head or "gate file bad" in head:
+    print("probe was not refused")
+    sys.exit(1)
+if "HTTP server listening on port 80" not in head:
+    print("HTTP did not start")
+    sys.exit(1)
+if "=== EXCEPTION ===" in head or "power: reboot" in head or "power: psci reset" in head:
+    print("probe changed power or faulted")
+    sys.exit(1)
+print("log task refused config_write and KERNEL8.IMG before DNS was ready")
+sys.exit(0)
+PY
+then
+    echo "✓ Log task was refused and the kernel stayed up"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    echo "✗ Log task gate probe was not refused or the kernel did not stay up"
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
 fi # selector

@@ -121,7 +121,43 @@ Syscall numbers are in `x8`, arguments in `x0`–`x5`, and the result in `x0`. A
 | 84 | `random`. DNS and block tasks. 1..=32 bytes. Any other task gets `-4` and the generator is not read |
 | 85 | `ntp`. Op 0 copies the view. Op 1 installs one sample, NTP task only. Op 2 holds that task until `time_ms` reaches the deadline |
 
-`log_publish` is the log task only. It copies one line into a kernel ring and returns. `thread_create` checks that `entry` is a 4-byte-aligned address in the user code window and that the top 256 bytes of `stack` are writable and 16-byte aligned.
+### Who may change the machine
+
+`blocklist::gate` is the allow list. The kernel calls it before a syscall writes the card, arms power or a fault, or installs a clock sample. The slot that already makes that call is unchanged. Any other slot gets the refusal in the table and the call does not write, arm, or reboot. `kernel/src/task.rs` keeps the slot constants and asserts they match this list.
+
+Power, boot arm, crash arm, crash clear, VNC control, and the HDMI mailbox already returned `-3`. Those codes stay. Every other row returns `-4`, the same value `ntp` op 1, `http_hold`, `log_publish`, and `random` already return.
+
+| Call | Allowed slot | Refusal | Caller today |
+| --- | --- | --- | --- |
+| 67 `firmware` (stage, tryboot, promote, rollback, and the status read) | HTTP | -4 | `http-el0` `firmware.rs` |
+| 47 `config_write`, including `BLOCK.JSN` | HTTP | -4 | `http-el0` `server.rs` |
+| 19 `config_add`, 20 `config_remove` | HTTP | -4 | `http-el0` records form |
+| 49 `config_set_cache` | HTTP | -4 | `http-el0` DNS cache form |
+| 56 `display_set` | HTTP | -4 | `http-el0` display form |
+| 75 `net_arm` | HTTP | -4 | `http-el0` confirmed reboot |
+| 48 `log_fill` | HTTP | -4 | `http-el0` lab fill |
+| 54 op 0 cache plant | HTTP | -4 | `http-el0` `/debug/cache-plant` |
+| 23 `fault_guard`, 24 `fault_text`, 27 `debug_spin`, 43 `debug_crash` | HTTP | -4 | lab routes in `http-el0`. Release leaves 23, 24, and 27 out and returns -1 |
+| 58 `power` | HTTP | -3 | `http-el0`, and firmware reboot on that same task |
+| 72 op 0 boot arm | HTTP | -3 | `http-el0` `/debug/boot`. Op 1 is a read |
+| 71 op 0 crash arm, op 4 crash clear | HTTP | -3 | `http-el0`. Ops 1–3 are reads |
+| 59 `vnc_ctrl` | HTTP | -3 | `http-el0` |
+| 82 `http_hold` | HTTP | -4 | `http-el0` |
+| 80 op 19 download post | HTTP | -4 | `http-el0` block page |
+| 33 `file_write` | log | -4 | `log-el0` appends `LOG.TXT` |
+| 45 `log_reload`, 30 `log_emit`, 39 `log_publish` | log | -4 | `log-el0` |
+| 85 op 1 clock sample, op 2 wake | NTP | -4 | `ntp-el0` |
+| 55 ops 0–3 HDMI mailbox and framebuffer | HDMI | -3 | `hdmi-el0`. Ops 4–7 are reads |
+| 54 op 1 cache take, 53 cache stats, 57 top-N, 65 load, 60 upstream health, 83 op 1 query book | DNS | -4 | `dns-el0` |
+| 80 ops 0, 1, 2, 6, 8, 9, 13, 14, 17, 20, 21 | block | -4 | `block-el0` rebuild, list files, and the download slot |
+| 84 `random` | DNS and block | -4 | DNS ids and the block task's TLS bytes |
+| 17 `set_cache_entries` | none | -4 | no EL0 caller. DNS publishes the count with syscall 53 |
+
+Syscall 80 reads stay open. DNS lookup is op 3. HTTP status is op 4 and the fetch phase is op 22. Op 8 still accepts only `BLOCK.TMP`, `BLOCK.IDX`, and `XXXXXXXX.NFO`.
+
+`file_write` accepts only the bytes `LOG.TXT`. `http-el0` does not call it. A kernel upload is syscall 67 onto `KERNEL8.NEW` (Pi 4 and virt) or `K2712.NEW` (Pi 5), then tryboot, promote, and rollback. Config saves are syscall 47 (`CONFIG.JSN`, `LOG.JSN`, `BLOCK.JSN`). The name check also refuses, in any case, the boot and firmware names (`kernel8.img`, `KERNEL8.NEW`, `KERNEL8.BAK`, `config.txt`, `CONFIG.JSN`, `TRYBOOT.TXT`, the `K2712.*` and `KN8.*` temps, `kernel_2712.img`), the config and block files (`NET.PND`, `BLOCK.IDX`, `BLOCK.TMP`, `BLOCK.DB`, `TESTCA.DER`), crash files `CRASH000.TXT` through `CRASH007.TXT`, HDMI logs, and `LOG1.TXT` through `LOG16.TXT`. Rotation of `LOG.TXT` stays inside the kernel. A refused name returns `-4` and does not open the file.
+
+`log_publish` copies one line into a kernel ring and returns. `thread_create` checks that `entry` is a 4-byte-aligned address in the user code window and that the top 256 bytes of `stack` are writable and 16-byte aligned.
 
 Lock order, outermost first. A holder may take a later lock and must not take an earlier one.
 
