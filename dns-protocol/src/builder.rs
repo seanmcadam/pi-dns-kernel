@@ -1,13 +1,12 @@
 use crate::packet::*;
 
+use alloc::collections::BTreeMap;
+
 #[cfg(not(feature = "std"))]
 use alloc::{
-    collections::BTreeMap,
     string::{String, ToString},
     vec::Vec,
 };
-#[cfg(feature = "std")]
-use std::collections::HashMap as BTreeMap;
 
 #[derive(Debug)]
 pub enum BuildError {

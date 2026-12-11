@@ -1,7 +1,8 @@
 //! FAT32 config and log storage.
 //!
 //! The board supplies the block device: virtio-blk on QEMU virt, EMMC on
-//! the Pi 4 image. `CONFIG.JSN` is the main config. A leftover `CONFIG.TXT`
+//! the Pi 4 image, and sdio1 on the Pi 5 image.
+//! `CONFIG.JSN` is the main config. A leftover `CONFIG.TXT`
 //! is migrated once. `BLOCK.JSN` is the block-list config. `LOG.JSN` is the
 //! log service config. `LOG.TXT` is the active log; when it reaches the
 //! configured size it is renamed to `LOG1.TXT`, and older archives shift
@@ -625,9 +626,8 @@ fn read_file(name: &str) -> Result<Vec<u8>, FsError> {
 }
 
 fn write_file(name: &str, data: &[u8]) -> Result<(), FsError> {
-    let data = data.to_vec();
-    with_file(name, Mode::ReadWriteCreateOrTruncate, move |mgr, file| {
-        mgr.write(file, &data).map_err(|err| fs_err("write", err))?;
+    with_file(name, Mode::ReadWriteCreateOrTruncate, |mgr, file| {
+        mgr.write(file, data).map_err(|err| fs_err("write", err))?;
         Ok(())
     })
 }
