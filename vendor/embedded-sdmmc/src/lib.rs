@@ -11,37 +11,7 @@
 //! ## Using the crate
 //!
 //! You will need something that implements the `BlockDevice` trait, which can
-//! read and write the 512-byte blocks (or sectors) from your card. If you were
-//! to implement this over USB Mass Storage, there's no reason this crate
-//! couldn't work with a USB Thumb Drive, but we only supply a `BlockDevice`
-//! suitable for reading SD and SDHC cards over SPI.
-//!
-//! ```rust
-//! use embedded_sdmmc::{Error, Mode, SdCard, SdCardError, TimeSource, VolumeIdx, VolumeManager};
-//!
-//! fn example<S, D, T>(spi: S, delay: D, ts: T) -> Result<(), Error<SdCardError>>
-//! where
-//!     S: embedded_hal::spi::SpiDevice,
-//!     D: embedded_hal::delay::DelayNs,
-//!     T: TimeSource,
-//! {
-//!     let sdcard = SdCard::new(spi, delay);
-//!     println!("Card size is {} bytes", sdcard.num_bytes()?);
-//!     let mut volume_mgr = VolumeManager::new(sdcard, ts);
-//!     let mut volume0 = volume_mgr.open_volume(VolumeIdx(0))?;
-//!     println!("Volume 0: {:?}", volume0);
-//!     let mut root_dir = volume0.open_root_dir()?;
-//!     let mut my_file = root_dir.open_file_in_dir("MY_FILE.TXT", Mode::ReadOnly)?;
-//!     while !my_file.is_eof() {
-//!         let mut buffer = [0u8; 32];
-//!         let num_read = my_file.read(&mut buffer)?;
-//!         for b in &buffer[0..num_read] {
-//!             print!("{}", *b as char);
-//!         }
-//!     }
-//!     Ok(())
-//! }
-//! ```
+//! read and write the 512-byte blocks (or sectors) from your card.
 //!
 //! ## Features
 //!
@@ -81,7 +51,6 @@ mod structure;
 pub mod blockdevice;
 pub mod fat;
 pub mod filesystem;
-pub mod sdcard;
 
 use filesystem::SearchId;
 
@@ -98,12 +67,6 @@ pub use crate::filesystem::{
 };
 
 use filesystem::DirectoryInfo;
-
-#[doc(inline)]
-pub use crate::sdcard::Error as SdCardError;
-
-#[doc(inline)]
-pub use crate::sdcard::SdCard;
 
 mod volume_mgr;
 #[doc(inline)]
