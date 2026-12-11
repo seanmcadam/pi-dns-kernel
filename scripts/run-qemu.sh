@@ -28,8 +28,7 @@ qemu-system-aarch64 \
     -smp 4 \
     -m 512M \
     -kernel "$KERNEL" \
-    -serial stdio \
     -nographic \
-    -display none \
+    -serial mon:stdio \
     -netdev user,id=net0,hostfwd=udp::${DNS_HOST_PORT}-:53,hostfwd=tcp::${HTTP_HOST_PORT}-:80,hostfwd=tcp::${TELNET_HOST_PORT}-:23,hostfwd=tcp::${VNC_HOST_PORT}-:5900 \
     -device virtio-net-device,netdev=net0

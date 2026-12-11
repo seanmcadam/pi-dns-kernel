@@ -18,7 +18,7 @@ A purpose-built, bare-metal kernel written in Rust (no Linux, `no_std`) for the 
 | FAT32 config | Working | virtio-blk, records survive reboot, rotating logs |
 | Pi 4 image | QEMU raspi4b smoke, untested on hardware | High link `0xFFFF000000080000`, load `0x80000`, PL011, EMMC, GENET. raspi4b needs QEMU 9.0+ and has no GENET |
 | Pi 5 image | Builds. Not booted | High link `0xFFFF000000200000`, load `0x200000`, `kernel_2712.img`. No QEMU machine. RP1 Ethernet is not driven |
-| EL1 exceptions | Working on QEMU | VBAR_EL1, fault report, then halt |
+| EL1 exceptions | Working on QEMU | VBAR_EL1, fault report, crash record, then reset. Halt only if the reset returns or the boot is already in safe mode |
 | MMU | Working on QEMU | Kernel in TTBR1, user window in TTBR0, W^X. Pi 4 and Pi 5 maps untested |
 
 ---
@@ -26,7 +26,7 @@ A purpose-built, bare-metal kernel written in Rust (no Linux, `no_std`) for the 
 ## Features
 
 ### Implemented
-- ✅ Bare-metal boot on Raspberry Pi 4 (AArch64)
+- Bare-metal boot on Raspberry Pi 4 (AArch64) — the image has not been booted on hardware
 - ✅ Serial UART output for debugging (115200 baud)
 - ✅ Memory allocation (first-fit heap, `kalloc`)
 - ✅ Logging infrastructure
@@ -52,7 +52,7 @@ A purpose-built, bare-metal kernel written in Rust (no Linux, `no_std`) for the 
 - Block-list downloads follow at most five redirects. A configured URL, including plain HTTP on the LAN, is fetched as written. A redirect that stays on the same host is followed. A redirect that changes host is refused when the address that would be connected is loopback, unspecified, link-local, multicast, or the `240.0.0.0/4` range, the Pi's own address, inside the Pi's LAN (DHCP lease or static address and mask), or inside a subnet formed by applying that mask to a configured or DHCP-supplied DNS resolver. A refusal keeps the cached list, sets a short status error, and logs one line with no query string
 
 ### Exceptions and MMU
-- EL1 vector table installed from `boot.s` before Rust runs. Synchronous exceptions, SError, and unexpected IRQs from EL1 print ESR/ELR/FAR/SPSR plus the general registers, then halt. The current-EL IRQ vector saves and restores general and SIMD registers, acknowledges the GICv2, and returns. Lower-EL AArch64 sync and IRQ save the user task and can return to it or to the kernel.
+- EL1 vector table installed from `boot.s` before Rust runs. Synchronous exceptions, SError, and unexpected IRQs from EL1 print ESR/ELR/FAR/SPSR plus the general registers, record a crash, and reset through `board::crash_reset`. They halt only if that reset returns or the boot is already in safe mode. The current-EL IRQ vector saves and restores general and SIMD registers, acknowledges the GICv2, and returns. Lower-EL AArch64 sync and IRQ save the user task and can return to it or to the kernel.
 - The ARM virtual timer (`CNTV`, PPI 11, INTID 27) ticks at 100 Hz on every core. QEMU `virt` with `-cpu cortex-a72 -smp 4` is GICv2 (`0x08000000` distributor, `0x08010000` CPU interface); the run scripts pass `gic-version=2`. Each core initializes its own CPU interface and arms its own compare register. `/status` reports uptime in seconds (`CNTVCT` / frequency) and core 0's IRQ tick count, still 100 Hz. The other cores preempt and do not add to that count. Spurious GIC id 1023 is ignored.
 - Four cores. On QEMU, core 0 calls PSCI `CPU_ON` with HVC (this machine's conduit is HVC; SMC is undefined at EL1). If EL2 is implemented, that HVC never reaches the firmware, so the extra cores stay offline; the default virt machine has no EL2. On the Pi 4 image, core 0 writes the spin-table release words at `0xE0`, `0xE8`, and `0xF0`. That Pi 4 path has not been tested on hardware. `TPIDR_EL1` holds the core's current thread. Threads of one process share TTBR0 and ASID. The run queue is global. Core 1 owns smoltcp and the NIC. It sleeps until a virtio used-ring IRQ (QEMU 8.2: INTID 79, SPI 47, the high mmio slot), an SGI from a core that queued a socket operation, or the timer, and it runs user threads when the NIC has nothing to do. The block device (INTID 78, SPI 46, on that same QEMU) wakes its waiter with an IRQ instead of a spin; the half-second counter timeout stays. The Pi 4 GENET (INTID 189 and 190) and EMMC2 (INTID 158) lines are wired in the GIC-400 driver and have not been tested on hardware. The FAT volume stays behind one lock. No IRQ handler takes the scheduler lock, the FAT lock, or the disk mutex.
 - The kernel is linked in the upper half and runs from TTBR1. QEMU's link address is `0xFFFF000040080000` (the raw image is still loaded at physical `0x40080000`). The Pi 4 link address is `0xFFFF000000080000` (the firmware still loads the raw image at physical `0x80000`; that image is untested on hardware). Bits 47:0 of a kernel virtual address are the physical address. `boot.s` builds a 1 GiB identity map in TTBR0 and the same blocks in TTBR1, turns the MMU on, jumps to the high PC, then clears TTBR0. Rust then installs the strict TTBR1 map. TTBR0 holds only the user window after that. EL0 cannot walk TTBR1, so a user load of kernel memory faults.

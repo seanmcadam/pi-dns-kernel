@@ -1,5 +1,5 @@
-//! Resolver and DNS server. Same answers as the old kernel loop: local
-//! records, cache, upstream retry, and a blocklist that the kernel stores.
+//! Resolver and DNS server. Lookup order is local records, block syscall
+//! 80, the name blocklist, the cache, then forward.
 
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
