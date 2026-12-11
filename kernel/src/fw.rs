@@ -1061,7 +1061,6 @@ pub fn boot_report() {
     let try_n = crate::fs::read_at("TRYBOOT.TXT", 0, &mut try_file).unwrap_or(0);
     let names = kernel_names();
     let pi4 = cfg!(feature = "board-pi4");
-    let _keep_id = version::BOOT_ID[0];
     let dt = dtb_tryboot();
     // Sampled before the firmware-log read, then cleared. A later
     // GET_REBOOT_FLAGS is 0 even when this boot was a tryboot.
