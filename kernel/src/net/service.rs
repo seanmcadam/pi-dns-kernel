@@ -622,7 +622,7 @@ fn copy_out(id: usize) -> bool {
     let mut ok = true;
     crate::mmu::set_pan(false);
     if n > 0 {
-        if crate::mmu::user_write_ok(ptr, n as u64) {
+        if crate::mmu::user_write_ok_for(task, ptr, n as u64) {
             unsafe {
                 core::ptr::copy_nonoverlapping(body.buf.as_ptr(), ptr as *mut u8, n);
             }
@@ -631,7 +631,7 @@ fn copy_out(id: usize) -> bool {
         }
     }
     if ok && aux_n > 0 {
-        if crate::mmu::user_write_ok(aux, aux_n as u64) {
+        if crate::mmu::user_write_ok_for(task, aux, aux_n as u64) {
             unsafe {
                 core::ptr::copy_nonoverlapping(body.addr.as_ptr(), aux as *mut u8, aux_n);
             }

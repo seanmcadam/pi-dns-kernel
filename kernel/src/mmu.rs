@@ -522,13 +522,23 @@ fn map_user_span(slot: usize, va: u64, pa: u64, bytes: u64, flags: u64) {
 /// the full DNS window. A miss returns false so the caller can answer `-2`
 /// instead of faulting at EL1.
 pub fn user_slice_ok(ptr: u64, len: u64) -> bool {
-    crate::fault_log::user_range_ok(crate::percpu::slot(), ptr, len, false)
+    user_range_for(crate::percpu::slot(), ptr, len, false)
 }
 
-/// Pages EL0 may store to. Code is read-only, so a recv buffer there is rejected
-/// instead of taking an EL1 permission fault. The span is this slot's map.
+/// Pages the current task may store to. Code is read-only, so a recv buffer
+/// there is rejected instead of taking an EL1 permission fault.
 pub fn user_write_ok(ptr: u64, len: u64) -> bool {
-    crate::fault_log::user_range_ok(crate::percpu::slot(), ptr, len, true)
+    user_range_for(crate::percpu::slot(), ptr, len, true)
+}
+
+/// Same check for an explicit slot. `copy_out` installs that task's TTBR0
+/// on the network core, whose `percpu` slot may still be whoever ran last.
+pub fn user_write_ok_for(slot: usize, ptr: u64, len: u64) -> bool {
+    user_range_for(slot, ptr, len, true)
+}
+
+fn user_range_for(slot: usize, ptr: u64, len: u64, write: bool) -> bool {
+    crate::fault_log::user_range_ok(slot, ptr, len, write)
 }
 
 /// Preferred ASID for a slot: dns 1, http 2, spin 3, log 4, telnet 5,
