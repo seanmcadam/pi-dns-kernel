@@ -31,8 +31,8 @@ impl Board for Virt {
 
     fn early_init() {}
 
-    fn start_secondary(cpu: usize, entry: u64, entry_el: u64) {
-        smp::start_secondary(cpu, entry, entry_el);
+    fn start_secondary(cpu: usize, entry: u64) {
+        smp::start_secondary(cpu, entry);
     }
 
     fn el2_blocks_secondaries() -> bool {

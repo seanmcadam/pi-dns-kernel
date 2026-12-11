@@ -1,5 +1,5 @@
 /// Pi 4 PL011 UART at physical 0xFE201000. QEMU uses `console` instead.
-/// This module is compiled only for the Pi 4 image, which is untested on hardware.
+/// This module is compiled only for the Pi 4 image.
 use core::ptr::{read_volatile, write_volatile};
 
 const UARTIBRD: usize = 0x24;

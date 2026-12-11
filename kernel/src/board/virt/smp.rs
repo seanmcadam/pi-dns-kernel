@@ -4,11 +4,10 @@ const PSCI_CPU_ON: u64 = 0xC400_0003;
 const PSCI_SYSTEM_OFF: u64 = 0x8400_0008;
 const PSCI_SYSTEM_RESET: u64 = 0x8400_0009;
 
-pub fn start_secondary(cpu: usize, entry: u64, entry_el: u64) {
+pub fn start_secondary(cpu: usize, entry: u64) {
     // MPIDR_EL1 affinity fields only. Bit 24 (MT) and bit 31 are not an id.
     let hwid = mpidr_el1() & 0xff_00ff_ffff;
     let target = (hwid & !0xff) | (cpu as u64);
-    let _ = entry_el;
     let ret = psci(PSCI_CPU_ON, target, entry, cpu as u64);
     if ret != 0 {
         crate::console::write_str("PSCI CPU_ON failed for core ");

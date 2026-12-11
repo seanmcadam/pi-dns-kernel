@@ -12,7 +12,7 @@ const PSCI_CPU_ON: u64 = 0xC400_0003;
 const PSCI_SYSTEM_OFF: u64 = 0x8400_0008;
 const PSCI_SYSTEM_RESET: u64 = 0x8400_0009;
 
-pub fn start_secondary(cpu: usize, entry: u64, _entry_el: u64) {
+pub fn start_secondary(cpu: usize, entry: u64) {
     if cpu == 0 || cpu > 3 {
         return;
     }

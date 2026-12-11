@@ -4,7 +4,7 @@
 
 use crate::addr::phys_to_virt;
 
-pub fn start_secondary(cpu: usize, entry: u64, _entry_el: u64) {
+pub fn start_secondary(cpu: usize, entry: u64) {
     let cell = phys_to_virt(0xd8 + (cpu as u64) * 8) as *mut u64;
     unsafe {
         core::ptr::write_volatile(cell, entry);
