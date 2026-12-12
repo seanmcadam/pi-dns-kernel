@@ -267,8 +267,8 @@ fn parse_u64(bytes: &[u8]) -> Option<u64> {
 
 /// HTTP task only. `kind` is 1 abort, 2 panic, 3 hang.
 pub fn arm(kind: u8) -> i64 {
-    if crate::percpu::slot() != crate::task::HTTP_SLOT {
-        return -3;
+    if !blocklist::gate::permit(crate::percpu::slot(), blocklist::gate::Op::CrashArm) {
+        return blocklist::gate::refusal(blocklist::gate::Op::CrashArm);
     }
     if kind != crash_rec::KIND_ABORT as u8
         && kind != crash_rec::KIND_PANIC as u8
@@ -606,8 +606,8 @@ pub fn list_text(out: &mut [u8]) -> usize {
 /// crash publish lock. It does not take the supervisor lock: that lock is
 /// dropped before `FD`.
 pub fn clear() -> i64 {
-    if crate::percpu::slot() != crate::task::HTTP_SLOT {
-        return -3;
+    if !blocklist::gate::permit(crate::percpu::slot(), blocklist::gate::Op::CrashClear) {
+        return blocklist::gate::refusal(blocklist::gate::Op::CrashClear);
     }
     let raw = slot();
     // Clear the loop state entirely (streak, safe flag, and sequence)

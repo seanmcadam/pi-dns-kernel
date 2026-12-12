@@ -40,6 +40,8 @@
 //!  31  log_recent(buf, cap) -> len
 //!  32  file_read(name, name_len, buf, cap) -> len
 //!  33  file_write(name, name_len, buf, len, flags). flags 1 appends.
+//!      Log task only, and only the name `LOG.TXT`. Any other task or name
+//!      returns -4 and does not write.
 //!  55  display_io(op, a, b, c). HDMI mailbox and framebuffer, plus VNC settings.
 //!  56  display_set(vnc, port, pass, pass_len, hdmi, err). Queues start or stop.
 //!  57  set_dns_top(ptr, len). DNS task publishes the fixed top-N blob.
@@ -177,6 +179,10 @@ const NTP_CALL: u64 = 85;
 const EFAULT: i64 = -2;
 const EBADF: i64 = -3;
 const EINVAL: i64 = -4;
+const _: () = assert!(blocklist::gate::refusal(blocklist::gate::Op::HdmiIo) == EBADF);
+const _: () = assert!(blocklist::gate::refusal(blocklist::gate::Op::NtpSet) == EINVAL);
+const _: () = assert!(blocklist::gate::refusal(blocklist::gate::Op::FileWrite) == EINVAL);
+const _: () = assert!(blocklist::gate::refusal(blocklist::gate::Op::ConfigWrite) == EINVAL);
 const EIO: i64 = -5;
 const EMFILE: i64 = -6;
 const EMSGSIZE: i64 = -7;
@@ -221,6 +227,15 @@ fn slot() -> usize {
     unsafe { TASK_SLOT[crate::percpu::id()] }
 }
 
+/// [`blocklist::gate`] refused this task. Nothing has been written.
+fn denied(op: blocklist::gate::Op) -> Option<i64> {
+    if blocklist::gate::permit(slot(), op) {
+        None
+    } else {
+        Some(blocklist::gate::refusal(op))
+    }
+}
+
 fn table() -> &'static mut [Kind; MAX_FD] {
     unsafe { &mut FDS[slot()] }
 }
@@ -241,39 +256,57 @@ pub fn call(num: u64, args: [u64; 6]) -> u64 {
         CONFIG_UPSTREAMS => config_out(args[0], args[1], crate::config_manager::write_upstreams),
         CONFIG_BLOCKLIST => config_out(args[0], args[1], crate::config_manager::write_blocklist),
         CONFIG_CACHE_SIZE => crate::config_manager::cache_size() as i64,
-        SET_CACHE_ENTRIES => {
-            crate::dns::set_cache_entries(args[0] as usize);
-            0
-        }
+        SET_CACHE_ENTRIES => match denied(blocklist::gate::Op::SetCacheEntries) {
+            Some(rc) => rc,
+            None => {
+                crate::dns::set_cache_entries(args[0] as usize);
+                0
+            }
+        },
         AUTH => auth(args[0], args[1], args[2], args[3]),
         CONFIG_ADD => config_add(args[0], args[1]),
         CONFIG_REMOVE => config_remove(args[0], args[1]),
         UPTIME_SECS => crate::timer::uptime_secs() as i64,
         CACHE_ENTRIES => crate::dns::cache_entries() as i64,
         #[cfg(lab_halt)]
-        FAULT_GUARD => crate::exception::fault_guard(),
+        FAULT_GUARD => match denied(blocklist::gate::Op::FaultGuard) {
+            Some(rc) => rc,
+            None => crate::exception::fault_guard(),
+        },
         #[cfg(lab_halt)]
-        FAULT_TEXT => crate::exception::fault_text(),
+        FAULT_TEXT => match denied(blocklist::gate::Op::FaultText) {
+            Some(rc) => rc,
+            None => crate::exception::fault_text(),
+        },
         HTTP_INFO => config_out(args[0], args[1], crate::config_manager::write_http_info),
         TICK_HZ => crate::timer::TICK_HZ as i64,
         #[cfg(lab_halt)]
-        DEBUG_SPIN => crate::task::arm_spinner(),
+        DEBUG_SPIN => match denied(blocklist::gate::Op::DebugSpin) {
+            Some(rc) => rc,
+            None => crate::task::arm_spinner(),
+        },
         LOG_POST => log_post(args[0], args[1]),
         LOG_DRAIN => log_drain(args[0], args[1]),
         LOG_EMIT => log_emit(args[0], args[1]),
         LOG_RECENT => log_recent(args[0], args[1]),
         FILE_READ => file_read(args[0], args[1], args[2], args[3]),
         FILE_WRITE => file_write(args[0], args[1], args[2], args[3], args[4]),
-        LOG_RELOAD => match crate::config_manager::reload_log() {
-            Ok(()) => 0,
-            Err(_) => EIO,
+        LOG_RELOAD => match denied(blocklist::gate::Op::LogReload) {
+            Some(rc) => rc,
+            None => match crate::config_manager::reload_log() {
+                Ok(()) => 0,
+                Err(_) => EIO,
+            },
         },
         CONFIG_READ => config_read(args[0], args[1], args[2]),
         CONFIG_WRITE => config_write(args[0], args[1], args[2], args[3], args[4]),
-        LOG_FILL => {
-            crate::config_manager::fill_log(args[0] as u32);
-            0
-        }
+        LOG_FILL => match denied(blocklist::gate::Op::LogFill) {
+            Some(rc) => rc,
+            None => {
+                crate::config_manager::fill_log(args[0] as u32);
+                0
+            }
+        },
         CONFIG_SET_CACHE => config_set_cache(args[0], args[1], args[2], args[3]),
         CONFIG_CACHE_REAP => crate::config_manager::cache_reap_secs() as i64,
         TIMER_TICKS => crate::timer::get_ticks() as i64,
@@ -298,7 +331,10 @@ pub fn call(num: u64, args: [u64; 6]) -> u64 {
         BOOT => boot_call(args),
         BOARD => crash_copy(args[0], args[1], crate::board_id::status),
         CSRF => csrf_token(args[0], args[1]),
-        NET_ARM => i64::from(crate::config_manager::arm_net_pending()),
+        NET_ARM => match denied(blocklist::gate::Op::NetArm) {
+            Some(rc) => rc,
+            None => i64::from(crate::config_manager::arm_net_pending()),
+        },
         CLOCK => clock_status(args[0], args[1]),
         CLOCK_PREFIX => clock_prefix(args[0], args[1]),
         HEAP => heap_stats(args[0], args[1]),
@@ -325,8 +361,8 @@ fn ntp_call(op: u64, ptr: u64, len: u64) -> i64 {
 
 /// Op 2. The NTP task asks not to be entered again until this `time_ms`.
 fn ntp_wake(deadline_ms: u64) -> i64 {
-    if slot() != crate::task::NTP_SLOT {
-        return EINVAL;
+    if let Some(rc) = denied(blocklist::gate::Op::NtpWake) {
+        return rc;
     }
     crate::task::note_ntp_wake(deadline_ms);
     0
@@ -373,8 +409,8 @@ fn gather_ntp() -> ntp::View {
 
 #[inline(never)]
 fn ntp_set(ptr: u64, len: u64) -> i64 {
-    if slot() != crate::task::NTP_SLOT {
-        return EINVAL;
+    if let Some(rc) = denied(blocklist::gate::Op::NtpSet) {
+        return rc;
     }
     if len != ntp::SAMPLE_LEN as u64 {
         return EINVAL;
@@ -1608,8 +1644,8 @@ fn note_http_emfile() {
 }
 
 fn http_hold(op: u64) -> i64 {
-    if crate::percpu::slot() != crate::task::HTTP_SLOT {
-        return EINVAL;
+    if let Some(rc) = denied(blocklist::gate::Op::HttpHold) {
+        return rc;
     }
     match op {
         0 => {
@@ -1830,6 +1866,9 @@ fn auth(user: u64, user_len: u64, pass: u64, pass_len: u64) -> i64 {
 }
 
 fn config_add(ptr: u64, len: u64) -> i64 {
+    if let Some(rc) = denied(blocklist::gate::Op::ConfigAdd) {
+        return rc;
+    }
     if len == 0 || len > 256 {
         return EINVAL;
     }
@@ -1861,6 +1900,9 @@ fn config_add(ptr: u64, len: u64) -> i64 {
 }
 
 fn config_remove(ptr: u64, len: u64) -> i64 {
+    if let Some(rc) = denied(blocklist::gate::Op::ConfigRemove) {
+        return rc;
+    }
     if len == 0 || len > 256 {
         return EINVAL;
     }
@@ -2029,6 +2071,9 @@ fn log_drain(ptr: u64, cap: u64) -> i64 {
 }
 
 fn log_emit(ptr: u64, len: u64) -> i64 {
+    if let Some(rc) = denied(blocklist::gate::Op::LogEmit) {
+        return rc;
+    }
     if len == 0 || len > 96 || !crate::mmu::user_slice_ok(ptr, len) {
         return EFAULT;
     }
@@ -2060,6 +2105,9 @@ fn log_recent(ptr: u64, cap: u64) -> i64 {
 }
 
 fn config_set_cache(slots: u64, reap: u64, err: u64, err_cap: u64) -> i64 {
+    if let Some(rc) = denied(blocklist::gate::Op::ConfigSetCache) {
+        return rc;
+    }
     match crate::config_manager::set_dns_cache(slots, reap) {
         Ok(true) => 1,
         Ok(false) => 0,
@@ -2071,7 +2119,10 @@ fn config_set_cache(slots: u64, reap: u64, err: u64, err_cap: u64) -> i64 {
 }
 
 fn set_upstream_health(ptr: u64, len: u64) -> i64 {
-    if slot() != crate::task::DNS_SLOT || len == 0 || len > 41 {
+    if let Some(rc) = denied(blocklist::gate::Op::UpstreamHealth) {
+        return rc;
+    }
+    if len == 0 || len > 41 {
         return EINVAL;
     }
     let mut raw = [0u8; 41];
@@ -2113,7 +2164,10 @@ fn panel_call(op: u64, ptr: u64, len: u64) -> i64 {
 }
 
 fn panel_write(ptr: u64, len: u64) -> i64 {
-    if slot() != crate::task::DNS_SLOT || len != version::panel::BOOK_LEN as u64 {
+    if let Some(rc) = denied(blocklist::gate::Op::PanelPublish) {
+        return rc;
+    }
+    if len != version::panel::BOOK_LEN as u64 {
         return EINVAL;
     }
     let mut raw = [0u8; version::panel::BOOK_LEN];
@@ -2142,8 +2196,8 @@ fn panel_read(ptr: u64, cap: u64) -> i64 {
 }
 
 fn set_dns_load(inflight: u64, timeouts: u64, forward_full: u64, reply_drops: u64) -> i64 {
-    if slot() != crate::task::DNS_SLOT {
-        return EINVAL;
+    if let Some(rc) = denied(blocklist::gate::Op::DnsLoad) {
+        return rc;
     }
     crate::dns::set_load(inflight, timeouts, forward_full, reply_drops);
     0
@@ -2207,7 +2261,10 @@ fn upstream_health(ptr: u64, cap: u64) -> i64 {
 }
 
 fn set_dns_top(ptr: u64, len: u64) -> i64 {
-    if slot() != crate::task::DNS_SLOT || len < 21 || len > 576 {
+    if let Some(rc) = denied(blocklist::gate::Op::DnsTop) {
+        return rc;
+    }
+    if len < 21 || len > 576 {
         return EINVAL;
     }
     let mut raw = [0u8; 576];
@@ -2220,6 +2277,9 @@ fn set_dns_top(ptr: u64, len: u64) -> i64 {
 }
 
 fn set_cache_stats(ptr: u64) -> i64 {
+    if let Some(rc) = denied(blocklist::gate::Op::SetCacheStats) {
+        return rc;
+    }
     let mut raw = [0u8; 64];
     if !copy_user(ptr, &mut raw) {
         return EFAULT;
@@ -2239,12 +2299,18 @@ fn set_cache_stats(ptr: u64) -> i64 {
 
 fn cache_plant(op: u64, ttl: u64) -> i64 {
     if op == 0 {
+        if let Some(rc) = denied(blocklist::gate::Op::CachePlant) {
+            return rc;
+        }
         if ttl == 0 || ttl > 5 {
             return EINVAL;
         }
         crate::dns::plant_request(ttl as u32);
         0
     } else if op == 1 {
+        if let Some(rc) = denied(blocklist::gate::Op::CacheTake) {
+            return rc;
+        }
         crate::dns::plant_take() as i64
     } else {
         EINVAL
@@ -2272,6 +2338,9 @@ fn config_read(which: u64, buf: u64, cap: u64) -> i64 {
 }
 
 fn config_write(which: u64, ptr: u64, len: u64, err: u64, err_cap: u64) -> i64 {
+    if let Some(rc) = denied(blocklist::gate::Op::ConfigWrite) {
+        return rc;
+    }
     if which == 2 {
         return block_config_write(ptr, len, err, err_cap);
     }
@@ -2572,18 +2641,25 @@ fn file_read(name: u64, name_len: u64, buf: u64, cap: u64) -> i64 {
 }
 
 fn file_write(name: u64, name_len: u64, buf: u64, len: u64, flags: u64) -> i64 {
+    if let Some(rc) = denied(blocklist::gate::Op::FileWrite) {
+        return rc;
+    }
     let Some(raw) = file_name(name, name_len) else {
         return EINVAL;
     };
+    let Ok(text) = core::str::from_utf8(&raw[..name_len as usize]) else {
+        return EINVAL;
+    };
+    // `LOG.TXT` only. A boot or config name is refused before the card.
+    if !blocklist::gate::file_write_name(text) {
+        return EINVAL;
+    }
     if len > 1024 {
         return EINVAL;
     }
     if len > 0 && !crate::mmu::user_slice_ok(buf, len) {
         return EFAULT;
     }
-    let Ok(text) = core::str::from_utf8(&raw[..name_len as usize]) else {
-        return EINVAL;
-    };
     if len > 0 && !read_user_io(buf, len as usize) {
         return EFAULT;
     }
@@ -2625,7 +2701,7 @@ fn display_io(op: u64, a: u64, b: u64, _c: u64) -> i64 {
 }
 
 fn hdmi_caller() -> bool {
-    slot() == crate::task::HDMI_SLOT
+    blocklist::gate::permit(slot(), blocklist::gate::Op::HdmiIo)
 }
 
 fn mailbox_user(ptr: u64, len: u64) -> i64 {
@@ -2676,6 +2752,9 @@ fn copy_vnc_password(ptr: u64, cap: u64) -> i64 {
 }
 
 fn display_set(vnc: u64, port: u64, pass_ptr: u64, pass_len: u64, hdmi: u64, err: u64) -> i64 {
+    if let Some(rc) = denied(blocklist::gate::Op::DisplaySet) {
+        return rc;
+    }
     if pass_len > 8 {
         let _ = write_err(err, 160, "display.vnc_password: out of bounds (0..=8)");
         return EINVAL;

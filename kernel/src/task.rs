@@ -241,6 +241,19 @@ pub const BLOCK_SLOT: usize = 7;
 pub const NTP_SLOT: usize = 8;
 const TASK_SLOTS: usize = 9;
 
+// `blocklist::gate` is the allow list for syscalls that change the card,
+// the clock, power, or another task. These numbers are that list's slots.
+const _: () = assert!(DNS_SLOT == blocklist::gate::DNS);
+const _: () = assert!(HTTP_SLOT == blocklist::gate::HTTP);
+const _: () = assert!(SPIN_SLOT == blocklist::gate::SPIN);
+const _: () = assert!(LOG_SLOT == blocklist::gate::LOG);
+const _: () = assert!(TELNET_SLOT == blocklist::gate::TELNET);
+const _: () = assert!(VNC_SLOT == blocklist::gate::VNC);
+const _: () = assert!(HDMI_SLOT == blocklist::gate::HDMI);
+const _: () = assert!(BLOCK_SLOT == blocklist::gate::BLOCK);
+const _: () = assert!(NTP_SLOT == blocklist::gate::NTP);
+const _: () = assert!(TASK_SLOTS == blocklist::gate::SLOTS);
+
 const LOG_CODE_BYTES: usize = crate::fault_log::slot_span(LOG_SLOT).code as usize;
 const LOG_DATA_BYTES: usize = crate::fault_log::slot_span(LOG_SLOT).data as usize;
 const LOG_STACK_BYTES: usize = crate::fault_log::slot_span(LOG_SLOT).stack as usize;
@@ -597,7 +610,15 @@ fn syscall() -> u64 {
         }
         #[cfg(lab_halt)]
         DEBUG_CRASH => {
-            ctx.x[0] = crate::supervisor::arm(a0 as usize, a1 != 0) as u64;
+            let rc = if blocklist::gate::permit(
+                crate::percpu::slot(),
+                blocklist::gate::Op::DebugCrash,
+            ) {
+                crate::supervisor::arm(a0 as usize, a1 != 0)
+            } else {
+                blocklist::gate::refusal(blocklist::gate::Op::DebugCrash)
+            };
+            ctx.x[0] = rc as u64;
             RESUME
         }
         FUTEX_WAIT => futex_wait(a0, a1),
@@ -1439,8 +1460,8 @@ pub fn vnc_is_live() -> bool {
 /// `0` query, `1` start, `2` stop. The query reads the supervisor phase and
 /// the queued command. Start and stop only publish that command.
 fn vnc_ctrl(op: u64) -> i64 {
-    if crate::percpu::slot() != HTTP_SLOT {
-        return -3;
+    if !blocklist::gate::permit(crate::percpu::slot(), blocklist::gate::Op::VncCtrl) {
+        return blocklist::gate::refusal(blocklist::gate::Op::VncCtrl);
     }
     match op {
         0 => vnc_state() as i64,
@@ -2531,8 +2552,8 @@ static mut LOG_WAIT: [LogWait; LOG_WAIT_N] = [const {
 }; LOG_WAIT_N];
 
 fn log_publish(ptr: u64, len: u64) -> u64 {
-    if crate::percpu::slot() != LOG_SLOT {
-        return (-4i64) as u64;
+    if !blocklist::gate::permit(crate::percpu::slot(), blocklist::gate::Op::LogPublish) {
+        return blocklist::gate::refusal(blocklist::gate::Op::LogPublish) as u64;
     }
     if len == 0 || len > 96 {
         return (-4i64) as u64;

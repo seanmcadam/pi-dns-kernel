@@ -35,7 +35,7 @@ pub fn read(
     dest: &mut [u8],
     mut fill: impl FnMut(&mut [u8]),
 ) -> i64 {
-    if slot != DNS_SLOT && slot != BLOCK_SLOT {
+    if !super::gate::permit(slot, super::gate::Op::Random) {
         return DENIED;
     }
     if cap == 0 || cap > RANDOM_CAP as u64 {

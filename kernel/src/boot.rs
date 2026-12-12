@@ -232,8 +232,8 @@ pub fn poll() {
 
 /// HTTP task. Kind 1 hangs without resetting. Kind 2 marks a failed boot.
 pub fn arm(kind: u8) -> i64 {
-    if crate::percpu::slot() != crate::task::HTTP_SLOT {
-        return -3;
+    if !blocklist::gate::permit(crate::percpu::slot(), blocklist::gate::Op::BootArm) {
+        return blocklist::gate::refusal(blocklist::gate::Op::BootArm);
     }
     if kind != 1 && kind != 2 {
         return -4;
