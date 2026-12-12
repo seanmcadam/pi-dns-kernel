@@ -353,7 +353,7 @@ A 15 second watchdog is armed at the start of `kernel_main`, after one bounded f
 
 ## Version, build, and tests
 
-The version is `0.5.<n>` (this tree is `0.5.15`). Major stays 0 and minor stays 5. The patch starts at 0 and increases by one for each later pull request. The only literal is `release!()` in `version/src/lib.rs`. The boot banner, the telnet preface, `/status`, the firmware page, and `.bootid` all read it. Bump that literal, and the copies in `scripts/test-integration.sh`, when opening a pull request.
+The version is `0.5.<n>` (this tree is `0.5.16`). Major stays 0 and minor stays 5. The patch starts at 0 and increases by one for each later pull request. The only literal is `release!()` in `version/src/lib.rs`. The boot banner, the telnet preface, `/status`, the firmware page, and `.bootid` all read it. Bump that literal, and the copies in `scripts/test-integration.sh`, when opening a pull request.
 
 Host tests are `RUSTFLAGS="-D warnings" cargo test --lib`. That does not compile the kernel binary. `cargo test --bin kernel8` is not a supported check. Release checks are `cargo check --release --target aarch64-unknown-none` three ways: virt with default features, Pi 4 with `board-pi4,dhcp-default`, and Pi 5 with `board-pi5`. `RUSTFLAGS="-D warnings"` replaces the flags in `.cargo/config.toml`, so the check has to pass with that variable set.
 
