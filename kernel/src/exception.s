@@ -34,10 +34,11 @@
 // This file is not a copy of that code.
 //
 // The current-EL SPx IRQ slot is the one this kernel runs on. It saves the
-// general registers and the SIMD registers, calls irq_handler, restores
-// them, and erets. Hardware saves ELR_EL1 and SPSR_EL1 and masks IRQ for the
-// duration of the handler. eret puts both back, so a handler that returned
-// with IRQs unmasked stays unmasked. irq_handler acknowledges the GIC.
+// general registers, the SIMD registers, ELR_EL1, and SPSR_EL1, calls
+// irq_handler, restores them, and erets. The copies of ELR and SPSR are
+// what eret uses, so a handler that writes those registers cannot return
+// to the wrong instruction. A handler that returned with IRQs unmasked
+// stays unmasked. irq_handler acknowledges the GIC.
 // Lower-EL AArch64 synchronous exceptions and IRQs save into the current
 // task and can return to EL0 or to the kernel. Every other slot still
 // reports the fault and halts. exception_handler does not return, so the
@@ -131,10 +132,11 @@ exception_vectors:
     eret
 .endm
 
-// 256 bytes of x0-x30, 512 bytes of q0-q31, 16 bytes of FPSR and FPCR.
-// 784 is a multiple of 16, and so is the incoming stack pointer.
+// 256 bytes of x0-x30, 512 bytes of q0-q31, 16 bytes of FPSR and FPCR,
+// and 16 bytes of ELR_EL1 and SPSR_EL1. 800 is a multiple of 16, and so
+// is the incoming stack pointer.
 .macro enter_irq
-    sub     sp, sp, #784
+    sub     sp, sp, #800
     stp     x0,  x1,  [sp, #16 * 0]
     stp     x2,  x3,  [sp, #16 * 1]
     stp     x4,  x5,  [sp, #16 * 2]
@@ -171,7 +173,15 @@ exception_vectors:
     mrs     x1, fpcr
     add     x2, sp, #768
     stp     x0, x1, [x2]
+    mrs     x0, elr_el1
+    mrs     x1, spsr_el1
+    add     x2, sp, #784
+    stp     x0, x1, [x2]
     bl      irq_handler
+    add     x2, sp, #784
+    ldp     x0, x1, [x2]
+    msr     elr_el1, x0
+    msr     spsr_el1, x1
     add     x2, sp, #768
     ldp     x0, x1, [x2]
     msr     fpsr, x0
@@ -208,7 +218,7 @@ exception_vectors:
     ldp     x4,  x5,  [sp, #16 * 2]
     ldp     x2,  x3,  [sp, #16 * 1]
     ldp     x0,  x1,  [sp, #16 * 0]
-    add     sp, sp, #784
+    add     sp, sp, #800
     eret
 .endm
 

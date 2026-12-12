@@ -28,6 +28,10 @@ mod dhcp_rx;
 #[path = "../../kernel/src/debug_page.rs"]
 mod debug_page;
 
+#[cfg(test)]
+#[path = "../../kernel/src/futex_link.rs"]
+mod futex_link;
+
 #[path = "../../kernel/src/hdmi_decision.rs"]
 mod hdmi_decision;
 
