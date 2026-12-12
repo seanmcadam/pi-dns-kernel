@@ -10,7 +10,6 @@ use alloc::{
 
 #[derive(Debug)]
 pub enum BuildError {
-    TooLarge,
     InvalidData,
 }
 

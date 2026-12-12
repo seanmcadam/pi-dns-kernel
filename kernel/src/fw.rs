@@ -1275,9 +1275,10 @@ fn log_hex_bytes(prefix: &str, bytes: &[u8]) {
     raw[..n].copy_from_slice(&pb[..n]);
     raw[n] = b' ';
     let mut hex = [0u8; 16];
-    let Some(digits) = fwupd::hex_encode(bytes, &mut hex) else {
+    let digits = minfmt::hex_encode(bytes, &mut hex);
+    if bytes.len().saturating_mul(2) != digits {
         return;
-    };
+    }
     raw[n + 1..n + 1 + digits].copy_from_slice(&hex[..digits]);
     if let Ok(text) = core::str::from_utf8(&raw[..n + 1 + digits]) {
         crate::disklog::line(text);
@@ -1716,9 +1717,9 @@ fn read_bstat() -> Option<(u32, [u8; 32])> {
 
 fn write_stat(name: &str, len: u32, sha: &[u8; 32]) -> Result<(), ()> {
     let mut line = [0u8; 74];
-    fwupd::hex_encode(&len.to_be_bytes(), &mut line[..8]).ok_or(())?;
+    minfmt::hex_encode(&len.to_be_bytes(), &mut line[..8]);
     line[8] = b' ';
-    fwupd::hex_encode(sha, &mut line[9..73]).ok_or(())?;
+    minfmt::hex_encode(sha, &mut line[9..73]);
     line[73] = b'\n';
     crate::fs::write_named(name, &line, false).map_err(|_| ())
 }
@@ -1731,10 +1732,10 @@ fn read_stat(name: &str) -> Option<(u32, [u8; 32])> {
     }
     let mut lenb = [0u8; 4];
     let mut sha = [0u8; 32];
-    if fwupd::hex_decode(&buf[..8], &mut lenb)? != 4 {
+    if minfmt::hex_decode(&buf[..8], &mut lenb)? != 4 {
         return None;
     }
-    if fwupd::hex_decode(&buf[9..73], &mut sha)? != 32 {
+    if minfmt::hex_decode(&buf[9..73], &mut sha)? != 32 {
         return None;
     }
     Some((u32::from_be_bytes(lenb), sha))

@@ -11,3 +11,4 @@ std = []
 
 [dev-dependencies]
 embedded-sdmmc = { path = "../vendor/embedded-sdmmc", default-features = false }
+minfmt = { path = "../minfmt" }
