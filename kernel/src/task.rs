@@ -307,7 +307,75 @@ pub fn run_boot_tests() {
     run_scenario(7, 0);
     crate::mmu::set_user_asid(false);
     crate::mmu::flush_tlb();
+    check_futex_links();
     print_summary();
+}
+
+/// Plant a waiter whose link is `-1`, then one whose link is `32`, then a
+/// head of `32`. Each wake must return without panicking.
+fn check_futex_links() {
+    let _guard = SCHED.lock();
+    unsafe {
+        let mut index = MAX_THREADS;
+        let mut i = MAX_THREADS;
+        while i > 0 {
+            i -= 1;
+            if THREADS[i].state == ST_EMPTY {
+                index = i;
+                break;
+            }
+        }
+        if index == MAX_THREADS {
+            put("futex index FAIL\r\n");
+            return;
+        }
+        let saved_head = FUTEX_HEAD;
+        let saved_x0 = THREADS[index].task.ctx.x[0];
+        THREADS[index].state = ST_BLOCKED;
+        THREADS[index].slot = 0;
+        THREADS[index].futex_addr = 4;
+        THREADS[index].futex_next = WAITER_NONE;
+        THREADS[index].task.ctx.x[0] = 1;
+        FUTEX_HEAD = index as i16;
+        let (end_n, end_bad) = wake_waiters(4, 4, 0);
+        unqueue(index as i16);
+        THREADS[index].state = ST_BLOCKED;
+        THREADS[index].futex_addr = 4;
+        THREADS[index].futex_next = 32;
+        THREADS[index].task.ctx.x[0] = 1;
+        FUTEX_HEAD = index as i16;
+        let (bad_n, bad_flag) = wake_waiters(4, 4, 0);
+        unqueue(index as i16);
+        FUTEX_HEAD = 32;
+        let (head_n, head_bad) = wake_waiters(4, 4, 0);
+        unqueue(index as i16);
+        THREADS[index].state = ST_EMPTY;
+        THREADS[index].slot = 0;
+        THREADS[index].futex_addr = 0;
+        THREADS[index].futex_next = WAITER_NONE;
+        THREADS[index].task.ctx.x[0] = saved_x0;
+        FUTEX_HEAD = saved_head;
+        if end_n == 1 && !end_bad && bad_n == 1 && bad_flag && head_n == 0 && head_bad {
+            put("futex index ok\r\n");
+        } else {
+            put("futex index FAIL\r\n");
+        }
+    }
+}
+
+unsafe fn unqueue(index: i16) {
+    while RUN_LEN > 0 {
+        let prev = if RUN_TAIL == 0 {
+            MAX_THREADS - 1
+        } else {
+            RUN_TAIL - 1
+        };
+        if RUN_Q[prev] != index {
+            break;
+        }
+        RUN_TAIL = prev;
+        RUN_LEN -= 1;
+    }
 }
 
 fn publish_code() {
@@ -620,9 +688,10 @@ fn sys_log(ptr: u64, len: u64) -> u64 {
     // the line ending, so one of those at the end would print a blank line.
     // A newline earlier in the text is left alone.
     let shown = crate::log_text::trim_log_ending(raw);
-    put("user: ");
-    put(core::str::from_utf8(shown).unwrap_or("?"));
-    put("\r\n");
+    let text = core::str::from_utf8(shown).unwrap_or("?");
+    // One critical section. Three separate writes let the NIC owner print
+    // into the middle of `user: tail pointer -2`.
+    crate::console::write_parts(&["user: ", text, "\r\n"]);
     let text = core::str::from_utf8(raw).unwrap_or("");
     unsafe {
         if SCENARIO == 0 && text == "hello from el0" {
@@ -1630,6 +1699,8 @@ fn maintain_code(kernel_ptr: *mut u8, len: usize) {
 }
 
 const MAX_THREADS: usize = 32;
+const _: () = assert!(MAX_THREADS == 32);
+include!("futex_link.rs");
 const ST_EMPTY: u8 = 0;
 const ST_RUNNABLE: u8 = 1;
 const ST_RUNNING: u8 = 2;
@@ -1696,26 +1767,43 @@ pub fn poke_others() {
 }
 
 pub fn kill_slot(slot: usize) {
-    {
+    let bad_link = {
         let _guard = SCHED.lock();
         unsafe {
             let mut prev = WAITER_NONE;
             let mut cur = FUTEX_HEAD;
-            while cur >= 0 {
-                let index = cur as usize;
+            let mut bad_link = false;
+            loop {
+                let index = match futex_step(cur) {
+                    FutexStep::End => break,
+                    FutexStep::Bad => {
+                        bad_link = true;
+                        if prev < 0 {
+                            FUTEX_HEAD = WAITER_NONE;
+                        }
+                        break;
+                    }
+                    FutexStep::Index(index) => index,
+                };
                 let next = THREADS[index].futex_next;
+                let link = stored_link(next, &mut bad_link);
                 if THREADS[index].slot as usize == slot {
                     if prev < 0 {
-                        FUTEX_HEAD = next;
+                        FUTEX_HEAD = link;
                     } else {
-                        THREADS[prev as usize].futex_next = next;
+                        THREADS[prev as usize].futex_next = link;
                     }
                     THREADS[index].futex_next = WAITER_NONE;
                     THREADS[index].futex_addr = 0;
+                } else if bad_link {
+                    THREADS[index].futex_next = WAITER_NONE;
                 } else {
                     prev = cur;
                 }
-                cur = next;
+                if bad_link {
+                    break;
+                }
+                cur = link;
             }
             let mut i = 0;
             while i < MAX_THREADS {
@@ -1758,7 +1846,11 @@ pub fn kill_slot(slot: usize) {
                 #[cfg(lab_halt)]
                 MAIN_INJECT[slot].store(0, Ordering::Release);
             }
+            bad_link
         }
+    };
+    if bad_link {
+        note_bad_futex();
     }
     poke_others();
 }
@@ -2044,20 +2136,39 @@ fn unlink_futex(mine: usize) {
     unsafe {
         let mut prev = WAITER_NONE;
         let mut cur = FUTEX_HEAD;
-        while cur >= 0 {
-            let index = cur as usize;
+        let mut bad_link = false;
+        loop {
+            let index = match futex_step(cur) {
+                FutexStep::End => break,
+                FutexStep::Bad => {
+                    bad_link = true;
+                    if prev < 0 {
+                        FUTEX_HEAD = WAITER_NONE;
+                    }
+                    break;
+                }
+                FutexStep::Index(index) => index,
+            };
             let next = THREADS[index].futex_next;
+            let link = stored_link(next, &mut bad_link);
             if index == mine {
                 if prev < 0 {
-                    FUTEX_HEAD = next;
+                    FUTEX_HEAD = link;
                 } else {
-                    THREADS[prev as usize].futex_next = next;
+                    THREADS[prev as usize].futex_next = link;
                 }
                 THREADS[mine].futex_next = WAITER_NONE;
-                return;
+                break;
+            }
+            if bad_link {
+                THREADS[index].futex_next = WAITER_NONE;
+                break;
             }
             prev = cur;
-            cur = next;
+            cur = link;
+        }
+        if bad_link {
+            note_bad_futex();
         }
     }
 }
@@ -2590,60 +2701,110 @@ fn futex_wait(addr: u64, expected: u64) -> u64 {
     BLOCK
 }
 
+#[inline(never)]
 fn futex_wake(addr: u64, n: u64) -> u64 {
     let ctx = unsafe { &mut *crate::percpu::current() };
     if (addr & 3) != 0 || !crate::mmu::user_slice_ok(addr, 4) {
         ctx.x[0] = (-2i64) as u64;
         return RESUME;
     }
-    let mut woke = 0u64;
     let limit = if n == 0 { 1 } else { n };
     // Every task maps its data at the same virtual addresses. The waiter
     // list is process-wide, so a wake must stay inside the caller's task
     // or it steals a worker that is blocked on the other task's word.
     let caller = crate::percpu::slot() as u8;
-    let _guard = SCHED.lock();
-    unsafe {
-        let mut slot = 0;
-        while slot < TASK_SLOTS && woke < limit {
-            if slot == caller as usize
-                && MAIN_BLOCKED[slot].load(Ordering::Acquire)
-                && MAIN_FUTEX[slot] == addr
-            {
-                MAIN_FUTEX[slot] = 0;
-                (&mut *main_ctx(slot)).x[0] = 0;
-                MAIN_BLOCKED[slot].store(false, Ordering::Release);
-                woke += 1;
-                sev();
-            }
-            slot += 1;
-        }
-        let mut prev = WAITER_NONE;
-        let mut cur = FUTEX_HEAD;
-        while cur >= 0 && woke < limit {
-            let index = cur as usize;
-            let next = THREADS[index].futex_next;
-            if THREADS[index].futex_addr == addr
-                && THREADS[index].state == ST_BLOCKED
-                && THREADS[index].slot == caller
-            {
-                if prev < 0 {
-                    FUTEX_HEAD = next;
-                } else {
-                    THREADS[prev as usize].futex_next = next;
-                }
-                THREADS[index].futex_next = WAITER_NONE;
-                THREADS[index].task.ctx.x[0] = 0;
-                THREADS[index].state = ST_RUNNABLE;
-                queue_push(cur);
-                woke += 1;
-                sev();
-            } else {
-                prev = cur;
-            }
-            cur = next;
-        }
+    let (woke, bad) = {
+        let _guard = SCHED.lock();
+        unsafe { wake_waiters(addr, limit, caller) }
+    };
+    if bad {
+        note_bad_futex();
     }
     ctx.x[0] = woke;
     RESUME
+}
+
+/// Caller holds `SCHED`. A corrupt link stops the walk and is reported by
+/// the returned flag. Indexes are checked before they scale a `THREADS` slot.
+#[inline(never)]
+unsafe fn wake_waiters(addr: u64, limit: u64, caller: u8) -> (u64, bool) {
+    let mut woke = 0u64;
+    let mut bad = false;
+    let mut slot = 0;
+    while slot < TASK_SLOTS && woke < limit {
+        if slot == caller as usize
+            && MAIN_BLOCKED[slot].load(Ordering::Acquire)
+            && MAIN_FUTEX[slot] == addr
+        {
+            MAIN_FUTEX[slot] = 0;
+            (&mut *main_ctx(slot)).x[0] = 0;
+            MAIN_BLOCKED[slot].store(false, Ordering::Release);
+            woke += 1;
+            sev();
+        }
+        slot += 1;
+    }
+    let mut prev = WAITER_NONE;
+    let mut cur = FUTEX_HEAD;
+    while woke < limit {
+        let index = match futex_step(cur) {
+            FutexStep::End => break,
+            FutexStep::Bad => {
+                bad = true;
+                if prev < 0 {
+                    FUTEX_HEAD = WAITER_NONE;
+                }
+                break;
+            }
+            FutexStep::Index(index) => index,
+        };
+        let next = THREADS[index].futex_next;
+        let link = stored_link(next, &mut bad);
+        if THREADS[index].futex_addr == addr
+            && THREADS[index].state == ST_BLOCKED
+            && THREADS[index].slot == caller
+        {
+            if prev < 0 {
+                FUTEX_HEAD = link;
+            } else {
+                THREADS[prev as usize].futex_next = link;
+            }
+            THREADS[index].futex_next = WAITER_NONE;
+            THREADS[index].task.ctx.x[0] = 0;
+            THREADS[index].state = ST_RUNNABLE;
+            queue_push(index as i16);
+            woke += 1;
+            sev();
+        } else if bad {
+            THREADS[index].futex_next = WAITER_NONE;
+        } else {
+            prev = cur;
+        }
+        if bad {
+            break;
+        }
+        cur = link;
+    }
+    (woke, bad)
+}
+
+fn stored_link(next: i16, bad: &mut bool) -> i16 {
+    match futex_step(next) {
+        FutexStep::Index(index) => index as i16,
+        FutexStep::End => WAITER_NONE,
+        FutexStep::Bad => {
+            *bad = true;
+            WAITER_NONE
+        }
+    }
+}
+
+fn note_bad_futex() {
+    static ONCE: AtomicBool = AtomicBool::new(false);
+    if ONCE.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    // `try_queue_fault` does not wait, so this is safe if `SCHED` is held.
+    crate::logger::direct_fault("futex wake: bad index");
+    let _ = crate::logger::try_queue_fault("futex wake: bad index");
 }

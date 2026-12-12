@@ -27,8 +27,10 @@
 //! it acknowledges the GIC and the virtio-mmio status register and stores
 //! an atomic. The timer IRQ takes none of these.
 //!
-//! The UART takes no locks. A panic or a CPU fault does not wait on a
-//! lock: it tries the log queue and skips the queue when that lock is held.
+//! The UART line in `console` is not one of these locks. It masks IRQ for
+//! one line and gives up if another core still holds it, so a panic does
+//! not wait forever. A panic still tries the log queue and skips that queue
+//! when `LOGQ` is held.
 //!
 //! The supervisor lock is not in this list. It is taken alone and dropped
 //! before any lock above, including `SCHED` and `LOGQ`.
