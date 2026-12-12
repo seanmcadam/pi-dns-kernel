@@ -1,52 +1,10 @@
 //! Pi 4 HDMI text console.
 //!
-//! Every byte `console::write_str` sends to the PL011 is also drawn here,
-//! once the framebuffer is up. Bytes from before that are kept in a fixed
-//! buffer and replayed. The painter does not allocate, and it does not take
-//! the scheduler, file, config, filesystem, or log locks. If this core
-//! already holds the console, or another core does, the extra copy is
-//! skipped. The UART write has already happened.
-//!
 //! The mailbox buffer is 64-byte aligned in `.dma.mbox`, which the linker
 //! places ahead of every other DMA object. The coarse map is write-back,
 //! so the whole buffer is cleaned before the call and invalidated after
 //! it. A clean after the reply would write a dirty neighbor back over
 //! the GPU's answer, which is why the buffer does not share a line.
-//! The GPU bus address is the physical address with `0xC0000000` set. A
-//! refused call is tried once more with the raw physical address. A
-//! returned address whose top bits are a Pi 4 alias becomes an ARM
-//! address with `bus & 0x3FFFFFFF`. The reply is read twice and both
-//! copies are logged. A mismatch does not discard a reply: the copy a
-//! single read would have kept is the one that is used. GET is accepted
-//! the way the picture-producing path accepted it, on the response code
-//! and a width and height in range. If that GET is unusable, the same
-//! attempt runs the older exchange (message bytes only, one deciding
-//! read) and then keep or same-size SET_PHYS. Pixels are stored through
-//! the coarse map and the cache is cleaned, then the strict map moves
-//! them to a non-cacheable window. A mailbox that never answers gives up
-//! on a counter timeout and a spin budget and leaves the firmware
-//! scanout alone.
-//!
-//! QEMU raspi4b emulates the property channel and the framebuffer.
-//!
-//! A cold boot only reads. Hot-plug, PHY, pixel valve, HVS, HSM, PM, and
-//! DVP are sampled even when `CM_HSMCTL` bit 4 is clear: on a live
-//! 1824x984 picture that bit was clear and skipping the reads left the
-//! port and valve words at zero. A size the firmware already published
-//! is kept. A missed size query is retried and then given up. It does
-//! not blank, program a mode, or reset the PHY, DVP, or a power domain.
-//!
-//! A soft reboot reads the same registers into `HDMISHUT.TXT`. It runs
-//! clean HDMI shutdown (blank, release, clock-stop, PHY power-down) unless
-//! `display.hdmi_reset` is 1 and a port was detected. That path skips the
-//! clean shutdown and runs `boot_recover`, blank, release, and domain tags.
-//! Then it sends `NOTIFY_REBOOT` (`0x00030048`, no payload) and arms the
-//! watchdog the way Linux does.
-//! Halt and panic do not reboot. None of this runs on virt or Pi 5.
-//!
-//! The firmware message log is copied here, before the allocator, through
-//! its high alias. `/vclog` serves the rendered text. `VCLOG.TXT` is that
-//! text. `VCLOGPRE.TXT` is a second read just before the watchdog.
 
 use core::ptr::{addr_of, addr_of_mut};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
@@ -1753,7 +1711,7 @@ fn finish_deferred_warm(done: crate::hdmi_hw::WarmHpdDone) {
     crate::hdmi_hw::announce_warm_debug();
 }
 
-/// Firmware re-probe after stable hot-plug, or the 0.2.24 legacy path
+/// Firmware re-probe after stable hot-plug, or the legacy path
 /// when hot-plug never stayed high. A failed allocate does not pulse the
 /// PHY: the size query below is the cold-boot read.
 fn finish_fw_reprobe(done: crate::hdmi_hw::WarmHpdDone) {

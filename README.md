@@ -169,54 +169,7 @@ Errors: `-1` unknown number, `-2` bad pointer, `-3` bad fd, `-4` bad argument, `
 
 ## Architecture
 
-```
-┌─────────────────────────────────────┐
-│         Application Layer            │
-│  ┌──────────────┐  ┌──────────────┐ │
-│  │  DNS Server  │  │  HTTP Server │ │
-│  │   (Port 53)  │  │   (Port 80)  │ │
-│  └──────────────┘  └──────────────┘ │
-└─────────────────────────────────────┘
-┌─────────────────────────────────────┐
-│         Protocol Layer               │
-│  ┌──────────────┐  ┌──────────────┐ │
-│  │ DNS Protocol │  │ HTTP Protocol│ │
-│  │    Parser    │  │    Parser    │ │
-│  └──────────────┘  └──────────────┘ │
-│  ┌──────────────┐  ┌──────────────┐ │
-│  │  DNS Cache   │  │    Config    │ │
-│  └──────────────┘  └──────────────┘ │
-└─────────────────────────────────────┘
-┌─────────────────────────────────────┐
-│         Network Layer                │
-│  ┌──────────────────────────────────┐│
-│  │      smoltcp TCP/IP Stack       ││
-│  │   (IPv4, TCP/UDP, DHCP)         ││
-│  └──────────────────────────────────┘│
-│  ┌──────────────┐  ┌──────────────┐ │
-│  │GENET Driver  │  │QEMU VirtIO   │ │
-│  │  (Pi 4 HW)   │  │   (Test)     │ │
-│  └──────────────┘  └──────────────┘ │
-└─────────────────────────────────────┘
-┌─────────────────────────────────────┐
-│         System Layer                 │
-│  ┌──────────────┐  ┌──────────────┐ │
-│  │   SD Card    │  │    Timer     │ │
-│  │  (EMMC2)     │  │              │ │
-│  └──────────────┘  └──────────────┘ │
-│  ┌──────────────┐  ┌──────────────┐ │
-│  │     UART     │  │  Interrupts  │ │
-│  │  (Serial)    │  │   (GIC-400)  │ │
-│  └──────────────┘  └──────────────┘ │
-│  ┌──────────────────────────────────┐│
-│  │      Memory Allocator            ││
-│  └──────────────────────────────────┘│
-└─────────────────────────────────────┘
-┌─────────────────────────────────────┐
-│         Boot Layer                   │
-│    Assembly boot → Rust kernel_main  │
-└─────────────────────────────────────┘
-```
+See [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Building
 
@@ -332,9 +285,9 @@ Pass test numbers or a group name to run the tests that cover a change. The chos
 ./scripts/test-integration.sh --list
 ```
 
-`--list` prints every number, the group names, and which tests share a guest. The numbers are 1–31 and 52–74. A range stays inside one of those spans.
+`--list` prints every number, the group names, and which tests share a guest. The numbers are 1–31 and 52–76. A range stays inside one of those spans.
 
-The early tests share the first QEMU guest (no disk, serial log `qemu/boot-output.txt`): 1, 2, 3, 4, 5, 6, 7, 8, 15, 17, 18, 19, 22, 23, 24, 25, 52, 55, 56, 58, 59, 62, and 65. Selecting any of them still boots that guest. The tests on it that were not named are skipped. Test 19 reads the boot log after the guest stops. Tests 24 and 25 are one check and run together. Test 18 reads the log line left by test 2, so select 2 as well. The `dns` group includes both.
+The early tests share the first QEMU guest (no disk, serial log `qemu/boot-output.txt`): 1, 2, 3, 4, 5, 6, 7, 8, 15, 17, 18, 19, 22, 23, 24, 25, 52, 55, 56, 58, 59, 62, 65, 75, and 76. Selecting any of them still boots that guest. The tests on it that were not named are skipped. Test 19 reads the boot log after the guest stops. Tests 24 and 25 are one check and run together. Test 18 reads the log line left by test 2, so select 2 as well. The `dns` group includes both.
 
 Tests 30, 53, and 54 share the JSON-disk guest. Test 30's second boot, which checks that log settings survived a reboot, runs only when test 30 itself is selected. Tests 16 and 21 share the EL0 guest. Test 21 reads that guest's serial log. Every other numbered test boots its own QEMU, or only builds, and that QEMU stays down when the test is not selected.
 
@@ -493,34 +446,6 @@ upstream=10.0.2.3
 ```
 
 `10.0.2.3` is QEMU's user-net DNS proxy. Build with `--features dhcp-default` to request a lease first and fall back to `10.0.2.15/24` after three seconds. Config files are JSON, schema version 1. `CONFIG.JSN` holds the network, DNS, HTTP, and display settings. `display.vnc` and `display.hdmi` are 0 or 1 and default to 0, so a missing monitor does not start a display process. `display.vnc_port` is 1..=65535 and defaults to 5900. `display.vnc_password` is 0..=8 printable bytes; empty means RFB security type None. The HTTP form at `/display` stores the object and the supervisor starts or stops the VNC process on the next poll. The home page shows one VNC button, Start or Stop, from the live process rather than from the saved flag, and posts that change to `/vnc`. Shutdown and Reboot on the same page post to `/power` and do nothing unless the confirm field matches. They stop or reset the guest only. HDMI is built only into the Pi 4 and Pi 5 images. QEMU virt has no HDMI process; a saved `hdmi` value of 1 stays in the file and the page reports the process unavailable. `scripts/run-qemu.sh` and `scripts/test-integration.sh` forward host port 15900 (`VNC_HOST_PORT`) to guest port 5900. DNS `cache_size` is 1..=1024 (default 1024) and `cache_reap_interval_secs` is 1..=3600 (default 5). The cache reserves that many fixed slots at dns-el0 start; a size change needs that task to restart, and the reap interval is read on each pass. If `CONFIG.JSN` is missing and `CONFIG.TXT` is still the old `key=value` file, that file is read once and written out as `CONFIG.JSN`. `LOG.JSN` holds `max_bytes` (4096..=65536) and `archives` (0..=16). `max_bytes * (archives + 1)` must be at most 1048576 bytes, which fits the 8 MiB raspi4b card and the 64 MiB virt disk. A missing or unreadable `LOG.JSN` is replaced with `{"version":1,"max_bytes":4096,"archives":3}`. When `LOG.TXT` reaches `max_bytes` it is renamed to `LOG1.TXT` and older archives shift up; the oldest past `archives` is deleted. `archives` of 0 truncates `LOG.TXT` instead. Authenticated `GET /log-config` edits the log fields. `GET /dns-config` edits `cache_size` and `cache_reap_interval_secs` and shows their bounds. `/debug` includes `cache slots= used= free= hits= misses= evictions= reaped= bytes=`. The pool is a hash table with index chains. A full free list evicts the least recently used live entry. The reaper returns expired slots to the free list. A reply bigger than 512 bytes, or a name longer than 255 bytes, is not stored. 1024 slots reserve 823296 bytes. `GET /config/file/config` and `GET /config/file/log` download the files. `POST` of either path replaces the file only after the JSON parses, every required field is present, types and bounds match, and no key is unknown. A bad upload is HTTP 400 with the field error and does not change the file. Writes go to a temp name and then the directory entry is renamed, so a power loss keeps the previous file. Log settings apply on the next append; the log task also re-reads `LOG.JSN` when it starts. The dashboard at `/` adds and removes records; `DELETE /records` with `name=` removes one.
-
-## Project Structure
-
-```
-.
-├── kernel/
-│   ├── src/
-│   │   ├── main.rs             # Entry point
-│   │   ├── boot.s              # Assembly boot, shared by every board
-│   │   ├── board/
-│   │   │   ├── mod.rs          # The only place a board feature is selected
-│   │   │   ├── virt/           # PSCI, virtio-net, virtio-blk, link.ld
-│   │   │   ├── pi4/            # Spin table, GENET, EMMC, PL011, link.ld
-│   │   │   └── pi5/            # PSCI SMC, SDHCI, UART, RP1 stub, link.ld
-│   │   ├── net/                # smoltcp owner, sockets, DHCP
-│   │   ├── dns/                # kernel DNS counters
-│   │   └── fs/                 # FAT32 on the board block device
-│   └── build.rs                # Copies the board link script and builds the EL0 programs
-├── dns-el0/                    # DNS service
-├── http-el0/                   # HTTP service
-├── dns-protocol/               # DNS packet parser (with std tests)
-├── http-server/                # HTTP handler (with std tests)
-├── dns-cache/                  # DNS cache (with std tests)
-├── config/                     # Config parser (with std tests)
-├── boot/                       # virt kernel8.img, boot/pi4/, and boot/pi5/
-└── scripts/                    # build.sh virt|pi4|pi5, build-pi4.sh, build-pi5.sh, tests
-
-```
 
 ## License
 
