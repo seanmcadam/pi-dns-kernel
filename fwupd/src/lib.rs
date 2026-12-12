@@ -160,41 +160,6 @@ fn compress(h: &mut [u32; 8], block: &[u8; 64]) {
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
-pub fn hex_encode(src: &[u8], out: &mut [u8]) -> Option<usize> {
-    if out.len() < src.len().saturating_mul(2) {
-        return None;
-    }
-    for (i, byte) in src.iter().enumerate() {
-        out[i * 2] = HEX[(byte >> 4) as usize];
-        out[i * 2 + 1] = HEX[(byte & 0xf) as usize];
-    }
-    Some(src.len() * 2)
-}
-
-pub fn hex_decode(text: &[u8], out: &mut [u8]) -> Option<usize> {
-    if !text.len().is_multiple_of(2) || text.len() / 2 > out.len() {
-        return None;
-    }
-    let n = text.len() / 2;
-    let mut i = 0;
-    while i < n {
-        let hi = hex_val(text[i * 2])?;
-        let lo = hex_val(text[i * 2 + 1])?;
-        out[i] = (hi << 4) | lo;
-        i += 1;
-    }
-    Some(n)
-}
-
-fn hex_val(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
 /// Bytes of a file, plus the first 64, which is enough for the image check.
 #[derive(Clone, Copy)]
 pub struct Digest {
@@ -1319,7 +1284,7 @@ mod tests {
 
     fn sha(hexed: &str) -> [u8; 32] {
         let mut out = [0u8; 32];
-        assert_eq!(hex_decode(hexed.as_bytes(), &mut out), Some(32));
+        assert_eq!(minfmt::hex_decode(hexed.as_bytes(), &mut out), Some(32));
         out
     }
 
