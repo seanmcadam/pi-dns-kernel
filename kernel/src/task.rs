@@ -688,9 +688,10 @@ fn sys_log(ptr: u64, len: u64) -> u64 {
     // the line ending, so one of those at the end would print a blank line.
     // A newline earlier in the text is left alone.
     let shown = crate::log_text::trim_log_ending(raw);
-    put("user: ");
-    put(core::str::from_utf8(shown).unwrap_or("?"));
-    put("\r\n");
+    let text = core::str::from_utf8(shown).unwrap_or("?");
+    // One critical section. Three separate writes let the NIC owner print
+    // into the middle of `user: tail pointer -2`.
+    crate::console::write_parts(&["user: ", text, "\r\n"]);
     let text = core::str::from_utf8(raw).unwrap_or("");
     unsafe {
         if SCENARIO == 0 && text == "hello from el0" {
