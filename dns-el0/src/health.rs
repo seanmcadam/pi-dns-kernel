@@ -171,20 +171,6 @@ impl Health {
         None
     }
 
-    pub fn mark_down_ip(&mut self, ip: [u8; 4], now_ms: u64) -> Transition {
-        let mut i = 0;
-        while i < self.len {
-            if self.ip[i] == ip {
-                return self.mark_down(i, now_ms);
-            }
-            i += 1;
-        }
-        Transition {
-            changed: false,
-            log: false,
-        }
-    }
-
     /// Real upstream indices, in order. The full list when none are up.
     pub fn rotation(&self) -> Rotation {
         let mut idx = [0usize; MAX];
@@ -197,8 +183,7 @@ impl Health {
             }
             i += 1;
         }
-        let all_down = n == 0 && self.len > 0;
-        if all_down {
+        if n == 0 && self.len > 0 {
             i = 0;
             while i < self.len {
                 idx[i] = i;
@@ -206,11 +191,7 @@ impl Health {
             }
             n = self.len;
         }
-        Rotation {
-            idx,
-            len: n,
-            all_down,
-        }
+        Rotation { idx, len: n }
     }
 
     /// `count, ip0, up0, ...` with `up` as 0 or 1. Used by `/status`.
@@ -252,7 +233,6 @@ impl Health {
 pub struct Rotation {
     idx: [usize; MAX],
     pub len: usize,
-    pub all_down: bool,
 }
 
 impl Rotation {
@@ -486,10 +466,9 @@ mod tests {
         let ips = [[8, 8, 8, 8], [1, 1, 1, 1]];
         let mut health = Health::new(0);
         health.sync(&ips);
-        assert!(health.mark_down_ip([8, 8, 8, 8], 0).changed);
-        assert!(health.mark_down_ip([1, 1, 1, 1], 0).changed);
+        assert!(health.mark_down(0, 0).changed);
+        assert!(health.mark_down(1, 0).changed);
         let rot = health.rotation();
-        assert!(rot.all_down);
         assert_eq!(rot.indices(), &[0, 1]);
         let mut walk = start_walk(&health, &ips, 1).unwrap();
         assert_eq!(walk.current_ip(), Some([1, 1, 1, 1]));
@@ -505,7 +484,7 @@ mod tests {
     fn sync_keeps_a_down_server_when_the_list_is_reordered() {
         let mut health = Health::new(0);
         health.sync(&[[1, 1, 1, 1], [2, 2, 2, 2]]);
-        assert!(health.mark_down_ip([2, 2, 2, 2], 0).log);
+        assert!(health.mark_down(1, 0).log);
         health.sync(&[[2, 2, 2, 2], [1, 1, 1, 1], [3, 3, 3, 3]]);
         assert!(!health.is_up(0));
         assert!(health.is_up(1));
@@ -560,6 +539,5 @@ mod tests {
         let health = Health::new(0);
         assert!(start_walk(&health, &[], 0).is_none());
         assert!(health.rotation().indices().is_empty());
-        assert!(!health.rotation().all_down);
     }
 }

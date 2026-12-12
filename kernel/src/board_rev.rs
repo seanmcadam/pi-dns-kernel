@@ -19,7 +19,6 @@ pub struct Identity {
     pub model: &'static str,
     pub family: Family,
     pub revision: u32,
-    pub memory_mb: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,7 +44,6 @@ pub fn decode_revision(word: u32) -> Option<Identity> {
         return None;
     }
     let kind = (word >> 4) & 0xff;
-    let memory = (word >> 20) & 0x7;
     let (model, family) = match kind {
         0x11 => ("pi4b", Family::Pi4),
         0x13 => ("pi400", Family::Pi4),
@@ -57,7 +55,6 @@ pub fn decode_revision(word: u32) -> Option<Identity> {
         model,
         family,
         revision: word,
-        memory_mb: memory_mb(memory),
     })
 }
 
@@ -76,7 +73,6 @@ pub fn decode_compatible(blob: &[u8]) -> Option<Identity> {
                 model,
                 family: *family,
                 revision: 0,
-                memory_mb: 0,
             });
         }
     }
@@ -126,19 +122,6 @@ pub fn choose(
     }
 }
 
-fn memory_mb(code: u32) -> u32 {
-    match code {
-        0 => 256,
-        1 => 512,
-        2 => 1024,
-        3 => 2048,
-        4 => 4096,
-        5 => 8192,
-        6 => 16384,
-        _ => 0,
-    }
-}
-
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() || hay.len() < needle.len() {
         return false;
@@ -162,14 +145,12 @@ mod tests {
         let pi4 = decode_revision(0xc03112).unwrap();
         assert_eq!(pi4.model, "pi4b");
         assert_eq!(pi4.family, Family::Pi4);
-        assert_eq!(pi4.memory_mb, 4096);
         let pi400 = decode_revision(0xa00130).unwrap();
         assert_eq!(pi400.model, "pi400");
         assert_eq!(pi400.family, Family::Pi4);
         let pi5 = decode_revision(0xc00170).unwrap();
         assert_eq!(pi5.model, "pi5");
         assert_eq!(pi5.family, Family::Pi5);
-        assert_eq!(pi5.memory_mb, 4096);
         assert!(decode_revision(0).is_none());
         assert!(decode_revision(0x0010).is_none());
     }

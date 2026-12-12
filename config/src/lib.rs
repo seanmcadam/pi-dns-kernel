@@ -1296,19 +1296,6 @@ fn write_string(buf: &mut DocBuf, text: &str) {
     buf.push_str("\"");
 }
 
-/// Validate a main config and pretty-print it with the same rules as an upload.
-/// Unknown keys are rejected. The saved text is pretty when it fits in 4096.
-pub fn accept_main(text: &str) -> Result<String, Error> {
-    if text.len() > UPLOAD_MAX {
-        return Err(Error::new("$", "upload exceeds 4096 bytes"));
-    }
-    let value = parse(text)?;
-    check(&value, main_fields())?;
-    check_ntp(&value)?;
-    check_block(&value)?;
-    format_document(&value)
-}
-
 /// `http://` or `https://`, a host or IPv4, an optional port, and an optional
 /// path. Userinfo (`@`) and whitespace are rejected.
 pub fn check_block_url(text: &str) -> bool {
@@ -1946,25 +1933,6 @@ pub fn parse_ntp_server(text: &str) -> Option<NtpHost> {
     })
 }
 
-pub fn check_ntp(value: &Value) -> Result<(), Error> {
-    let Some(ntp) = value.get("ntp") else {
-        return Ok(());
-    };
-    let Some(items) = ntp.get("servers").and_then(Value::as_array) else {
-        return Ok(());
-    };
-    for (index, item) in items.iter().enumerate() {
-        let text = item.as_str().unwrap_or("");
-        if parse_ntp_server(text).is_none() {
-            return Err(Error::new(
-                &alloc::format!("ntp.servers[{index}]"),
-                "expected host or ipv4",
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn host_ok(host: &str) -> bool {
     if host.is_empty() || host.len() > 253 || host.starts_with('.') || host.ends_with('.') {
         return false;
@@ -2305,14 +2273,19 @@ mod tests {
 
     #[test]
     fn form_save_rejects_unknown_keys_and_checks_csrf() {
-        let saved = accept_main(&sample_config("")).unwrap();
+        let value = parse(&sample_config("")).unwrap();
+        check(&value, main_fields()).unwrap();
+        let saved = format_document(&value).unwrap();
         assert!(saved.starts_with("{\n"));
         let mut extra = parse(&sample_config("")).unwrap();
         if let Value::Object(items) = &mut extra {
             items.push((String::from("extra"), Value::Number(1)));
         }
         let text = format_document(&extra).unwrap();
-        assert!(accept_main(&text).unwrap_err().message.contains("unknown"));
+        assert!(check(&parse(&text).unwrap(), main_fields())
+            .unwrap_err()
+            .message
+            .contains("unknown"));
         let json = decode_form_value("%7B%22version%22%3A1%7D").unwrap();
         assert_eq!(json, r#"{"version":1}"#);
         let body = "csrf=abcdef&reboot=1&json=%7B%7D";
@@ -2390,7 +2363,18 @@ mod tests {
             ));
         }
         let text = format_document(&doc).unwrap();
-        assert!(accept_main(&text).unwrap_err().message.contains("host"));
+        let bad_ntp = parse(&text).unwrap();
+        check(&bad_ntp, main_fields()).unwrap();
+        assert!(parse_ntp_server(
+            bad_ntp
+                .get("ntp")
+                .and_then(|ntp| ntp.get("servers"))
+                .and_then(Value::as_array)
+                .unwrap()[0]
+                .as_str()
+                .unwrap()
+        )
+        .is_none());
         let mut ok = parse(&sample_config("")).unwrap();
         if let Value::Object(items) = &mut ok {
             items.push((
@@ -2408,8 +2392,12 @@ mod tests {
                 ]),
             ));
         }
-        assert!(accept_main(&format_document(&ok).unwrap()).is_ok());
-        assert!(accept_main(&sample_config("")).is_ok());
+        check(
+            &parse(&format_document(&ok).unwrap()).unwrap(),
+            main_fields(),
+        )
+        .unwrap();
+        check(&parse(&sample_config("")).unwrap(), main_fields()).unwrap();
     }
 
     #[test]
@@ -2437,7 +2425,9 @@ mod tests {
                 ]),
             ));
         }
-        assert!(accept_main(&format_document(&doc).unwrap()).is_ok());
+        let good = parse(&format_document(&doc).unwrap()).unwrap();
+        check(&good, main_fields()).unwrap();
+        check_block(&good).unwrap();
         let mut bad = parse(&sample_config("")).unwrap();
         if let Value::Object(items) = &mut bad {
             items.push((
@@ -2455,10 +2445,9 @@ mod tests {
                 ]),
             ));
         }
-        assert!(accept_main(&format_document(&bad).unwrap())
-            .unwrap_err()
-            .message
-            .contains("url"));
+        let bad_value = parse(&format_document(&bad).unwrap()).unwrap();
+        check(&bad_value, main_fields()).unwrap();
+        assert!(check_block(&bad_value).unwrap_err().message.contains("url"));
         let mut nine = parse(&sample_config("")).unwrap();
         if let Value::Object(items) = &mut nine {
             let urls = (0..9)
@@ -2474,7 +2463,11 @@ mod tests {
                 ]),
             ));
         }
-        assert!(accept_main(&format_document(&nine).unwrap()).is_err());
+        assert!(check(
+            &parse(&format_document(&nine).unwrap()).unwrap(),
+            main_fields()
+        )
+        .is_err());
     }
 
     fn sample_config(probe: &str) -> String {
@@ -2746,7 +2739,9 @@ mod tests {
         let migrated = migrate_block_section(&main).unwrap().unwrap();
         assert_eq!(main, snapshot);
         let legacy = format_document(&main).unwrap();
-        assert!(accept_main(&legacy).is_ok());
+        let legacy_value = parse(&legacy).unwrap();
+        check(&legacy_value, main_fields()).unwrap();
+        check_block(&legacy_value).unwrap();
         assert!(legacy.contains("\"urls\""));
         assert!(!legacy.contains("\"lists\""));
         assert!(migrated.starts_with("{\n"));
