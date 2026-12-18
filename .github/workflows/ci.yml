@@ -53,18 +53,6 @@ jobs:
         RUSTFLAGS="-D warnings" cargo check --release --target aarch64-unknown-none -p pi4-dns-kernel --no-default-features --features board-pi4,dhcp-default
         RUSTFLAGS="-D warnings" cargo check --release --target aarch64-unknown-none -p pi4-dns-kernel --no-default-features --features board-pi5
 
-    - name: Build kernel
-      run: |
-        # Unset RUSTFLAGS to avoid overriding .cargo/config.toml linker script flags
-        unset RUSTFLAGS
-        ./scripts/build.sh
-    
-    - name: Upload kernel artifact
-      uses: actions/upload-artifact@v4
-      with:
-        name: kernel8.img
-        path: boot/kernel8.img
-
   test-integration:
     runs-on: ubuntu-latest
     needs: build-kernel
@@ -94,4 +82,4 @@ jobs:
       uses: actions/upload-artifact@v4
       with:
         name: test-results
-        path: qemu/
+        path: qemu/*.txt
