@@ -16,9 +16,9 @@ mod timestamp;
 
 pub use self::attributes::Attributes;
 pub use self::cluster::ClusterId;
-pub use self::directory::{DirEntry, Directory, RawDirectory};
+pub use self::directory::{DirEntry, RawDirectory};
 pub use self::filename::{FilenameError, ShortFileName, ToShortFileName};
-pub use self::files::{File, FileError, Mode, RawFile};
+pub use self::files::{FileError, Mode, RawFile};
 pub use self::search_id::{SearchId, SearchIdGenerator};
 pub use self::timestamp::{TimeSource, Timestamp};
 
