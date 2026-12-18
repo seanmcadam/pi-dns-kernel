@@ -62,8 +62,8 @@ pub use crate::fat::FatVolume;
 
 #[doc(inline)]
 pub use crate::filesystem::{
-    Attributes, ClusterId, DirEntry, Directory, File, FilenameError, Mode, RawDirectory, RawFile,
-    ShortFileName, TimeSource, Timestamp, MAX_FILE_SIZE,
+    Attributes, ClusterId, DirEntry, FilenameError, Mode, RawDirectory, RawFile, ShortFileName,
+    TimeSource, Timestamp, MAX_FILE_SIZE,
 };
 
 use filesystem::DirectoryInfo;
@@ -188,123 +188,6 @@ where
 #[cfg_attr(feature = "defmt-log", derive(defmt::Format))]
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct RawVolume(SearchId);
-
-impl RawVolume {
-    /// Convert a raw volume into a droppable [`Volume`]
-    pub fn to_volume<
-        D,
-        T,
-        const MAX_DIRS: usize,
-        const MAX_FILES: usize,
-        const MAX_VOLUMES: usize,
-    >(
-        self,
-        volume_mgr: &mut VolumeManager<D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
-    ) -> Volume<D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>
-    where
-        D: crate::BlockDevice,
-        T: crate::TimeSource,
-    {
-        Volume::new(self, volume_mgr)
-    }
-}
-
-/// An open volume on disk, which closes on drop.
-///
-/// In contrast to a `RawVolume`, a `Volume` holds a mutable reference to its
-/// parent `VolumeManager`, which restricts which operations you can perform.
-///
-/// If you drop a value of this type, it closes the volume automatically, but
-/// any error that may occur will be ignored. To handle potential errors, use
-/// the [`Volume::close`] method.
-pub struct Volume<'a, D, T, const MAX_DIRS: usize, const MAX_FILES: usize, const MAX_VOLUMES: usize>
-where
-    D: crate::BlockDevice,
-    T: crate::TimeSource,
-{
-    raw_volume: RawVolume,
-    volume_mgr: &'a mut VolumeManager<D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
-}
-
-impl<'a, D, T, const MAX_DIRS: usize, const MAX_FILES: usize, const MAX_VOLUMES: usize>
-    Volume<'a, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>
-where
-    D: crate::BlockDevice,
-    T: crate::TimeSource,
-{
-    /// Create a new `Volume` from a `RawVolume`
-    pub fn new(
-        raw_volume: RawVolume,
-        volume_mgr: &'a mut VolumeManager<D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
-    ) -> Volume<'a, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES> {
-        Volume {
-            raw_volume,
-            volume_mgr,
-        }
-    }
-
-    /// Open the volume's root directory.
-    ///
-    /// You can then read the directory entries with `iterate_dir`, or you can
-    /// use `open_file_in_dir`.
-    pub fn open_root_dir(
-        &mut self,
-    ) -> Result<crate::Directory<D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>, Error<D::Error>> {
-        let d = self.volume_mgr.open_root_dir(self.raw_volume)?;
-        Ok(d.to_directory(self.volume_mgr))
-    }
-
-    /// Convert back to a raw volume
-    pub fn to_raw_volume(self) -> RawVolume {
-        let v = self.raw_volume;
-        core::mem::forget(self);
-        v
-    }
-
-    /// Consume the `Volume` handle and close it. The behavior of this is similar
-    /// to using [`core::mem::drop`] or letting the `Volume` go out of scope,
-    /// except this lets the user handle any errors that may occur in the process,
-    /// whereas when using drop, any errors will be discarded silently.
-    pub fn close(self) -> Result<(), Error<D::Error>> {
-        let result = self.volume_mgr.close_volume(self.raw_volume);
-        core::mem::forget(self);
-        result
-    }
-}
-
-impl<'a, D, T, const MAX_DIRS: usize, const MAX_FILES: usize, const MAX_VOLUMES: usize> Drop
-    for Volume<'a, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>
-where
-    D: crate::BlockDevice,
-    T: crate::TimeSource,
-{
-    fn drop(&mut self) {
-        _ = self.volume_mgr.close_volume(self.raw_volume)
-    }
-}
-
-impl<'a, D, T, const MAX_DIRS: usize, const MAX_FILES: usize, const MAX_VOLUMES: usize>
-    core::fmt::Debug for Volume<'a, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>
-where
-    D: crate::BlockDevice,
-    T: crate::TimeSource,
-{
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "Volume({})", self.raw_volume.0 .0)
-    }
-}
-
-#[cfg(feature = "defmt-log")]
-impl<'a, D, T, const MAX_DIRS: usize, const MAX_FILES: usize, const MAX_VOLUMES: usize>
-    defmt::Format for Volume<'a, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>
-where
-    D: crate::BlockDevice,
-    T: crate::TimeSource,
-{
-    fn format(&self, fmt: defmt::Formatter) {
-        defmt::write!(fmt, "Volume({})", self.raw_volume.0 .0)
-    }
-}
 
 /// Internal information about a Volume
 #[cfg_attr(feature = "defmt-log", derive(defmt::Format))]
