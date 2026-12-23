@@ -8,6 +8,8 @@ cd "$(dirname "$0")/.."
 # `./scripts/build.sh pi5` builds the Pi 5 image.
 # `PI_DNS_LAB=1` compiles the fault, service-crash, and spin HTTP routes
 # for tests. Those routes are absent unless that variable is `1`.
+# `--features first-boot-setup` turns on first-boot admin password setup.
+# The default development build leaves that feature off.
 BOARD=virt
 if [ "${1:-}" = "virt" ] || [ "${1:-}" = "pi4" ] || [ "${1:-}" = "pi5" ]; then
     BOARD="$1"

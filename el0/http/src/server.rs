@@ -35,6 +35,8 @@ use crate::syscall::{
 };
 #[cfg(lab_halt)]
 use crate::syscall::{DEBUG_CRASH, DEBUG_SPIN, FAULT_GUARD, FAULT_TEXT};
+#[cfg(first_boot_setup)]
+use crate::syscall::SETUP;
 
 pub fn run() -> ! {
     let listen = sys(TCP_LISTEN, 80, 0, 0, 0, 0, 0);
@@ -137,6 +139,11 @@ fn serve(conn: i64) {
         send_response(conn, &HttpResponse::new(400, "Bad Request"));
         return;
     };
+    #[cfg(first_boot_setup)]
+    if setup_active() {
+        serve_first_boot(conn, request, &buf, header_len);
+        return;
+    }
     if !check_auth(&request) {
         pause_failed_login();
         send_response(conn, &HttpResponse::unauthorized());
@@ -259,11 +266,166 @@ fn oversize_response(path: &str) -> HttpResponse {
     response
 }
 
+#[cfg(first_boot_setup)]
+fn setup_active() -> bool {
+    sys(SETUP, 0, 0, 0, 0, 0, 0) == 1
+}
+
+#[cfg(first_boot_setup)]
+fn serve_first_boot(conn: i64, mut request: HttpRequest, buf: &[u8], header_len: usize) {
+    let (path, query) = http_server::split_target(&request.path);
+    let wants_html = http_server::wants_html(query, request.get_header("Accept"));
+    match config::first_boot::route(true, path, wants_html) {
+        config::first_boot::Route::Setup => {
+            let body = match read_body(conn, &request, buf, header_len, path) {
+                Ok(body) => body,
+                Err(response) => {
+                    send_response(conn, &response);
+                    return;
+                }
+            };
+            request.body = body;
+            send_response(conn, &handle_setup(&request));
+        }
+        config::first_boot::Route::RedirectSetup => {
+            let mut response = HttpResponse::new(303, "See Other");
+            response.add_header("Location", "/setup");
+            response.set_body(b"first-boot setup required");
+            send_response(conn, &response);
+        }
+        _ => {
+            let mut response = HttpResponse::new(503, "Service Unavailable");
+            response.set_body(b"first-boot setup required");
+            send_response(conn, &response);
+        }
+    }
+}
+
+#[cfg(first_boot_setup)]
+fn read_body(
+    conn: i64,
+    request: &HttpRequest,
+    buf: &[u8],
+    header_len: usize,
+    path: &str,
+) -> Result<Vec<u8>, HttpResponse> {
+    let max = body_max(request, path);
+    let already = buf.len().saturating_sub(header_len);
+    if let Some(length) = content_length(request) {
+        if length > max {
+            return Err(oversize_response(path));
+        }
+        let mut body = Vec::new();
+        body.reserve_exact(length);
+        let take = already.min(length);
+        body.extend_from_slice(&buf[header_len..header_len + take]);
+        while body.len() < length {
+            let mut tmp = [0u8; 512];
+            let room = (length - body.len()).min(tmp.len());
+            let n = recv_some(conn, &mut tmp[..room]);
+            if n <= 0 {
+                return Err(HttpResponse::new(400, "Bad Request"));
+            }
+            body.extend_from_slice(&tmp[..n as usize]);
+        }
+        Ok(body)
+    } else {
+        Ok(buf[header_len..].to_vec())
+    }
+}
+
+#[cfg(first_boot_setup)]
+fn handle_setup(request: &HttpRequest) -> HttpResponse {
+    match request.method {
+        HttpMethod::GET => setup_page(""),
+        HttpMethod::POST => setup_save(request),
+        _ => HttpResponse::new(405, "Method Not Allowed"),
+    }
+}
+
+#[cfg(first_boot_setup)]
+fn setup_page(error: &str) -> HttpResponse {
+    let error_html = if error.is_empty() {
+        String::new()
+    } else {
+        format!("<p>{}</p>", html_escape(error))
+    };
+    let html = format!(
+        r#"<!DOCTYPE html>
+<html><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>First-boot setup</title>
+</head><body>
+<h1>First-boot setup</h1>
+<p>Enter the one-time setup token from the console, then choose an admin password of at least 8 characters. The password <code>admin</code> is not accepted.</p>
+{error_html}
+<form method="POST" action="/setup">
+<label>token <input name="token"></label>
+<label>password <input name="password" type="password"></label>
+<button type="submit">Save password</button>
+</form>
+</body></html>"#
+    );
+    let mut response = HttpResponse::ok(&html);
+    response.add_header("Content-Type", "text/html; charset=utf-8");
+    response
+}
+
+#[cfg(first_boot_setup)]
+fn setup_save(request: &HttpRequest) -> HttpResponse {
+    let body = core::str::from_utf8(&request.body).unwrap_or("");
+    let Ok((token, password)) = config::first_boot::posted_setup(body) else {
+        return setup_fail(400, "malformed form");
+    };
+    if let Err(err) = config::first_boot::validate_password(&password, token.as_bytes()) {
+        return setup_fail(400, err.text());
+    }
+    let mut err = [0u8; 160];
+    let rc = sys(
+        SETUP,
+        1,
+        token.as_ptr() as u64,
+        token.len() as u64,
+        password.as_ptr() as u64,
+        password.len() as u64,
+        err.as_mut_ptr() as u64,
+    );
+    if rc == 0 {
+        let mut response = HttpResponse::ok("password set");
+        response.add_header("Content-Type", "text/plain; charset=utf-8");
+        return response;
+    }
+    pause_failed_login();
+    let message = core::str::from_utf8(&err)
+        .unwrap_or("setup token rejected")
+        .trim_end_matches('\0')
+        .trim();
+    let status = if rc == -1 { 403 } else { 400 };
+    setup_fail(status, if message.is_empty() { "setup token rejected" } else { message })
+}
+
+#[cfg(first_boot_setup)]
+fn setup_fail(status: u16, message: &str) -> HttpResponse {
+    let text = if status == 403 {
+        "Forbidden"
+    } else {
+        "Bad Request"
+    };
+    let mut response = HttpResponse::new(status, text);
+    response.set_body(message.as_bytes());
+    response
+}
+
 fn handle(request: &HttpRequest) -> HttpResponse {
     if !check_auth(request) {
         return HttpResponse::unauthorized();
     }
     let (path, query) = http_server::split_target(&request.path);
+    #[cfg(first_boot_setup)]
+    if path == "/setup" {
+        return HttpResponse::not_found();
+    }
     if path == "/firmware" || path.starts_with("/firmware/") {
         return firmware::handle(request);
     }

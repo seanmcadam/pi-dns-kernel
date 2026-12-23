@@ -17,7 +17,7 @@ set -e
 # The script first builds the release image and checks that
 # `/debug/fault/guard` is not in it, then rebuilds with PI_DNS_LAB=1.
 # The guests boot that lab image. Pi 4 and Pi 5 builds stay release.
-# A range cannot cross the gap: the numbers are 1-31 and 52-76.
+# A range cannot cross the gap: the numbers are 1-31 and 52-77.
 #
 # Three guests are shared. The guest is booted when any of its tests is
 # selected, and a test that was not selected does not count.
@@ -38,9 +38,9 @@ set -e
 # lines below are how that skip works. With no arguments they are all
 # entered, so the suite order and the pass/fail counts stay the same.
 
-ALL_TESTS="1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76"
+ALL_TESTS="1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77"
 # The order the bodies below already run in. A selector keeps this order.
-SUITE_ORDER="1 2 18 3 4 5 55 62 56 6 7 8 15 17 22 23 24 25 52 58 59 65 66 29 9 10 30 53 54 57 12 13 16 14 11 19 75 76 21 20 26 27 28 31 60 61 63 64 67 68 69 70 71 72 73 74"
+SUITE_ORDER="1 2 18 3 4 5 55 62 56 6 7 8 15 17 22 23 24 25 52 58 59 65 66 29 9 10 30 53 54 57 12 13 16 14 11 19 75 76 21 20 26 27 28 31 60 61 63 64 67 68 69 70 71 72 73 74 77"
 TEST_GROUPS="boot dns http telnet sched dhcp fat config hdmi upstream firmware fault pi4 pi5 smp vnc display crash watchdog ntp block load"
 FIRST_GUEST="1 2 3 4 5 6 7 8 15 17 18 19 22 23 24 25 52 55 56 58 59 62 65 75 76"
 FIRST_NET="2 3 4 5 6 7 8 15 17 18 22 23 24 25 55 56 58 59 62 65"
@@ -94,12 +94,12 @@ group_tests() {
     case "$1" in
         boot) echo "1 14 19" ;;
         dns) echo "2 3 4 8 18 52 58 59 73" ;;
-        http) echo "5 6 7 55 56 62 65 66 73" ;;
+        http) echo "5 6 7 55 56 62 65 66 73 77" ;;
         telnet) echo "22 23 24 25" ;;
         sched) echo "15 17 29" ;;
         dhcp) echo "9" ;;
         fat) echo "10" ;;
-        config) echo "30" ;;
+        config) echo "30 77" ;;
         hdmi) echo "30 27" ;;
         upstream) echo "53 54" ;;
         firmware) echo "57" ;;
@@ -191,6 +191,7 @@ test_title() {
         74) echo "Download now fetches one list, then every enabled list" ;;
         75) echo "Log task unmapped pointer returns -2 and the kernel stays up" ;;
         76) echo "Log task file_write of a boot name and config_write are refused" ;;
+        77) echo "First-boot password setup with --features first-boot-setup" ;;
         *) echo "" ; return 1 ;;
     esac
 }
@@ -208,7 +209,7 @@ print_list() {
     echo "  ./scripts/test-integration.sh block"
     echo "  ./scripts/test-integration.sh firmware hdmi"
     echo ""
-    echo "Ranges stay inside 1-31 or 52-76. There is no test 32 through 51."
+    echo "Ranges stay inside 1-31 or 52-77. There is no test 32 through 51."
     echo "The virt image is built either way."
     echo ""
     echo "Shared guests. That boot is kept if any of its tests is selected."
@@ -262,8 +263,8 @@ parse_token() {
         local lo hi n
         lo="${BASH_REMATCH[1]}"
         hi="${BASH_REMATCH[2]}"
-        if [ "$lo" -gt "$hi" ] || [ "$lo" -lt 1 ] || [ "$hi" -gt 76 ]; then
-            echo "bad range ${tok} (tests are 1-31 and 52-76)" >&2
+        if [ "$lo" -gt "$hi" ] || [ "$lo" -lt 1 ] || [ "$hi" -gt 77 ]; then
+            echo "bad range ${tok} (tests are 1-31 and 52-77)" >&2
             exit 2
         fi
         n="$lo"
@@ -400,7 +401,7 @@ if grep -q "DNS Server ready" qemu/boot-output.txt && \
    grep -q "MMU and caches enabled" qemu/boot-output.txt && \
    grep -q "Entered at EL1" qemu/boot-output.txt && \
    grep -q "Running at EL1" qemu/boot-output.txt && \
-   grep -q "version 0.5.18" qemu/boot-output.txt && \
+   grep -q "version 0.5.19" qemu/boot-output.txt && \
    grep -q "boot unknown" qemu/boot-output.txt; then
     echo "✓ Kernel booted successfully"
     TESTS_PASSED=$((TESTS_PASSED + 1))
@@ -530,7 +531,7 @@ echo "Test 5: HTTP GET /status"
 if command -v curl &> /dev/null; then
     if timeout 5 curl -s -u admin:admin http://127.0.0.1:${HTTP_HOST_PORT}/status > qemu/http-status.txt 2>&1; then
         RESULT=$(cat qemu/http-status.txt)
-        if echo "$RESULT" | grep -q '"status":"running"' && echo "$RESULT" | grep -q '"version":"0.5.18"'; then
+        if echo "$RESULT" | grep -q '"status":"running"' && echo "$RESULT" | grep -q '"version":"0.5.19"'; then
             echo "✓ HTTP request successful, server is running"
             TESTS_PASSED=$((TESTS_PASSED + 1))
         else
@@ -731,7 +732,7 @@ if html.lstrip().startswith("{"):
 if forced.get("status") != "running" or plain.get("status") != "running":
     print("json", forced.get("status"), plain.get("status"))
     sys.exit(1)
-if forced.get("version") != plain.get("version") or "0.5.18" not in html:
+if forced.get("version") != plain.get("version") or "0.5.19" not in html:
     print("version", forced.get("version"), plain.get("version"))
     sys.exit(1)
 if "<pre>" not in dns_page or "&quot;upstreams&quot;: [" not in dns_page:
@@ -3398,12 +3399,12 @@ def uptime():
     return json.loads(page)
 
 status, home, _ = req("GET", "/")
-if status != 200 or b'href="/firmware"' not in home or b"0.5.18" not in home:
+if status != 200 or b'href="/firmware"' not in home or b"0.5.19" not in home:
     fail("home missing firmware link %s" % home[:300])
 status, page, _ = req("GET", "/firmware")
 if status != 200 or b"Firmware update" not in page or b"FWTEST.BIN" not in page:
     fail("firmware page %s %s" % (status, page[:300]))
-if b"tryboot flag: no" not in page or b"confirm('Reboot this machine?')" not in page or b"0.5.18" not in page or b"Promote" not in page or b"Rollback" not in page or b'name="csrf" value="' not in page:
+if b"tryboot flag: no" not in page or b"confirm('Reboot this machine?')" not in page or b"0.5.19" not in page or b"Promote" not in page or b"Rollback" not in page or b'name="csrf" value="' not in page:
     fail("firmware page flags %s" % page[:400])
 mark = b'name="csrf" value="'
 TOKEN = page[page.find(mark) + len(mark):].split(b'"', 1)[0].decode()
@@ -3426,7 +3427,7 @@ doc = uptime()
 for key in ("version", "fw_staged", "fw_bytes", "fw_backup", "fw_tryboot", "fw_tryboot_hw", "fw_tryboot_file", "fw_temp", "fw_sha256", "fw_result", "fw_phase", "fw_progress", "fw_total", "fw_booted", "fw_boot_sha256", "fw_bak"):
     if key not in doc:
         fail("status missing %s" % key)
-if doc["fw_backup"] != 1 or doc["fw_tryboot_hw"] != 0 or doc["fw_tryboot"] != 0 or doc["fw_tryboot_file"] != 0 or doc["fw_staged"] != 0 or doc["version"] != "0.5.18" or doc["fw_booted"] != "unknown":
+if doc["fw_backup"] != 1 or doc["fw_tryboot_hw"] != 0 or doc["fw_tryboot"] != 0 or doc["fw_tryboot_file"] != 0 or doc["fw_staged"] != 0 or doc["version"] != "0.5.19" or doc["fw_booted"] != "unknown":
     fail("initial firmware status %s" % doc)
 if doc.get("fs_mounted") != 1 or doc.get("sd_state") != "virtio" or doc.get("sd_blocks", 0) < 1 or doc.get("sd_error") != "" or doc.get("sd_mode") != "none" or doc.get("sd_clock_hz") != 0:
     fail("sd status %s" % {k: doc.get(k) for k in ("sd_state", "sd_error", "sd_blocks", "fs_mounted", "sd_mode", "sd_clock_hz")})
@@ -3678,12 +3679,12 @@ while time.time() < deadline:
         serial = open(serial_path, "rb").read()
         if b"power: reboot" not in serial or b"power: psci reset" not in serial:
             fail("firmware reboot did not log the reset")
-        if doc.get("fw_booted") != "unknown" or doc.get("fw_result") == "reboot requested" or doc.get("version") != "0.5.18":
+        if doc.get("fw_booted") != "unknown" or doc.get("fw_result") == "reboot requested" or doc.get("version") != "0.5.19":
             fail("boot report %s" % {k: doc.get(k) for k in ("fw_booted", "fw_result", "version")})
         if doc.get("fw_result") != "normal boot":
             fail("stale reboot result %s" % doc.get("fw_result"))
         serial_now = open(serial_path, "rb").read()
-        if b"version 0.5.18" not in serial_now or b"boot unknown" not in serial_now:
+        if b"version 0.5.19" not in serial_now or b"boot unknown" not in serial_now:
             fail("boot log missing version")
         print("reboot", before, doc["uptime"], "banners", old_n, new_n)
         break
@@ -7814,7 +7815,7 @@ for row in buckets:
         sums[i] += value
 if sums[0] != doc["dns_answered"] or sums[1] != doc["dns_blocked"] or sums[2] != doc["dns_failed"]:
     fail("graph %s totals %s %s %s" % (sums, doc["dns_answered"], doc["dns_blocked"], doc["dns_failed"]))
-if doc["rx_bytes"] < 1 or doc["tx_bytes"] < 1 or doc["version"] != "0.5.18":
+if doc["rx_bytes"] < 1 or doc["tx_bytes"] < 1 or doc["version"] != "0.5.19":
     fail("net %s %s %s" % (doc["rx_bytes"], doc["tx_bytes"], doc["version"]))
 page = json.loads(fetch("/status"))
 for key in ("dns_answered", "dns_blocked", "dns_clients"):
@@ -8169,6 +8170,145 @@ else
     tail -30 qemu/now-serial.txt 2>/dev/null || true
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
+fi # selector
+
+if want 77; then # selector
+# Test 77: first-boot setup is behind --features first-boot-setup.
+# The default lab image used above must stay on admin/admin. This test
+# rebuilds with the feature, boots an empty FAT disk, and walks the flow.
+echo ""
+echo "Test 77: First-boot password setup"
+env -u PI_DNS_LAB ./scripts/build.sh --features first-boot-setup >/tmp/build-setup.txt
+rm -f qemu/setup-disk.img qemu/setup-a.txt qemu/setup-b.txt
+dd if=/dev/zero of=qemu/setup-disk.img bs=1M count=64 status=none
+sfdisk --quiet qemu/setup-disk.img <<'EOF'
+label: dos
+start=2048, type=c
+EOF
+mkfs.vfat -F 32 -n PI4DNS --offset 2048 qemu/setup-disk.img >/dev/null
+SETUP_OFF=$((2048 * 512))
+SETUP_PASS="firstboot-ok"
+timeout 50 qemu-system-aarch64 \
+    -M virt,gic-version=2 -cpu cortex-a72 -smp 4 -m 512M \
+    -kernel boot/kernel8.img \
+    -serial file:qemu/setup-a.txt \
+    -display none -monitor none -nographic \
+    -netdev user,id=net0,${HOSTFWD} \
+    -device virtio-net-device,netdev=net0 \
+    -drive file=qemu/setup-disk.img,if=none,format=raw,id=hd0,cache=writethrough \
+    -device virtio-blk-device,drive=hd0 \
+    >/tmp/qemu-setup-a.txt 2>&1 &
+SETUP_PID=$!
+SETUP_OK=0
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    if curl -sf --max-time 2 "http://127.0.0.1:${HTTP_HOST_PORT}/setup" >/dev/null; then
+        SETUP_OK=1
+        break
+    fi
+    sleep 1
+done
+SETUP_TOKEN=$(grep -o 'first-boot token: [0-9a-f]\{32\}' qemu/setup-a.txt | head -n 1 | awk '{print $3}')
+NOAUTH=$(curl -s -o /tmp/setup-noauth.txt -w "%{http_code}" --max-time 5 \
+    "http://127.0.0.1:${HTTP_HOST_PORT}/status" || true)
+ADMIN=$(curl -s -u admin:admin -o /tmp/setup-admin.txt -w "%{http_code}" --max-time 5 \
+    "http://127.0.0.1:${HTTP_HOST_PORT}/status" || true)
+HTML=$(curl -s -o /dev/null -w "%{http_code}" --max-time 5 -H 'Accept: text/html' \
+    "http://127.0.0.1:${HTTP_HOST_PORT}/status" || true)
+BADTOK=$(curl -s -o /tmp/setup-badtok.txt -w "%{http_code}" --max-time 5 -X POST \
+    --data "token=ffffffffffffffffffffffffffffffff&password=${SETUP_PASS}" \
+    "http://127.0.0.1:${HTTP_HOST_PORT}/setup" || true)
+WEAK=$(curl -s -o /tmp/setup-weak.txt -w "%{http_code}" --max-time 5 -X POST \
+    --data "token=${SETUP_TOKEN}&password=short" \
+    "http://127.0.0.1:${HTTP_HOST_PORT}/setup" || true)
+ADMINPW=$(curl -s -o /tmp/setup-adminpw.txt -w "%{http_code}" --max-time 5 -X POST \
+    --data "token=${SETUP_TOKEN}&password=admin" \
+    "http://127.0.0.1:${HTTP_HOST_PORT}/setup" || true)
+GOOD=$(curl -s -o /tmp/setup-good.txt -w "%{http_code}" --max-time 8 -X POST \
+    --data "token=${SETUP_TOKEN}&password=${SETUP_PASS}" \
+    "http://127.0.0.1:${HTTP_HOST_PORT}/setup" || true)
+AFTER=$(curl -s -u "admin:${SETUP_PASS}" -o /tmp/setup-after.txt -w "%{http_code}" --max-time 5 \
+    "http://127.0.0.1:${HTTP_HOST_PORT}/status" || true)
+OLD=$(curl -s -u admin:admin -o /tmp/setup-old.txt -w "%{http_code}" --max-time 5 \
+    "http://127.0.0.1:${HTTP_HOST_PORT}/status" || true)
+REUSE=$(curl -s -o /tmp/setup-reuse.txt -w "%{http_code}" --max-time 5 -X POST \
+    --data "token=${SETUP_TOKEN}&password=another-ok" \
+    "http://127.0.0.1:${HTTP_HOST_PORT}/setup" || true)
+kill $SETUP_PID 2>/dev/null || true
+wait $SETUP_PID 2>/dev/null || true
+sync
+SETUP_JSON=""
+if mcopy -i qemu/setup-disk.img@@${SETUP_OFF} ::CONFIG.JSN /tmp/setup-config.json; then
+    SETUP_JSON=$(cat /tmp/setup-config.json)
+fi
+if [ "$SETUP_OK" -eq 1 ] \
+    && [ -n "$SETUP_TOKEN" ] \
+    && grep -q "first-boot token: ${SETUP_TOKEN}" qemu/setup-a.txt \
+    && [ "$(grep -c 'first-boot token:' qemu/setup-a.txt)" -eq 1 ] \
+    && ! grep -q "$SETUP_PASS" qemu/setup-a.txt \
+    && [ "$NOAUTH" = "503" ] \
+    && [ "$ADMIN" = "503" ] \
+    && [ "$HTML" = "303" ] \
+    && [ "$BADTOK" = "403" ] \
+    && [ "$WEAK" = "400" ] \
+    && [ "$ADMINPW" = "400" ] \
+    && [ "$GOOD" = "200" ] \
+    && grep -q "password set" /tmp/setup-good.txt \
+    && [ "$AFTER" = "200" ] \
+    && grep -q '"status":"running"' /tmp/setup-after.txt \
+    && [ "$OLD" = "401" ] \
+    && [ "$REUSE" != "200" ] \
+    && grep -q '"password": "'"${SETUP_PASS}"'"' /tmp/setup-config.json \
+    && grep -q '^  "http":' /tmp/setup-config.json; then
+    timeout 40 qemu-system-aarch64 \
+        -M virt,gic-version=2 -cpu cortex-a72 -smp 4 -m 512M \
+        -kernel boot/kernel8.img \
+        -serial file:qemu/setup-b.txt \
+        -display none -monitor none -nographic \
+        -netdev user,id=net0,${HOSTFWD} \
+        -device virtio-net-device,netdev=net0 \
+        -drive file=qemu/setup-disk.img,if=none,format=raw,id=hd0,cache=writethrough \
+        -device virtio-blk-device,drive=hd0 \
+        >/tmp/qemu-setup-b.txt 2>&1 &
+    SETUP_PID=$!
+    REBOOT_OK=0
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+        if curl -sf -u "admin:${SETUP_PASS}" --max-time 2 \
+            "http://127.0.0.1:${HTTP_HOST_PORT}/status" >/tmp/setup-reboot.txt; then
+            REBOOT_OK=1
+            break
+        fi
+        sleep 1
+    done
+    REBOOT_ADMIN=$(curl -s -u admin:admin -o /dev/null -w "%{http_code}" --max-time 5 \
+        "http://127.0.0.1:${HTTP_HOST_PORT}/status" || true)
+    kill $SETUP_PID 2>/dev/null || true
+    wait $SETUP_PID 2>/dev/null || true
+    if [ "$REBOOT_OK" -eq 1 ] \
+        && ! grep -q "first-boot token:" qemu/setup-b.txt \
+        && grep -q '"status":"running"' /tmp/setup-reboot.txt \
+        && [ "$REBOOT_ADMIN" = "401" ]; then
+        echo "✓ First-boot setup stored a password and the next boot skipped setup"
+        TESTS_PASSED=$((TESTS_PASSED + 1))
+    else
+        echo "✗ First-boot reboot did not stay in normal authenticated mode"
+        echo "REBOOT_OK=$REBOOT_OK REBOOT_ADMIN=$REBOOT_ADMIN"
+        tail -40 qemu/setup-b.txt 2>/dev/null || true
+        TESTS_FAILED=$((TESTS_FAILED + 1))
+    fi
+else
+    echo "✗ First-boot setup flow failed"
+    echo "SETUP_OK=$SETUP_OK TOKEN=$SETUP_TOKEN NOAUTH=$NOAUTH ADMIN=$ADMIN HTML=$HTML"
+    echo "BADTOK=$BADTOK WEAK=$WEAK ADMINPW=$ADMINPW GOOD=$GOOD AFTER=$AFTER OLD=$OLD REUSE=$REUSE"
+    tail -40 qemu/setup-a.txt 2>/dev/null || true
+    echo "--- CONFIG.JSN ---"
+    echo "$SETUP_JSON"
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+    kill $SETUP_PID 2>/dev/null || true
+    wait $SETUP_PID 2>/dev/null || true
+fi
+# Restore the lab image so a later manual run of an earlier test still matches CI.
+export PI_DNS_LAB=1
+./scripts/build.sh >/tmp/build-lab-restore.txt
 fi # selector
 
 # Summary

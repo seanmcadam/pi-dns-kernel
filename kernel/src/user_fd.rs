@@ -175,6 +175,10 @@ const PANEL: u64 = 83;
 const RANDOM: u64 = 84;
 /// 85 ntp(op, ptr, len). Op 0 reads the view. Op 1 sets the clock, NTP task only.
 const NTP_CALL: u64 = 85;
+/// 86 setup(op, ...). First-boot password setup. Present when the kernel
+/// is built with `first-boot-setup`. Op 0 returns 1 while setup is active.
+/// Op 1 stores the password. HTTP task only for op 1.
+const SETUP: u64 = 86;
 
 const EFAULT: i64 = -2;
 const EBADF: i64 = -3;
@@ -345,6 +349,7 @@ pub fn call(num: u64, args: [u64; 6]) -> u64 {
         PANEL => panel_call(args[0], args[1], args[2]),
         RANDOM => random_bytes(args[0], args[1]),
         NTP_CALL => ntp_call(args[0], args[1], args[2]),
+        SETUP => setup_call(args[0], args[1], args[2], args[3], args[4], args[5]),
         _ => -1,
     };
     value as u64
@@ -2442,6 +2447,66 @@ fn random_bytes(ptr: u64, cap: u64) -> i64 {
         rc
     } else {
         EFAULT
+    }
+}
+
+fn setup_call(op: u64, a: u64, b: u64, c: u64, d: u64, err: u64) -> i64 {
+    #[cfg(not(feature = "first-boot-setup"))]
+    {
+        let _ = (op, a, b, c, d, err);
+        -1
+    }
+    #[cfg(feature = "first-boot-setup")]
+    {
+        match op {
+            0 => i64::from(crate::first_boot::active()),
+            1 => setup_complete(a, b, c, d, err),
+            _ => EINVAL,
+        }
+    }
+}
+
+#[cfg(feature = "first-boot-setup")]
+fn setup_complete(token: u64, token_len: u64, pass: u64, pass_len: u64, err: u64) -> i64 {
+    if let Some(rc) = denied(blocklist::gate::Op::ConfigWrite) {
+        return rc;
+    }
+    let max = config::AUTH_SECRET_MAX as u64;
+    if token_len == 0 || token_len > max || pass_len > max {
+        let _ = write_err(err, 160, "setup token rejected");
+        return EINVAL;
+    }
+    let mut token_buf = [0u8; config::AUTH_SECRET_MAX];
+    let mut pass_buf = [0u8; config::AUTH_SECRET_MAX];
+    if !copy_user(token, &mut token_buf[..token_len as usize]) {
+        return EFAULT;
+    }
+    if pass_len > 0 && !copy_user(pass, &mut pass_buf[..pass_len as usize]) {
+        return EFAULT;
+    }
+    match crate::first_boot::complete(
+        &token_buf[..token_len as usize],
+        &pass_buf[..pass_len as usize],
+    ) {
+        Ok(()) => 0,
+        Err(-1) => {
+            let _ = write_err(err, 160, "setup token rejected");
+            -1
+        }
+        Err(-5) => {
+            let _ = write_err(err, 160, "save failed");
+            -5
+        }
+        Err(_) => {
+            let password = core::str::from_utf8(&pass_buf[..pass_len as usize]).unwrap_or("");
+            let message =
+                config::first_boot::validate_password(password, &token_buf[..token_len as usize])
+                    .err()
+                    .map(|e| e.text())
+                    .unwrap_or("password: out of bounds");
+            let _ = write_err(err, 160, message);
+            EINVAL
+        }
     }
 }
 
