@@ -304,17 +304,25 @@ impl LiveTable {
 
     /// Shrink the sealed inactive half to its unique count, then publish
     /// and swap. The previous published half is retired, not freed yet.
-    /// The half must already be sealed.
+    /// The half must already be sealed. A sealed count of zero frees both
+    /// halves instead of keeping an empty 40-byte table.
     pub fn finish_publish(&self) -> bool {
         let idx = self.inactive();
         self.shrink_open();
-        let Some(half) = self.half_slice_mut(idx) else {
+        let Some(half) = self.half_slice(idx) else {
             return false;
         };
         let gen = live_generation(half);
         if gen == 0 || gen.is_multiple_of(2) {
             return false;
         }
+        if sealed_count(half) == 0 {
+            self.unload();
+            return true;
+        }
+        let Some(half) = self.half_slice_mut(idx) else {
+            return false;
+        };
         live_publish(half);
         self.swap_to(idx);
         true
@@ -381,6 +389,10 @@ impl LiveTable {
         };
         if !live_install(half, count) {
             return false;
+        }
+        if count == 0 {
+            self.unload();
+            return true;
         }
         self.swap_to(idx);
         true
@@ -564,6 +576,19 @@ mod tests {
         assert!(table.lookup(name_hash("keep.example")));
         assert_eq!(table.count(), 1);
         assert_eq!(table.pool_used(), used);
+    }
+
+    #[test]
+    fn empty_publish_frees_the_half() {
+        let (_buf, table) = table(64 * 1024);
+        fill(&table, &["gone.example"]);
+        assert!(table.begin(1));
+        assert!(table.publish_open());
+        table.reclaim();
+        assert_eq!(table.count(), 0);
+        assert!(!table.lookup(name_hash("gone.example")));
+        assert_eq!(table.allocated(), 0);
+        assert_eq!(table.pool_used(), 0);
     }
 
     #[test]

@@ -7296,7 +7296,7 @@ if dig("ads.example") == "0.0.0.0" or dig("saved.example") == "0.0.0.0":
     fail("corrupt published %s %s" % (dig("ads.example"), dig("saved.example")))
 if doc.get("block_domains", 1) != 0:
     fail("corrupt domains %s" % doc.get("block_domains"))
-if doc.get("block_size", 0) >= 272629760:
+if doc.get("block_size", 1) != 0:
     fail("corrupt size %s" % doc.get("block_size"))
 print("rejected")
 sys.exit(0)
