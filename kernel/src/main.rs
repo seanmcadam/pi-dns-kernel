@@ -141,6 +141,7 @@ pub extern "C" fn kernel_main(entry_el: u64) -> ! {
         ALLOCATOR.init();
     }
     uart_write("[OK] Memory allocator initialized\r\n");
+    block_mem::init();
 
     uart_write("[2] Initializing logger...\r\n");
     logger::init();
@@ -283,7 +284,7 @@ pub extern "C" fn kernel_main(entry_el: u64) -> ! {
     log::info!("{}", version::VERSION_LINE);
     log::info!("boot {}", fw::booted_name());
     log::info!("block region {}", block_mem::size());
-    log::info!("hash region {}", block_mem::hash_size());
+    log::info!("hash pool {}", block_mem::hash_size());
     if net_up {
         match supervisor::launch(task::DNS_SLOT) {
             Ok(()) => uart_write("[OK] DNS user program running\r\n"),

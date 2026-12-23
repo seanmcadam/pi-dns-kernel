@@ -1,4 +1,4 @@
-//! Domain table in the hash region, plus the blocker's syscalls.
+//! Domain table in dynamically allocated halves, plus the blocker's syscalls.
 //!
 //! A lookup reads the published sorted half and does not take the rebuild
 //! lock. The other half can be filled and sealed without changing answers.
@@ -17,9 +17,6 @@ const URL_KEEP: usize = 160;
 const ERR_KEEP: usize = 48;
 
 static LOCK: Mutex<()> = Mutex::new(());
-/// Which half `begin` opened. Inserts and `commit` keep using it. The
-/// active half is not touched, so a lookup does not take this lock.
-static SCRUB_HALF: AtomicU64 = AtomicU64::new(0);
 /// Bumped when a config apply drops the published lists. A scrub that
 /// started before the bump must not commit those names back.
 static DROP_TICK: AtomicU64 = AtomicU64::new(0);
@@ -78,9 +75,7 @@ pub fn unload() {
         // another core cannot flip the old half back in between.
         let _guard = LOCK.lock();
         DROP_TICK.fetch_add(1, Ordering::AcqRel);
-        if let Some(mem) = region() {
-            blocklist::compact::live_unpublish(mem);
-        }
+        block_mem::table().unload();
     }
     // The saved image would put those names back on the next boot.
     crate::block_db::cancel();
@@ -108,13 +103,8 @@ pub fn set_allow(names: &[alloc::string::String]) {
     ALLOW_N.store(n, Ordering::Release);
 }
 
-fn region() -> Option<&'static mut [u8]> {
-    let start = block_mem::hash_start();
-    let size = block_mem::hash_size();
-    if start.is_null() || size < 64 || (start as usize) % 8 != 0 {
-        return None;
-    }
-    Some(unsafe { core::slice::from_raw_parts_mut(start, size) })
+fn table() -> &'static blocklist::table::LiveTable {
+    block_mem::table()
 }
 
 fn running() -> bool {
@@ -133,10 +123,7 @@ pub fn lookup(name: &str) -> u8 {
     if allowed(name) {
         return 2;
     }
-    let Some(mem) = region() else {
-        return 0;
-    };
-    if blocklist::compact::live_contains(mem, blocklist::name_hash(name)) {
+    if table().lookup(blocklist::name_hash(name)) {
         BLOCKED.fetch_add(1, Ordering::Relaxed);
         1
     } else {
@@ -188,6 +175,9 @@ pub fn call(op: u64, args: [u64; 5]) -> i64 {
         17 => {
             // The read denominator. A later insert or seal step samples it.
             EXPECT.store(args[0], Ordering::Relaxed);
+            if args[0] > 0 {
+                let _ = table().ensure_slots(args[0] as usize);
+            }
             refresh_open_progress();
             0
         }
@@ -292,16 +282,17 @@ fn begin() -> i64 {
     let Some(_guard) = LOCK.try_lock() else {
         return -11;
     };
-    let Some(mem) = region() else {
+    if !table().ready() {
         return -5;
-    };
-    let idx = blocklist::compact::live_inactive(mem);
-    SCRUB_HALF.store(idx, Ordering::Relaxed);
+    }
+    if !table().reclaim() {
+        return -11;
+    }
     SCRUB_TICK.store(DROP_TICK.load(Ordering::Acquire), Ordering::Relaxed);
-    let Some(half) = blocklist::compact::live_half_mut(mem, idx) else {
+    if !table().begin(0) {
         return -5;
-    };
-    if blocklist::compact::live_open(half) {
+    }
+    if let Some(half) = table().open_half() {
         note_progress(half);
         0
     } else {
@@ -349,11 +340,7 @@ fn refresh_open_progress() {
     let Some(_guard) = LOCK.try_lock() else {
         return;
     };
-    let Some(mem) = region() else {
-        return;
-    };
-    let idx = SCRUB_HALF.load(Ordering::Relaxed);
-    let Some(half) = blocklist::compact::live_half(mem, idx) else {
+    let Some(half) = table().open_half() else {
         return;
     };
     let gen = blocklist::compact::live_generation(half);
@@ -367,15 +354,10 @@ fn insert(hash: u64) -> i64 {
     let Some(_guard) = LOCK.try_lock() else {
         return -11;
     };
-    let Some(mem) = region() else {
-        return -5;
-    };
-    let Some(half) = blocklist::compact::live_half_mut(mem, SCRUB_HALF.load(Ordering::Relaxed))
-    else {
-        return -5;
-    };
-    if blocklist::compact::live_append(half, hash) {
-        note_progress(half);
+    if table().append(hash) {
+        if let Some(half) = table().open_half() {
+            note_progress(half);
+        }
         1
     } else {
         0
@@ -389,41 +371,24 @@ fn commit() -> i64 {
     if DROP_TICK.load(Ordering::Acquire) != SCRUB_TICK.load(Ordering::Relaxed) {
         return -1;
     }
-    let Some(mem) = region() else {
-        return -5;
-    };
-    let idx = SCRUB_HALF.load(Ordering::Relaxed);
-    let sealed = {
-        let Some(half) = blocklist::compact::live_half_mut(mem, idx) else {
-            return -5;
-        };
-        blocklist::compact::live_seal(half, blocklist::compact::SEAL_OPS)
-    };
+    let sealed = table().seal_step(blocklist::compact::SEAL_OPS);
     // 1 means the sort is still running. The caller yields so the owner
     // can poll DNS. Lookups keep reading the other half.
     if !sealed {
-        if let Some(half) = blocklist::compact::live_half(mem, idx) {
+        if let Some(half) = table().open_half() {
             note_progress(half);
         }
         return 1;
     }
-    let publish = {
-        let Some(half) = blocklist::compact::live_half_mut(mem, idx) else {
-            return -5;
-        };
+    let gen = if let Some(half) = table().open_half() {
         // Sample while the generation is still odd. Publishing makes it
         // even, and that would look like a half that is not open.
         note_progress(half);
-        let gen = blocklist::compact::live_generation(half);
-        if gen != 0 && !gen.is_multiple_of(2) {
-            blocklist::compact::live_publish(half);
-            true
-        } else {
-            false
-        }
+        blocklist::compact::live_generation(half)
+    } else {
+        0
     };
-    if publish {
-        blocklist::compact::live_set_active(mem, idx);
+    if gen != 0 && !gen.is_multiple_of(2) && table().finish_publish() {
         // The boot image is no longer the published half. Save this one.
         crate::block_db::note_published();
     }
@@ -476,11 +441,8 @@ fn fill_stats(out: &mut [u8]) -> usize {
         out[1] = 0;
         out[2] = 0;
     }
-    let (domains, size) = if let Some(mem) = region() {
-        (blocklist::compact::live_count(mem), mem.len() as u64)
-    } else {
-        (0, block_mem::hash_size() as u64)
-    };
+    let domains = table().count();
+    let size = table().allocated() as u64;
     out[8..16].copy_from_slice(&domains.to_le_bytes());
     out[16..24].copy_from_slice(&BLOCKED.load(Ordering::Relaxed).to_le_bytes());
     let used = domains.saturating_mul(8);
