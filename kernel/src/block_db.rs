@@ -1,11 +1,12 @@
-//! `BLOCK.DB` on the card, and the boot load into `.hashes`.
+//! `BLOCK.DB` on the card, and the boot load into an allocated half.
 //!
 //! The bytes are the 32-byte `BLKDB1` layout and then the sorted hashes.
 //! A publish writes that image to `BLKDB.TMP` and
 //! renames it onto `BLOCK.DB` only after the whole body is on the card.
 //! Boot publishes the image only after the header, the length, the
 //! checksum, and the hash order all match. A miss, a short file, or a
-//! bad checksum leaves the live table unpublished.
+//! bad checksum leaves the live table unpublished. An allocation that
+//! does not fit the hash pool is the same miss: the kernel stays up.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -50,13 +51,8 @@ static JOB: Mutex<Job> = Mutex::new(Job::idle());
 
 const CHUNK: usize = 4096;
 
-fn region() -> Option<&'static mut [u8]> {
-    let start = crate::block_mem::hash_start();
-    let size = crate::block_mem::hash_size();
-    if start.is_null() || size < 64 || !(start as usize).is_multiple_of(8) {
-        return None;
-    }
-    Some(unsafe { core::slice::from_raw_parts_mut(start, size) })
+fn table() -> &'static blocklist::table::LiveTable {
+    crate::block_mem::table()
 }
 
 /// The boot image is still the published half. A source commit clears it.
@@ -88,6 +84,7 @@ pub fn cancel() {
 
 /// One chunk of the save. The main loop calls this between DNS polls.
 pub fn poll() {
+    crate::block_mem::table().reclaim();
     let job = *JOB.lock();
     if !job.on {
         return;
@@ -154,12 +151,12 @@ fn load_file() -> Load {
         sum: 0,
         prev: 0,
         seen: 0,
-        index: 0,
         carry: [0; 8],
         carry_n: 0,
         copied: 0,
     };
     if crate::fs::read_through(compact::DB_NAME, |chunk| state.push(chunk)).is_err() {
+        table().unload();
         return Load::Rejected;
     }
     if state.bad
@@ -169,18 +166,13 @@ fn load_file() -> Load {
         || state.seen != state.count
         || state.sum != state.expect
     {
+        table().unload();
         return Load::Rejected;
     }
-    let Some(mem) = region() else {
-        return Load::Rejected;
-    };
-    let Some(half) = compact::live_half_mut(mem, state.index) else {
-        return Load::Rejected;
-    };
-    if !compact::live_install(half, state.count) {
+    if !table().install_open(state.count) {
+        table().unload();
         return Load::Rejected;
     }
-    compact::live_set_active(mem, state.index);
     Load::Loaded
 }
 
@@ -196,7 +188,6 @@ struct Reader {
     sum: u64,
     prev: u64,
     seen: u64,
-    index: u64,
     carry: [u8; 8],
     carry_n: usize,
     copied: usize,
@@ -246,23 +237,12 @@ impl Reader {
             Ok(header) => header,
             Err(_) => return false,
         };
-        let Some(mem) = region() else {
-            return false;
-        };
-        if header.count > compact::live_slots(mem.len()) as u64 {
-            return false;
-        }
-        let index = compact::live_inactive(mem);
-        let Some(half) = compact::live_half_mut(mem, index) else {
-            return false;
-        };
-        if !compact::live_open(half) {
+        if !table().boot_prepare(header.count) {
             return false;
         }
         self.count = header.count;
         self.expect = header.checksum;
         self.sum = compact::checksum_start(header.count);
-        self.index = index;
         self.ready = true;
         true
     }
@@ -303,13 +283,7 @@ impl Reader {
             Err(_) => return false,
         }
         let at = self.copied;
-        let Some(mem) = region() else {
-            return false;
-        };
-        let Some(half) = compact::live_half_mut(mem, self.index) else {
-            return false;
-        };
-        let Some(body) = compact::live_body_mut(half) else {
+        let Some(body) = table().boot_body_mut() else {
             return false;
         };
         if at + bytes.len() > body.len() {
@@ -322,14 +296,10 @@ impl Reader {
 }
 
 fn arm() {
-    let Some(mem) = region() else {
-        return;
-    };
-    let Some(cur) = compact::live_published(mem) else {
+    let Some((index, generation, count)) = table().published_meta() else {
         *JOB.lock() = Job::idle();
         return;
     };
-    let count = cur.hashes.len() as u64;
     let Some(total) = compact::file_bytes(count) else {
         return;
     };
@@ -338,8 +308,8 @@ fn arm() {
     }
     *JOB.lock() = Job {
         on: true,
-        index: cur.index,
-        generation: cur.generation,
+        index,
+        generation,
         count,
         checksum: 0,
         phase: 0,
@@ -348,32 +318,34 @@ fn arm() {
     };
 }
 
-fn same(cur: &compact::Published<'_>, job: &Job) -> bool {
-    cur.index == job.index
-        && cur.generation == job.generation
-        && cur.hashes.len() as u64 == job.count
+fn same_meta(job: &Job) -> bool {
+    matches!(
+        table().published_meta(),
+        Some((index, generation, count))
+            if index == job.index && generation == job.generation && count == job.count
+    )
 }
 
 fn hash_step(job: &Job) -> Job {
     let mut next = *job;
     {
-        let Some(mem) = region() else {
-            return Job::idle();
-        };
-        let Some(cur) = compact::live_published(mem) else {
-            return Job::idle();
-        };
-        if !same(&cur, job) {
+        if !same_meta(job) {
             return Job::idle();
         }
         let start = job.cursor as usize;
-        let end = (start + CHUNK / 8).min(cur.hashes.len());
-        let mut buf = [0u8; CHUNK];
-        let mut filled = 0;
-        for hash in &cur.hashes[start..end] {
-            buf[filled..filled + 8].copy_from_slice(&hash.to_le_bytes());
-            filled += 8;
-        }
+        let hashed = table().published_copy(|cur| {
+            let end = (start + CHUNK / 8).min(cur.hashes.len());
+            let mut buf = [0u8; CHUNK];
+            let mut filled = 0;
+            for hash in &cur.hashes[start..end] {
+                buf[filled..filled + 8].copy_from_slice(&hash.to_le_bytes());
+                filled += 8;
+            }
+            (end, buf, filled)
+        });
+        let Some((end, buf, filled)) = hashed else {
+            return Job::idle();
+        };
         next.fnv = compact::checksum_feed(job.fnv, &buf[..filled]);
         next.cursor = end as u64;
     }
@@ -400,24 +372,24 @@ fn write_step(job: &Job) -> Job {
     let mut next = *job;
     let mut buf = [0u8; CHUNK];
     let filled = {
-        let Some(mem) = region() else {
-            return Job::idle();
-        };
-        let Some(cur) = compact::live_published(mem) else {
-            return Job::idle();
-        };
-        if !same(&cur, job) {
+        if !same_meta(job) {
             return Job::idle();
         }
         let start = (job.cursor as usize) / 8;
         let left = ((body - job.cursor) as usize) / 8;
         let take = left.min(CHUNK / 8);
-        let mut n = 0;
-        for hash in &cur.hashes[start..start + take] {
-            buf[n..n + 8].copy_from_slice(&hash.to_le_bytes());
-            n += 8;
+        let copied = table().published_copy(|cur| {
+            let mut n = 0;
+            for hash in &cur.hashes[start..start + take] {
+                buf[n..n + 8].copy_from_slice(&hash.to_le_bytes());
+                n += 8;
+            }
+            n
+        });
+        match copied {
+            Some(n) => n,
+            None => return Job::idle(),
         }
-        n
     };
     if crate::fs::append_bytes(TMP, &buf[..filled]).is_err() {
         fail_save();
@@ -432,13 +404,7 @@ fn write_step(job: &Job) -> Job {
 }
 
 fn finish(job: &Job) -> Job {
-    let still = {
-        let Some(mem) = region() else {
-            return Job::idle();
-        };
-        matches!(compact::live_published(mem), Some(cur) if same(&cur, job))
-    };
-    if !still {
+    if !same_meta(job) {
         let _ = crate::fs::delete_file(TMP);
         return Job::idle();
     }

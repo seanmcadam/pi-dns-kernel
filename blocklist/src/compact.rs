@@ -6,7 +6,7 @@
 //! Those figures are `count * 8`, not a timed allocation of that many names.
 //! The file form adds a 32-byte header.
 //!
-//! The kernel keeps two arrays in the `.hashes` region and answers DNS from
+//! The kernel keeps two separately allocated arrays and answers DNS from
 //! the published one. Sealing is resumable, so one call does not sort the
 //! whole table. Nothing here allocates, maps RAM, or opens `BLOCK.DB`.
 //!
@@ -497,8 +497,9 @@ pub const SEAL_OPS: usize = 32 * 1024;
 /// Little-endian `BLKHS1` plus two NULs. Not [`DB_MAGIC`].
 pub const HALF_MAGIC: u64 = u64::from_le_bytes(*b"BLKHS1\0\0");
 
-/// MMU block. [`region_bytes`] rounds a pair up to this so the linker
-/// reservation is a whole number of 2 MiB map entries.
+/// MMU block. [`region_bytes`] rounds a pair up to this. The live halves
+/// are allocated to the list size; this figure is the two-copy ceiling
+/// those lists were previously reserved against.
 pub const REGION_ALIGN: u64 = 2 * 1024 * 1024;
 
 const PHASE_APPEND: u32 = 0;
@@ -511,8 +512,20 @@ const _: () = assert!(LIVE_HEAD == 8);
 const _: () = assert!(HALF_HEAD == 32);
 const _: () = assert!(REGION_ALIGN == 0x20_0000);
 
+/// Bytes of one half that can hold `names` hashes. At least one slot, so
+/// an empty published half still has a header the lookup path can read.
+pub fn half_bytes(names: usize) -> Option<usize> {
+    let names = names.max(1);
+    HALF_HEAD.checked_add(names.checked_mul(ENTRY_BYTES)?)
+}
+
+/// Slots in one allocated half.
+pub fn half_slots(half_len: usize) -> usize {
+    half_len.saturating_sub(HALF_HEAD) / ENTRY_BYTES
+}
+
 /// Bytes for two halves that can each hold `names` hashes, rounded up to
-/// [`REGION_ALIGN`]. This is the linker reservation, not a heap allocation.
+/// [`REGION_ALIGN`]. This is the two-copy size, not a linker reservation.
 pub const fn region_bytes(names: u64) -> Option<u64> {
     let hashes = match names.checked_mul(ENTRY_BYTES as u64) {
         Some(n) => n,
@@ -684,6 +697,16 @@ pub fn live_contains(region: &[u8], hash: u64) -> bool {
     let Some(half) = live_half(region, active) else {
         return false;
     };
+    let hit = live_contains_half(half, hash);
+    if load_active(region) != active {
+        return false;
+    }
+    hit
+}
+
+/// `true` when this published half contains `hash`. An unpublished or
+/// odd generation fails open. The caller rechecks the active index.
+pub fn live_contains_half(half: &[u8], hash: u64) -> bool {
     let before = live_generation(half);
     if before == 0 || !before.is_multiple_of(2) {
         return false;
@@ -694,9 +717,6 @@ pub fn live_contains(region: &[u8], hash: u64) -> bool {
     };
     let hit = contains_hash(slots, hash);
     let after = live_generation(half);
-    if load_active(region) != active {
-        return false;
-    }
     fail_open(before, after, hit)
 }
 
@@ -781,12 +801,21 @@ pub fn live_count(region: &[u8]) -> u64 {
     let Some(half) = live_half(region, active) else {
         return 0;
     };
+    let n = live_count_half(half);
+    if load_active(region) != active {
+        return 0;
+    }
+    n
+}
+
+/// Distinct names in this published half. Zero when it is unpublished.
+pub fn live_count_half(half: &[u8]) -> u64 {
     let before = live_generation(half);
     if before == 0 || !before.is_multiple_of(2) {
         return 0;
     }
     let n = load_u64(half, 16);
-    if load_active(region) != active || live_generation(half) != before {
+    if live_generation(half) != before {
         return 0;
     }
     n
@@ -850,17 +879,26 @@ pub struct Published<'a> {
 pub fn live_published(region: &[u8]) -> Option<Published<'_>> {
     let active = load_active(region);
     let half = live_half(region, active)?;
+    let published = live_published_half(active, half)?;
+    if load_active(region) != active {
+        return None;
+    }
+    Some(published)
+}
+
+/// Hashes in this half when its generation is even and non-zero.
+pub fn live_published_half(index: u64, half: &[u8]) -> Option<Published<'_>> {
     let generation = live_generation(half);
     if generation == 0 || !generation.is_multiple_of(2) {
         return None;
     }
     let n = load_u64(half, 16) as usize;
     let hashes = slots_ref(half, n)?;
-    if load_active(region) != active || live_generation(half) != generation {
+    if live_generation(half) != generation {
         return None;
     }
     Some(Published {
-        index: active,
+        index,
         generation,
         hashes,
     })
@@ -1347,13 +1385,9 @@ example.com
         assert_eq!(hashes, 136_000_000);
         assert_eq!(file_bytes(FULL_LIST_NAMES).unwrap(), 136_000_032);
         assert_eq!(hashes.checked_mul(2).unwrap(), 272_000_000);
-        let pi = 32 * 1024 * 1024;
-        let virt = 16 * 1024 * 1024;
-        assert_eq!(live_slots(pi), 2_097_147);
-        assert_eq!(live_slots(virt), 1_048_571);
-        assert_eq!(pi / live_slots(pi), 16);
-        assert!(hashes > pi as u64);
-        assert!(FULL_LIST_NAMES > live_slots(pi) as u64);
+        let one = half_bytes(FULL_LIST_NAMES as usize).unwrap();
+        assert_eq!(one, HALF_HEAD + 136_000_000);
+        assert!(hashes > 32 * 1024 * 1024);
 
         let half = HALF_HEAD + 64;
         let bytes = LIVE_HEAD + half * 2;
@@ -1584,7 +1618,7 @@ example.com
     }
 
     #[test]
-    fn two_copies_of_seventeen_million_fit_the_reserved_region() {
+    fn two_copies_of_seventeen_million_fit_each_hash_pool() {
         let hashes = table_bytes(FULL_LIST_NAMES).unwrap();
         let raw = LIVE_HEAD as u64 + 2 * (HALF_HEAD as u64 + hashes);
         let align = REGION_ALIGN;
@@ -1592,12 +1626,8 @@ example.com
         assert_eq!(region_bytes(FULL_LIST_NAMES), Some(rounded));
         assert_eq!(rounded, 0x1040_0000);
         assert_eq!(hashes * 2, 272_000_000);
-        let slots = live_slots(rounded as usize);
-        let half = ((rounded as usize - LIVE_HEAD) / 2) & !7;
-        assert_eq!(slots, (half - HALF_HEAD) / ENTRY_BYTES);
-        assert_eq!(slots, 17_039_355);
-        assert!(slots >= FULL_LIST_NAMES as usize);
-        assert!(slots < (1 << 28));
+        let one = half_bytes(FULL_LIST_NAMES as usize).unwrap() as u64;
+        assert!(one >= hashes);
         let boards = read_boards();
         let pi4_gpu = (1 << 30) - 76 * 1024 * 1024;
         assert_eq!(pi4_gpu, 0x3B40_0000);
@@ -1605,44 +1635,50 @@ example.com
         assert_eq!(pi5_low, 0x3F80_0000);
         let virt_end = 0x4000_0000 + 512 * 1024 * 1024;
         assert_eq!(virt_end, 0x6000_0000);
-        assert_eq!(boards.pi4.hash, (0x0680_0000, rounded));
+        assert_eq!(boards.pi4.pool.0, 0x0680_0000);
+        assert_eq!(boards.pi4.pool.1, pi4_gpu);
         assert_eq!(boards.pi4.hdmi, (0x0600_0000, 0x80_0000));
         assert_eq!(boards.pi4.block, (0x0400_0000, 0x200_0000));
         assert_eq!(boards.pi4.crash, (0x0200_0000, 8192));
-        assert_eq!(boards.pi4.hash.0, boards.pi4.hdmi.0 + boards.pi4.hdmi.1);
+        assert_eq!(boards.pi4.pool.0, boards.pi4.hdmi.0 + boards.pi4.hdmi.1);
         assert_eq!(boards.pi4.hdmi.0, boards.pi4.block.0 + boards.pi4.block.1);
-        assert!(boards.pi4.hash.0 > boards.pi4.crash.0 + boards.pi4.crash.1);
-        assert!(boards.pi4.hash.0 + boards.pi4.hash.1 <= pi4_gpu);
-        assert_eq!(boards.pi5.hash, (0x0600_0000, rounded));
+        assert!(boards.pi4.pool.0 > boards.pi4.crash.0 + boards.pi4.crash.1);
+        assert!(boards.pi4.pool.1 - boards.pi4.pool.0 >= one * 2);
+        assert_eq!(boards.pi5.pool.0, 0x0600_0000);
+        assert_eq!(boards.pi5.pool.1, pi5_low);
         assert_eq!(boards.pi5.block, (0x0400_0000, 0x200_0000));
         assert_eq!(boards.pi5.crash, (0x0200_0000, 8192));
-        assert_eq!(boards.pi5.hash.0, boards.pi5.block.0 + boards.pi5.block.1);
+        assert_eq!(boards.pi5.pool.0, boards.pi5.block.0 + boards.pi5.block.1);
         assert!(boards.pi5.crash.0 >= 0x8_0000);
-        assert!(boards.pi5.hash.0 + boards.pi5.hash.1 <= pi5_low);
-        assert!(boards.pi5.hash.0 + boards.pi5.hash.1 < 2 * (1 << 30));
-        assert_eq!(boards.virt.hash, (0x4400_0000, rounded));
+        assert!(boards.pi5.pool.1 - boards.pi5.pool.0 >= one * 2);
+        assert!(boards.pi5.pool.1 < 2 * (1 << 30));
+        assert_eq!(boards.virt.pool.0, 0x4400_0000);
+        assert_eq!(boards.virt.pool.1, virt_end);
         assert_eq!(boards.virt.block, (0x4300_0000, 0x100_0000));
         assert_eq!(boards.virt.crash, (0x4200_0000, 8192));
         assert_eq!(
-            boards.virt.hash.0,
+            boards.virt.pool.0,
             boards.virt.block.0 + boards.virt.block.1
         );
-        assert!(boards.virt.hash.0 > boards.virt.crash.0 + boards.virt.crash.1);
-        assert!(boards.virt.hash.0 + boards.virt.hash.1 <= virt_end);
+        assert!(boards.virt.pool.0 > boards.virt.crash.0 + boards.virt.crash.1);
+        assert!(boards.virt.pool.1 - boards.virt.pool.0 >= one * 2);
         assert!(no_overlap(boards.pi4.crash, boards.pi4.block));
         assert!(no_overlap(boards.pi4.block, boards.pi4.hdmi));
-        assert!(no_overlap(boards.pi4.hdmi, boards.pi4.hash));
-        assert!(no_overlap(boards.pi4.crash, boards.pi4.hash));
-        assert!(no_overlap(boards.pi5.crash, boards.pi5.hash));
-        assert!(no_overlap(boards.pi5.block, boards.pi5.hash));
-        assert!(no_overlap(boards.virt.crash, boards.virt.hash));
-        assert!(no_overlap(boards.virt.block, boards.virt.hash));
+        assert!(no_overlap(
+            boards.pi4.hdmi,
+            (boards.pi4.pool.0, boards.pi4.pool.1 - boards.pi4.pool.0)
+        ));
+        assert!(no_overlap(boards.pi4.crash, (boards.pi4.pool.0, 1)));
+        assert!(no_overlap(boards.pi5.crash, (boards.pi5.pool.0, 1)));
+        assert!(no_overlap(boards.pi5.block, (boards.pi5.pool.0, 1)));
+        assert!(no_overlap(boards.virt.crash, (boards.virt.pool.0, 1)));
+        assert!(no_overlap(boards.virt.block, (boards.virt.pool.0, 1)));
     }
 
     struct Board {
         crash: (u64, u64),
         block: (u64, u64),
-        hash: (u64, u64),
+        pool: (u64, u64),
         hdmi: (u64, u64),
     }
 
@@ -1650,6 +1686,29 @@ example.com
         pi4: Board,
         pi5: Board,
         virt: Board,
+    }
+
+    fn pool_bounds(text: &str) -> (u64, u64) {
+        let start = assign_symbol(text, "__hash_pool_start");
+        let end = assign_symbol(text, "__hash_pool_end");
+        (start, end)
+    }
+
+    fn assign_symbol(text: &str, name: &str) -> u64 {
+        let marker = format!("{name} = ");
+        let at = text
+            .find(&marker)
+            .unwrap_or_else(|| panic!("missing {name}"));
+        let rest = text[at + marker.len()..].trim_start();
+        if rest.starts_with("__hdmi_fb_end") || rest.starts_with("__block_end") {
+            return 0;
+        }
+        let tok = rest
+            .split(|c: char| c == ';' || c.is_whitespace())
+            .next()
+            .unwrap();
+        let addr = u64::from_str_radix(tok.trim_start_matches("0x"), 16).unwrap();
+        addr & !0xFFFF_0000_0000_0000
     }
 
     fn read_boards() -> Boards {
@@ -1660,32 +1719,43 @@ example.com
         let virt_rs = std::fs::read_to_string(root.join("virt/mod.rs")).unwrap();
         assert!(virt_rs.contains("const RAM_START: u64 = 0x4000_0000;"));
         assert!(virt_rs.contains("const RAM_END: u64 = 0x4000_0000 + 512 * 1024 * 1024;"));
-        assert!(pi4.contains("ASSERT(__hash_start >= __hdmi_fb_end"));
-        assert!(pi4.contains("ASSERT(__hash_start > __heap_end"));
-        assert!(pi4.contains("ASSERT(__hash_start > __crash_end"));
+        assert!(!pi4.contains(".hashes"));
+        assert!(!pi5.contains(".hashes"));
+        assert!(!virt.contains(".hashes"));
+        assert!(pi4.contains("ASSERT(__hash_pool_start >= __hdmi_fb_end"));
+        assert!(pi4.contains("ASSERT(__hash_pool_start > __heap_end"));
+        assert!(pi4.contains("ASSERT(__hash_pool_start > __crash_end"));
         assert!(pi4.contains("0xFFFF00003B400000"));
-        assert!(pi5.contains("ASSERT(__hash_start == __block_end"));
-        assert!(pi5.contains("ASSERT(__hash_start > __heap_end"));
+        assert!(pi4.contains("__hash_pool_start = __hdmi_fb_end"));
+        assert!(pi5.contains("ASSERT(__hash_pool_start == __block_end"));
+        assert!(pi5.contains("ASSERT(__hash_pool_start > __heap_end"));
         assert!(pi5.contains("0xFFFF00003F800000"));
-        assert!(virt.contains("ASSERT(__hash_start == __block_end"));
-        assert!(virt.contains("ASSERT(__hash_end <= 0xFFFF000060000000"));
+        assert!(virt.contains("ASSERT(__hash_pool_start == __block_end"));
+        assert!(virt.contains("ASSERT(__hash_pool_end <= 0xFFFF000060000000"));
+        let pi4_hdmi = section(&pi4, ".hdmi_fb");
+        let pi4_block = section(&pi4, ".block");
+        let pi5_block = section(&pi5, ".block");
+        let virt_block = section(&virt, ".block");
+        let pi4_pool_end = pool_bounds(&pi4).1;
+        let pi5_pool_end = pool_bounds(&pi5).1;
+        let virt_pool_end = pool_bounds(&virt).1;
         Boards {
             pi4: Board {
                 crash: section(&pi4, ".crash"),
-                block: section(&pi4, ".block"),
-                hash: section(&pi4, ".hashes"),
-                hdmi: section(&pi4, ".hdmi_fb"),
+                block: pi4_block,
+                pool: (pi4_hdmi.0 + pi4_hdmi.1, pi4_pool_end),
+                hdmi: pi4_hdmi,
             },
             pi5: Board {
                 crash: section(&pi5, ".crash"),
-                block: section(&pi5, ".block"),
-                hash: section(&pi5, ".hashes"),
+                block: pi5_block,
+                pool: (pi5_block.0 + pi5_block.1, pi5_pool_end),
                 hdmi: (0, 0),
             },
             virt: Board {
                 crash: section(&virt, ".crash"),
-                block: section(&virt, ".block"),
-                hash: section(&virt, ".hashes"),
+                block: virt_block,
+                pool: (virt_block.0 + virt_block.1, virt_pool_end),
                 hdmi: (0, 0),
             },
         }

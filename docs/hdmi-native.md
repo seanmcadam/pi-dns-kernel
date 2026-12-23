@@ -178,7 +178,7 @@ not already scanning.
 The scanout is the linker section `.hdmi_fb` at physical `0x0600_0000`,
 8 MiB, `NOLOAD`. That address is `__block_end`: the block table at
 `0x0400_0000` is 32 MiB. The crash slot at `0x0200_0000` is not used.
-The sorted-hash table is the next object, at `0x0680_0000`, and is not
+The hash pool starts at `0x0680_0000`, after this scanout, and is not
 part of the framebuffer. The HVS bus address is the physical address
 with `0xC0000000` set (`0xC6000000`). The existing console paints it.
 XRGB stores use the painter's swapped form so red is `0x00FF0000`.

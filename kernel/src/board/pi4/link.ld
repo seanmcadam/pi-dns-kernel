@@ -112,8 +112,8 @@ SECTIONS
 
     /* HDMI scanout. 8 MiB is four 2 MiB blocks: one 1920x1080 XRGB frame
        is 8,294,400 bytes, and the strict map retargets whole 2 MiB blocks
-       to non-cacheable. Not loaded and not zeroed. The sorted-hash table
-       is the next object. */
+       to non-cacheable. Not loaded and not zeroed. The hash pool starts
+       at the first byte after this scanout. */
     .hdmi_fb 0xFFFF000006000000 (NOLOAD) :
     {
         __hdmi_fb_start = .;
@@ -124,21 +124,16 @@ SECTIONS
     ASSERT(__hdmi_fb_start > __heap_end, "hdmi fb overlaps the heap")
     ASSERT(__hdmi_fb_end - __hdmi_fb_start == 0x800000, "hdmi fb size")
 
-    /* Two sorted-hash copies. 17,000,000 names are 136,000,000 bytes each.
-       Pair head 8, half head 32: raw size 272,000,072, rounded to a 2 MiB
-       map block (0x10400000). Starts at the first byte after the scanout.
-       The default gpu_mem on a Pi 4 with 1 GiB or more is 76 MiB at the
-       top of the first 1 GiB, so ARM RAM in that gigabyte ends at
-       0x3B400000. config.txt does not set gpu_mem. Not loaded, not zeroed. */
-    .hashes 0xFFFF000006800000 (NOLOAD) :
-    {
-        __hash_start = .;
-        . += 0x10400000;
-        __hash_end = .;
-    }
-    ASSERT(__hash_start >= __hdmi_fb_end, "hash table overlaps hdmi")
-    ASSERT(__hash_start > __heap_end, "hash table overlaps the heap")
-    ASSERT(__hash_start > __crash_end, "hash table overlaps crash")
-    ASSERT(__hash_end - __hash_start == 0x10400000, "hash region size")
-    ASSERT(__hash_end <= 0xFFFF00003B400000, "hash table overlaps the GPU split")
+    /* DNS block-list halves are allocated from this RAM at runtime.
+       The pool is not a linker reservation and is not zeroed at boot.
+       It starts after the scanout. The default gpu_mem on a Pi 4 with
+       1 GiB or more is 76 MiB at the top of the first 1 GiB, so ARM RAM
+       in that gigabyte ends at 0x3B400000. config.txt does not set gpu_mem. */
+    __hash_pool_start = __hdmi_fb_end;
+    __hash_pool_end = 0xFFFF00003B400000;
+    ASSERT(__hash_pool_start >= __hdmi_fb_end, "hash pool overlaps hdmi")
+    ASSERT(__hash_pool_start > __heap_end, "hash pool overlaps the heap")
+    ASSERT(__hash_pool_start > __crash_end, "hash pool overlaps crash")
+    ASSERT(__hash_pool_end > __hash_pool_start, "hash pool is empty")
+    ASSERT(__hash_pool_end <= 0xFFFF00003B400000, "hash pool overlaps the GPU split")
 }
