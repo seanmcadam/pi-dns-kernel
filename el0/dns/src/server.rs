@@ -514,7 +514,6 @@ fn handle_bytes(
     }
     let question = &query.questions[0];
     let name = normalize_name(&question.name);
-    post_query(&name);
     let qtype = question.qtype as u16;
     traffic.note(name.as_bytes(), qtype, &ip);
     let qclass = question.qclass as u16;
@@ -1483,24 +1482,6 @@ fn post_bytes(bytes: &[u8]) {
     let _ = sys(LOG_POST, bytes.as_ptr() as u64, len as u64, 0, 0, 0, 0);
 }
 
-fn post_query(name: &str) {
-    let mut buf = [0u8; 64];
-    let prefix = b"dns query ";
-    let bytes = name.as_bytes();
-    let take = bytes.len().min(buf.len() - prefix.len());
-    buf[..prefix.len()].copy_from_slice(prefix);
-    buf[prefix.len()..prefix.len() + take].copy_from_slice(&bytes[..take]);
-    let _ = sys(
-        LOG_POST,
-        buf.as_ptr() as u64,
-        (prefix.len() + take) as u64,
-        0,
-        0,
-        0,
-        0,
-    );
-}
-
 fn log_line(text: &str) -> i64 {
     let bytes = text.as_bytes();
     let len = bytes.len().min(120);
@@ -1517,5 +1498,17 @@ mod tests {
         assert!(forward_room(super::MAX_PENDING - 1));
         assert!(!forward_room(super::MAX_PENDING));
         assert_eq!(super::MAX_PENDING, 128);
+    }
+
+    #[test]
+    fn query_names_stay_off_the_shared_log() {
+        let src = include_str!("server.rs");
+        let live = src.split("#[cfg(test)]").next().unwrap();
+        let query_prefix = concat!("dns ", "query ");
+        assert!(!live.contains(query_prefix));
+        assert!(!live.contains("fn post_query"));
+        assert!(live.contains("traffic.note(name.as_bytes(), qtype, &ip)"));
+        assert!(live.contains("post_bytes(&buf[..n])"));
+        assert!(live.contains("dns upstream timeout "));
     }
 }

@@ -111,4 +111,15 @@ mod tests {
         assert_eq!(parsed.answers[0].name, "www.example.com");
         assert_eq!(parsed.answers[1].name, "example.com");
     }
+
+    #[test]
+    fn resolver_keeps_query_names_off_the_shared_log() {
+        let src = include_str!("../../el0/dns/src/server.rs");
+        let live = src.split("#[cfg(test)]").next().unwrap();
+        let query_prefix = concat!("dns ", "query ");
+        assert!(!live.contains(query_prefix));
+        assert!(!live.contains("fn post_query"));
+        assert!(live.contains("traffic.note(name.as_bytes(), qtype, &ip)"));
+        assert!(live.contains("dns upstream timeout "));
+    }
 }
