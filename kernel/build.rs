@@ -537,7 +537,9 @@ fn compile_panic_rt(out_dir: &Path, manifest_dir: &Path, rustc: &str) -> (PathBu
     println!("cargo:rerun-if-changed={}", src.display());
     println!(
         "cargo:rerun-if-changed={}",
-        manifest_dir.join("../el0/user-common/panic_line.rs").display()
+        manifest_dir
+            .join("../el0/user-common/panic_line.rs")
+            .display()
     );
     let minfmt = compile_minfmt(out_dir, manifest_dir, rustc);
     let out = out_dir.join("libpanic_rt.rlib");
