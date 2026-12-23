@@ -5,74 +5,7 @@
 //! outside that window, or a store into EL0 code, returns an error and does
 //! not touch the address.
 //!
-//! x8 is the number. x0-x5 are the arguments. The result is x0.
-//!   4  time_ms
-//!   5  udp_bind(port) -> fd
-//!   6  udp_recv(fd, buf, cap, addr) -> len. addr is 8 bytes: ipv4, port be, pad
-//!   7  udp_send(fd, buf, len, ip, port). ip is the address as a big-endian u32
-//!   8  tcp_listen(port) -> fd
-//!   9  tcp_accept(fd) -> fd
-//!  10  tcp_recv(fd, buf, cap, flags) -> len, or 0 when the peer has closed.
-//!      flags 1 returns -11 instead of sleeping when the buffer is empty.
-//!  11  tcp_send(fd, buf, len) -> len
-//!  12  tcp_close(fd)
-//!  13  config_records(buf, cap) -> len
-//!  14  config_upstreams(buf, cap) -> len
-//!  15  config_blocklist(buf, cap) -> len
-//!  16  config_cache_size
-//!  17  set_cache_entries(n)
-//!  18  auth(user, user_len, pass, pass_len) -> 0 if the pair matches.
-//!      The compare does not stop at the first mismatch. A guess longer
-//!      than [`config::AUTH_SECRET_MAX`] is rejected before that compare.
-//!  19  config_add(buf, len). buf is "name TYPE value ttl"
-//!  20  config_remove(buf, len) -> 0 removed, 1 not found
-//!  21  uptime_secs
-//!  22  cache_entries
-//!  23  fault_guard. Lab build only. Does not return. Release returns -1.
-//!  24  fault_text. Lab build only. Does not return. Release returns -1.
-//!  25  http_info(buf, cap) -> "port username"
-//!  26  tick_hz
-//!  27  debug_spin. Lab build only. Arms the EL0 task that never yields.
-//!      Release returns -1.
-//!  28  log_post(ptr, len) -> 0 queued, 1 dropped. Never waits.
-//!  29  log_drain(buf, cap) -> len, or 0. Bytes are level, flags, text.
-//!  30  log_emit(ptr, len). UART plus the recent-log buffer.
-//!  31  log_recent(buf, cap) -> len
-//!  32  file_read(name, name_len, buf, cap) -> len
-//!  33  file_write(name, name_len, buf, len, flags). flags 1 appends.
-//!      Log task only, and only the name `LOG.TXT`. Any other task or name
-//!      returns -4 and does not write.
-//!  55  display_io(op, a, b, c). HDMI mailbox and framebuffer, plus VNC settings.
-//!  56  display_set(vnc, port, pass, pass_len, hdmi, err). Queues start or stop.
-//!  57  set_dns_top(ptr, len). DNS task publishes the fixed top-N blob.
-//!  58  power(action). HTTP task. 0 queries, 1 queues shutdown, 2 queues reboot.
-//!  59  vnc_ctrl(op). HTTP task. 0 queries the live process, 1 queues start, 2 queues stop.
-//!  60  set_upstream_health(ptr, len). DNS task. count, then count*(ipv4, up).
-//!  61  upstream_health(buf, cap) -> len of that blob. Empty until the first publish.
-//!  62  config_probe_secs. Upstream health-probe interval, 1..=3600.
-//!  63  net_ready. 1 once the interface has an address, else 0.
-//!  64  net_counters(buf, cap) -> 48. Six little-endian u64s:
-//!      nic_irqs, blk_irqs, rx_packets, tx_packets, net_busy_ms, net_idle_ms.
-//!  65  set_dns_load(inflight, timeouts, forward_full, reply_drops). DNS task.
-//!      Pending count, upstream timeouts, forward-table full events, and
-//!      client replies that the UDP queue would not take.
-//!  66  net_extra(buf, cap)
-//!  67  firmware(op, ...). Staged SD updates. Op 10 promotes, op 11 rolls back. See `fw::syscall`.
-//!  68  sd_status(buf, cap)
-//!  69  hdmi_console(buf, cap) -> 836. Four little-endian u32s
-//!      (state, width, height, recoveries), then 80 bytes of `hdmi_diag`,
-//!      then 192 bytes of `hdmi_last_shut`, then 192 bytes of `hdmi_regs`,
-//!      then 16 bytes of `hdmi_port`, then 240 bytes of `vclog` (the first
-//!      line), then a little-endian u32 `vclog_bytes`, then 96 bytes of
-//!      `vclog_status`. The texts are NUL padded. State 0 none, 1 up,
-//!      2 fallback, 3 released. Virt and Pi 5 return zeros and `none`.
-//!  73  board(ptr, cap) -> 40. revision u32, model[16], source[16].
-//!  72  boot(op, kind, ptr, cap). Op 0 arms a test: kind 1 hangs without
-//!      resetting, kind 2 marks this boot failed and reboots. Op 1 copies
-//!      80 status bytes. HTTP task only for op 0.
-//!  70  vclog_read(buf, cap, offset) -> n. The next bytes of the rendered
-//!      firmware log (`vclog -m`, then `vclog -a`). `cap` is at most 4096.
-//!      0 is the end. Virt and Pi 5 return 0.
+//! The syscall table is in `ARCHITECTURE.md`.
 //!
 //! Each EL0 task has its own fd table. The scheduler selects it before eret.
 

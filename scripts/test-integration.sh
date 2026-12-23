@@ -3951,9 +3951,8 @@ fi # selector
 if want 75; then # selector
 echo ""
 echo "Test 75: Log task pointer in its unmapped heap returns -2"
-# The first guest keeps running for later tests, so only the boot up to
-# the first ready line is this probe. A later fault in that session is
-# not this call.
+# Only the boot up to the first ready line is this probe. A later fault
+# in that session is not this call.
 if python3 - qemu/boot-output.txt <<'PY'
 import sys
 text = open(sys.argv[1], errors="replace").read()

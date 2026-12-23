@@ -77,7 +77,7 @@ pub const HPD_COLD_POLL_MS: u64 = 10;
 pub const HPD_STABLE_SAMPLES: u8 = 3;
 pub const HPD_STABLE_GAP_MS: u64 = 100;
 
-/// `display.hdmi_warm_fw_reprobe`. 0 keeps the 0.2.24 path.
+/// `display.hdmi_warm_fw_reprobe`. 0 keeps the legacy path.
 pub const FW_REPROBE_OFF: u8 = 0;
 /// Ask the firmware to allocate a framebuffer once hot-plug is stable.
 pub const FW_REPROBE_ALLOC: u8 = 1;

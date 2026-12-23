@@ -1729,7 +1729,7 @@ enum ShutdownRecordStatus {
 /// Previous boot's shutdown record status (for /debug exposure and delayed logging).
 static mut PREV_SHUTDOWN_STATUS: ShutdownRecordStatus = ShutdownRecordStatus::None;
 
-/// Get previous shutdown record for /debug display (single line, <=80 chars).
+/// Get previous shutdown record for /debug display.
 pub fn get_prev_shutdown_status() -> alloc::string::String {
     use alloc::format;
     let status = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(PREV_SHUTDOWN_STATUS)) };

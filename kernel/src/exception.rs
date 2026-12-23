@@ -1,13 +1,13 @@
 //! Exception reports.
 //!
 //! `exception_handler` is the target of every vector in `exception.s` except
-//! the IRQ and EL0 sync entries. It prints a fault report on the UART and
-//! halts. It does not allocate: the fault may be inside the allocator. It
-//! does not wait on a lock. One short line is copied into the log queue
-//! only when that lock is free and the log task is up. The UART report is
-//! the record that survives a halt. `LOG.TXT` is updated only if some other
-//! core still runs the log task and drains the queue. A nested fault prints
-//! one fixed line and halts, without walking the register frame again.
+//! the IRQ and EL0 sync entries. It does not allocate: the fault may be
+//! inside the allocator. It does not wait on a lock. One short line is
+//! copied into the log queue only when that lock is free and the log task
+//! is up. The UART report is the record that survives a halt. `LOG.TXT` is
+//! updated only if some other core still runs the log task and drains the
+//! queue. A nested fault prints one fixed line and halts, without walking
+//! the register frame again.
 
 core::arch::global_asm!(include_str!("exception.s"));
 
@@ -135,9 +135,7 @@ static mut PROBE_RECOVER: u64 = 0;
 
 /// Read one word. An external abort returns `None` instead of halting.
 ///
-/// Only the caller that stored `PROBE_RECOVER` is resumed. A fault on
-/// another core during that window would resume there too, so this is for
-/// the boot probe, before other cores run device code.
+/// A fault on another core during that window would resume there too.
 pub fn read_u32_catching(addr: *const u32) -> Option<u32> {
     let value: u32;
     let failed: u64;
@@ -174,8 +172,7 @@ pub fn read_u32_catching(addr: *const u32) -> Option<u32> {
 
 /// Store one word. An external abort returns `false` instead of halting.
 ///
-/// Same window as [`read_u32_catching`]: the boot core, before other cores
-/// run device code.
+/// Same window as [`read_u32_catching`].
 pub fn write_u32_catching(addr: *mut u32, value: u32) -> bool {
     let failed: u64;
     let recover: u64;

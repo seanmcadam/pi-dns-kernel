@@ -41,7 +41,7 @@ All together: `cargo test --lib`
 
 `./scripts/test-integration.sh` is the suite. What it covers is in `ARCHITECTURE.md` (Version, build, and tests).
 
-Pass test numbers or a group name to run a subset (`./scripts/test-integration.sh 57`, `./scripts/test-integration.sh block`). `./scripts/test-integration.sh --list` prints the numbers and groups. With no arguments the script runs the full suite, which is what CI runs. The numbers are 1–31 and 52–74.
+Pass test numbers or a group name to run a subset (`./scripts/test-integration.sh 57`, `./scripts/test-integration.sh block`). `./scripts/test-integration.sh --list` prints the numbers and groups. With no arguments the script runs the full suite, which is what CI runs. The numbers are 1–31 and 52–76.
 
 #### Pi 5 stage
 

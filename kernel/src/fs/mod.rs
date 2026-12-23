@@ -64,7 +64,7 @@ static FS: Mutex<Option<Mgr>> = Mutex::new(None);
 
 /// Where the last walk of one file stopped. Opening a file starts the
 /// FAT chain over, so a 1 KiB append at the end of a multi-megabyte list
-/// would otherwise reread every cluster. Touched only while `FS` is held.
+/// would otherwise reread every cluster.
 struct ChainHint {
     name: [u8; 16],
     name_n: u8,
