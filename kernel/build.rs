@@ -55,14 +55,15 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_BOARD_VIRT");
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_BOARD_PI4");
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_BOARD_PI5");
-    build_user(&out_dir, &manifest_dir);
-    build_dns(&out_dir, &manifest_dir);
-    build_http(&out_dir, &manifest_dir);
-    build_block(&out_dir, &manifest_dir);
-    build_log(&out_dir, &manifest_dir);
-    build_telnet(&out_dir, &manifest_dir);
-    build_ntp(&out_dir, &manifest_dir);
     let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+    let (panic_rt, minfmt) = compile_panic_rt(&out_dir, &manifest_dir, &rustc);
+    build_user(&out_dir, &manifest_dir, &rustc, &panic_rt, &minfmt);
+    build_dns(&out_dir, &manifest_dir, &rustc, &panic_rt, &minfmt);
+    build_http(&out_dir, &manifest_dir, &rustc, &panic_rt, &minfmt);
+    build_block(&out_dir, &manifest_dir);
+    build_log(&out_dir, &manifest_dir, &rustc, &panic_rt, &minfmt);
+    build_telnet(&out_dir, &manifest_dir, &rustc, &panic_rt, &minfmt);
+    build_ntp(&out_dir, &manifest_dir, &rustc, &panic_rt, &minfmt);
     let rfb = out_dir.join("librfb.rlib");
     let console = out_dir.join("libdisplay_console.rlib");
     compile_rlib(&rustc, &manifest_dir.join("../rfb/src/lib.rs"), "rfb", &rfb);
@@ -72,13 +73,28 @@ fn main() {
         "display_console",
         &console,
     );
-    build_vnc(&out_dir, &manifest_dir, &rustc, &rfb, &console);
+    build_vnc(
+        &out_dir,
+        &manifest_dir,
+        &rustc,
+        &rfb,
+        &console,
+        &panic_rt,
+        &minfmt,
+    );
     if env::var("CARGO_FEATURE_BOARD_PI4").is_ok() || env::var("CARGO_FEATURE_BOARD_PI5").is_ok() {
-        build_hdmi(&out_dir, &manifest_dir, &rustc, &console);
+        build_hdmi(
+            &out_dir,
+            &manifest_dir,
+            &rustc,
+            &console,
+            &panic_rt,
+            &minfmt,
+        );
     }
 }
 
-fn build_user(out_dir: &Path, manifest_dir: &Path) {
+fn build_user(out_dir: &Path, manifest_dir: &Path, rustc: &str, panic_rt: &Path, minfmt: &Path) {
     let user_dir = manifest_dir.join("../user-test");
     let src = user_dir.join("src/main.rs");
     let link = manifest_dir.join("../user-common/link.ld");
@@ -93,11 +109,9 @@ fn build_user(out_dir: &Path, manifest_dir: &Path) {
         manifest_dir.join("../user-common/thread.rs").display()
     );
 
-    let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
-    let (panic_rt, minfmt) = compile_panic_rt(out_dir, manifest_dir, &rustc);
     link_el0(
         out_dir,
-        &rustc,
+        rustc,
         &src,
         &link,
         "user",
@@ -110,7 +124,7 @@ fn build_user(out_dir: &Path, manifest_dir: &Path) {
     );
 }
 
-fn build_dns(out_dir: &Path, manifest_dir: &Path) {
+fn build_dns(out_dir: &Path, manifest_dir: &Path, rustc: &str, panic_rt: &Path, minfmt: &Path) {
     let dir = manifest_dir.join("../dns-el0");
     for rel in [
         "src/main.rs",
@@ -135,11 +149,9 @@ fn build_dns(out_dir: &Path, manifest_dir: &Path) {
     );
     watch_version(manifest_dir);
 
-    let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
-    let (panic_rt, minfmt) = compile_panic_rt(out_dir, manifest_dir, &rustc);
     let version = out_dir.join("libversion.rlib");
     compile_rlib(
-        &rustc,
+        rustc,
         &manifest_dir.join("../version/src/lib.rs"),
         "version",
         &version,
@@ -147,13 +159,13 @@ fn build_dns(out_dir: &Path, manifest_dir: &Path) {
     let proto = out_dir.join("libdns_protocol.rlib");
     let cache = out_dir.join("libdns_cache.rlib");
     compile_rlib(
-        &rustc,
+        rustc,
         &manifest_dir.join("../dns-protocol/src/lib.rs"),
         "dns_protocol",
         &proto,
     );
     compile_rlib(
-        &rustc,
+        rustc,
         &manifest_dir.join("../dns-cache/src/lib.rs"),
         "dns_cache",
         &cache,
@@ -161,7 +173,7 @@ fn build_dns(out_dir: &Path, manifest_dir: &Path) {
 
     link_el0(
         out_dir,
-        &rustc,
+        rustc,
         &dir.join("src/main.rs"),
         &manifest_dir.join("../user-common/link.ld"),
         "dns",
@@ -177,7 +189,7 @@ fn build_dns(out_dir: &Path, manifest_dir: &Path) {
     );
 }
 
-fn build_http(out_dir: &Path, manifest_dir: &Path) {
+fn build_http(out_dir: &Path, manifest_dir: &Path, rustc: &str, panic_rt: &Path, minfmt: &Path) {
     let dir = manifest_dir.join("../http-el0");
     for rel in ["src/main.rs", "src/server.rs", "src/firmware.rs"] {
         println!("cargo:rerun-if-changed={}", dir.join(rel).display());
@@ -196,32 +208,30 @@ fn build_http(out_dir: &Path, manifest_dir: &Path) {
         "cargo:rerun-if-changed={}",
         manifest_dir.join("../config/src/lib.rs").display()
     );
-    let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
-    let (panic_rt, minfmt) = compile_panic_rt(out_dir, manifest_dir, &rustc);
     let version = out_dir.join("libversion.rlib");
     compile_rlib(
-        &rustc,
+        rustc,
         &manifest_dir.join("../version/src/lib.rs"),
         "version",
         &version,
     );
     let http = out_dir.join("libhttp_server.rlib");
     compile_rlib(
-        &rustc,
+        rustc,
         &manifest_dir.join("../http-server/src/lib.rs"),
         "http_server",
         &http,
     );
     let config_rlib = out_dir.join("libconfig_http.rlib");
     compile_rlib(
-        &rustc,
+        rustc,
         &manifest_dir.join("../config/src/lib.rs"),
         "config",
         &config_rlib,
     );
     link_el0(
         out_dir,
-        &rustc,
+        rustc,
         &dir.join("src/main.rs"),
         &manifest_dir.join("../user-common/link.ld"),
         "http",
@@ -237,17 +247,15 @@ fn build_http(out_dir: &Path, manifest_dir: &Path) {
     );
 }
 
-fn build_log(out_dir: &Path, manifest_dir: &Path) {
+fn build_log(out_dir: &Path, manifest_dir: &Path, rustc: &str, panic_rt: &Path, minfmt: &Path) {
     let dir = manifest_dir.join("../log-el0");
     {
         let rel = "src/main.rs";
         println!("cargo:rerun-if-changed={}", dir.join(rel).display());
     }
-    let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
-    let (panic_rt, minfmt) = compile_panic_rt(out_dir, manifest_dir, &rustc);
     link_el0(
         out_dir,
-        &rustc,
+        rustc,
         &dir.join("src/main.rs"),
         &manifest_dir.join("../user-common/link.ld"),
         "log",
@@ -260,7 +268,7 @@ fn build_log(out_dir: &Path, manifest_dir: &Path) {
     );
 }
 
-fn build_telnet(out_dir: &Path, manifest_dir: &Path) {
+fn build_telnet(out_dir: &Path, manifest_dir: &Path, rustc: &str, panic_rt: &Path, minfmt: &Path) {
     let dir = manifest_dir.join("../telnet-el0");
     {
         let rel = "src/main.rs";
@@ -270,11 +278,9 @@ fn build_telnet(out_dir: &Path, manifest_dir: &Path) {
         "cargo:rerun-if-changed={}",
         manifest_dir.join("../user-common/thread.rs").display()
     );
-    let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
-    let (panic_rt, minfmt) = compile_panic_rt(out_dir, manifest_dir, &rustc);
     link_el0(
         out_dir,
-        &rustc,
+        rustc,
         &dir.join("src/main.rs"),
         &manifest_dir.join("../user-common/link.ld"),
         "telnet",
@@ -287,7 +293,7 @@ fn build_telnet(out_dir: &Path, manifest_dir: &Path) {
     );
 }
 
-fn build_ntp(out_dir: &Path, manifest_dir: &Path) {
+fn build_ntp(out_dir: &Path, manifest_dir: &Path, rustc: &str, panic_rt: &Path, minfmt: &Path) {
     let dir = manifest_dir.join("../ntp-el0");
     println!(
         "cargo:rerun-if-changed={}",
@@ -297,18 +303,16 @@ fn build_ntp(out_dir: &Path, manifest_dir: &Path) {
         "cargo:rerun-if-changed={}",
         manifest_dir.join("../ntp/src/lib.rs").display()
     );
-    let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
-    let (panic_rt, minfmt) = compile_panic_rt(out_dir, manifest_dir, &rustc);
     let ntp_rlib = out_dir.join("libntp_el0.rlib");
     compile_rlib(
-        &rustc,
+        rustc,
         &manifest_dir.join("../ntp/src/lib.rs"),
         "ntp",
         &ntp_rlib,
     );
     link_el0(
         out_dir,
-        &rustc,
+        rustc,
         &dir.join("src/main.rs"),
         &manifest_dir.join("../user-common/link.ld"),
         "ntp",
@@ -322,7 +326,15 @@ fn build_ntp(out_dir: &Path, manifest_dir: &Path) {
     );
 }
 
-fn build_vnc(out_dir: &Path, manifest_dir: &Path, rustc: &str, rfb: &Path, console: &Path) {
+fn build_vnc(
+    out_dir: &Path,
+    manifest_dir: &Path,
+    rustc: &str,
+    rfb: &Path,
+    console: &Path,
+    panic_rt: &Path,
+    minfmt: &Path,
+) {
     let dir = manifest_dir.join("../vnc-el0");
     {
         let rel = "src/main.rs";
@@ -346,7 +358,6 @@ fn build_vnc(out_dir: &Path, manifest_dir: &Path, rustc: &str, rfb: &Path, conso
             .join("../display-console/src/font.rs")
             .display()
     );
-    let (panic_rt, minfmt) = compile_panic_rt(out_dir, manifest_dir, rustc);
     link_el0(
         out_dir,
         rustc,
@@ -364,7 +375,14 @@ fn build_vnc(out_dir: &Path, manifest_dir: &Path, rustc: &str, rfb: &Path, conso
     );
 }
 
-fn build_hdmi(out_dir: &Path, manifest_dir: &Path, rustc: &str, console: &Path) {
+fn build_hdmi(
+    out_dir: &Path,
+    manifest_dir: &Path,
+    rustc: &str,
+    console: &Path,
+    panic_rt: &Path,
+    minfmt: &Path,
+) {
     let dir = if env::var("CARGO_FEATURE_BOARD_PI5").is_ok() {
         manifest_dir.join("../hdmi-el0/pi5")
     } else {
@@ -382,7 +400,6 @@ fn build_hdmi(out_dir: &Path, manifest_dir: &Path, rustc: &str, console: &Path) 
         "cargo:rerun-if-changed={}",
         manifest_dir.join("../display-console/src/lib.rs").display()
     );
-    let (panic_rt, minfmt) = compile_panic_rt(out_dir, manifest_dir, rustc);
     link_el0(
         out_dir,
         rustc,
@@ -470,7 +487,18 @@ fn link_el0(
     if !status.success() {
         panic!("{name} objcopy failed");
     }
-    let sections = elf_sections(&elf);
+    write_user_meta(out_dir, &elf, name, name, code_limit, data_limit);
+}
+
+fn write_user_meta(
+    out_dir: &Path,
+    elf: &Path,
+    label: &str,
+    meta: &str,
+    code_limit: u64,
+    data_limit: u64,
+) {
+    let sections = elf_sections(elf);
     let data_base = 0x1_0009_0000u64;
     let mut data_off = 0usize;
     let mut data_len = 0usize;
@@ -489,7 +517,7 @@ fn link_el0(
         let in_data = *addr >= data_base && end <= data_limit;
         if !in_code && !in_data {
             panic!(
-                "{name} section {sec_name} at {addr:#x} size {size:#x} is outside the user window"
+                "{label} section {sec_name} at {addr:#x} size {size:#x} is outside the user window"
             );
         }
         if sec_name == ".data" {
@@ -498,9 +526,9 @@ fn link_el0(
             data_place = (*addr - data_base) as usize;
         }
     }
-    let prefix = name.to_uppercase();
+    let prefix = meta.to_uppercase();
     fs::write(
-        out_dir.join(format!("{name}_meta.rs")),
+        out_dir.join(format!("{meta}_meta.rs")),
         format!(
             "const {prefix}_DATA_OFF: usize = {data_off};\nconst {prefix}_DATA_LEN: usize = {data_len};\nconst {prefix}_DATA_PLACE: usize = {data_place};\n"
         ),
@@ -664,43 +692,14 @@ fn build_block(out_dir: &Path, manifest_dir: &Path) {
     if !status.success() {
         panic!("block-el0 objcopy failed");
     }
-    let sections = elf_sections(&elf);
-    let code_limit = 0x1_0008_0000u64;
-    let data_base = 0x1_0009_0000u64;
-    let data_limit = 0x1_000A_0000u64;
-    let mut data_off = 0usize;
-    let mut data_len = 0usize;
-    let mut data_place = 0usize;
-    for (name, addr, size) in &sections {
-        if *size == 0
-            || *addr == 0
-            || name.starts_with(".comment")
-            || name.starts_with(".ARM")
-            || name.starts_with(".debug")
-        {
-            continue;
-        }
-        let end = addr + size;
-        let in_code = *addr >= 0x1_0000_0000 && end <= code_limit;
-        let in_data = *addr >= data_base && end <= data_limit;
-        if !in_code && !in_data {
-            panic!(
-                "block-el0 section {name} at {addr:#x} size {size:#x} is outside the user window"
-            );
-        }
-        if name == ".data" {
-            data_off = (*addr - 0x1_0000_0000) as usize;
-            data_len = *size as usize;
-            data_place = (*addr - data_base) as usize;
-        }
-    }
-    fs::write(
-        out_dir.join("block_meta.rs"),
-        format!(
-            "const BLOCK_DATA_OFF: usize = {data_off};\nconst BLOCK_DATA_LEN: usize = {data_len};\nconst BLOCK_DATA_PLACE: usize = {data_place};\n"
-        ),
-    )
-    .unwrap();
+    write_user_meta(
+        out_dir,
+        &elf,
+        "block-el0",
+        "block",
+        0x1_0008_0000,
+        0x1_000A_0000,
+    );
 }
 
 fn elf_sections(elf: &Path) -> Vec<(String, u64, u64)> {
