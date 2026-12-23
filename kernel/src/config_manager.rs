@@ -1392,9 +1392,36 @@ fn default_arp_secs() -> u64 {
     }
 }
 
+fn config_not_found(err: &crate::fs::FsError) -> bool {
+    matches!(
+        err,
+        crate::fs::FsError::Io { detail, .. } if detail == "NotFound"
+    )
+}
+
+/// Keep an existing `CONFIG.JSN` that could not be read or parsed.
+/// Development builds run with defaults in memory. First-boot setup
+/// still arms, and neither path writes the file.
+fn keep_unreadable_config() -> Config {
+    log::info!("CONFIG.JSN unreadable, left in place");
+    #[cfg(feature = "first-boot-setup")]
+    {
+        let mut config = default_config();
+        config.http.password.clear();
+        crate::first_boot::arm();
+        log::info!("Using default config");
+        finish_block(config, None)
+    }
+    #[cfg(not(feature = "first-boot-setup"))]
+    {
+        log::info!("Using default config");
+        finish_block(default_config(), None)
+    }
+}
+
 fn load_main() -> Config {
-    if let Ok(text) = crate::fs::read_text(crate::fs::CONFIG_NAME) {
-        match config_from_text(&text) {
+    let disk = match crate::fs::read_text(crate::fs::CONFIG_NAME) {
+        Ok(text) => match config_from_text(&text) {
             Ok(config) => {
                 log::info!("Loaded config from filesystem");
                 #[cfg(feature = "first-boot-setup")]
@@ -1403,9 +1430,20 @@ fn load_main() -> Config {
                 }
                 return finish_block(config, Some(&text));
             }
-            Err(err) => log::info!("CONFIG.JSN unreadable ({err})"),
+            Err(_) => config::main_load::Disk::Unreadable,
+        },
+        Err(err) if config_not_found(&err) => config::main_load::Disk::Missing,
+        Err(_) => config::main_load::Disk::Unreadable,
+    };
+    match config::main_load::decide(disk, cfg!(feature = "first-boot-setup")) {
+        config::main_load::Action::KeepUnreadable | config::main_load::Action::SetupUnreadable => {
+            return keep_unreadable_config();
         }
-    } else if let Ok(text) = crate::fs::read_text(crate::fs::LEGACY_CONFIG) {
+        config::main_load::Action::WriteDefault
+        | config::main_load::Action::SetupMissing
+        | config::main_load::Action::UseFile => {}
+    }
+    if let Ok(text) = crate::fs::read_text(crate::fs::LEGACY_CONFIG) {
         if let Some(config) = parse_legacy(&text) {
             if let Ok(json) = serialize_config(&config) {
                 if crate::fs::write_config(&json).is_ok() {
