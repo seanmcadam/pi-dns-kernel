@@ -38,13 +38,13 @@ mod hdmi_decision;
 #[path = "../../kernel/src/hdmi_phy.rs"]
 mod hdmi_phy;
 
-#[path = "../../dns-el0/src/failover.rs"]
+#[path = "../../el0/dns/src/failover.rs"]
 mod failover;
 
-#[path = "../../dns-el0/src/health.rs"]
+#[path = "../../el0/dns/src/health.rs"]
 mod health;
 
-#[path = "../../dns-el0/src/ipv6.rs"]
+#[path = "../../el0/dns/src/ipv6.rs"]
 mod ipv6;
 
 #[cfg(test)]

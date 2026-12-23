@@ -18,7 +18,7 @@ members = [
     "blocklist",
     "minfmt",
 ]
-exclude = ["user-test", "dns-el0", "block-el0"]
+exclude = ["el0/user-test", "el0/dns", "el0/block"]
 resolver = "2"
 
 [workspace.package]

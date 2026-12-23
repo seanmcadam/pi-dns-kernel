@@ -1,5 +1,5 @@
 // Shared HDMI state machine. Each board file sets BOARD and includes this.
-// Syscall numbers and the `svc #0` wrapper are `user-common/syscall.rs`.
+// Syscall numbers and the `svc #0` wrapper are `el0/user-common/syscall.rs`.
 
 mod syscall {
     #![allow(dead_code)]

@@ -6,7 +6,7 @@
 
 use core::sync::atomic::{AtomicU8, Ordering};
 
-include!("../../user-common/panic_line.rs");
+include!("../../el0/user-common/panic_line.rs");
 
 static DEPTH: AtomicU8 = AtomicU8::new(0);
 

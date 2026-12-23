@@ -47,11 +47,11 @@ fn main() {
     println!("cargo:rerun-if-changed=src/board/virt/link.ld");
     println!("cargo:rerun-if-changed=src/board/pi4/link.ld");
     println!("cargo:rerun-if-changed=src/board/pi5/link.ld");
-    println!("cargo:rerun-if-changed=../user-common/link.ld");
-    println!("cargo:rerun-if-changed=../user-common/start.s");
-    println!("cargo:rerun-if-changed=../user-common/syscall.rs");
-    println!("cargo:rerun-if-changed=../user-common/alloc.rs");
-    println!("cargo:rerun-if-changed=../user-common/thread.rs");
+    println!("cargo:rerun-if-changed=../el0/user-common/link.ld");
+    println!("cargo:rerun-if-changed=../el0/user-common/start.s");
+    println!("cargo:rerun-if-changed=../el0/user-common/syscall.rs");
+    println!("cargo:rerun-if-changed=../el0/user-common/alloc.rs");
+    println!("cargo:rerun-if-changed=../el0/user-common/thread.rs");
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_BOARD_VIRT");
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_BOARD_PI4");
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_BOARD_PI5");
@@ -79,9 +79,9 @@ fn main() {
 }
 
 fn build_user(out_dir: &Path, manifest_dir: &Path) {
-    let user_dir = manifest_dir.join("../user-test");
+    let user_dir = manifest_dir.join("../el0/user-test");
     let src = user_dir.join("src/main.rs");
-    let link = manifest_dir.join("../user-common/link.ld");
+    let link = manifest_dir.join("../el0/user-common/link.ld");
     println!("cargo:rerun-if-changed={}", src.display());
     println!(
         "cargo:rerun-if-changed={}",
@@ -90,7 +90,7 @@ fn build_user(out_dir: &Path, manifest_dir: &Path) {
     println!("cargo:rerun-if-changed={}", link.display());
     println!(
         "cargo:rerun-if-changed={}",
-        manifest_dir.join("../user-common/thread.rs").display()
+        manifest_dir.join("../el0/user-common/thread.rs").display()
     );
 
     let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
@@ -111,7 +111,7 @@ fn build_user(out_dir: &Path, manifest_dir: &Path) {
 }
 
 fn build_dns(out_dir: &Path, manifest_dir: &Path) {
-    let dir = manifest_dir.join("../dns-el0");
+    let dir = manifest_dir.join("../el0/dns");
     for rel in [
         "src/main.rs",
         "src/server.rs",
@@ -123,7 +123,7 @@ fn build_dns(out_dir: &Path, manifest_dir: &Path) {
     }
     println!(
         "cargo:rerun-if-changed={}",
-        manifest_dir.join("../user-common/thread.rs").display()
+        manifest_dir.join("../el0/user-common/thread.rs").display()
     );
     println!(
         "cargo:rerun-if-changed={}",
@@ -163,7 +163,7 @@ fn build_dns(out_dir: &Path, manifest_dir: &Path) {
         out_dir,
         &rustc,
         &dir.join("src/main.rs"),
-        &manifest_dir.join("../user-common/link.ld"),
+        &manifest_dir.join("../el0/user-common/link.ld"),
         "dns",
         &[
             format!("dns_protocol={}", proto.display()),
@@ -178,13 +178,13 @@ fn build_dns(out_dir: &Path, manifest_dir: &Path) {
 }
 
 fn build_http(out_dir: &Path, manifest_dir: &Path) {
-    let dir = manifest_dir.join("../http-el0");
+    let dir = manifest_dir.join("../el0/http");
     for rel in ["src/main.rs", "src/server.rs", "src/firmware.rs"] {
         println!("cargo:rerun-if-changed={}", dir.join(rel).display());
     }
     println!(
         "cargo:rerun-if-changed={}",
-        manifest_dir.join("../user-common/thread.rs").display()
+        manifest_dir.join("../el0/user-common/thread.rs").display()
     );
     println!(
         "cargo:rerun-if-changed={}",
@@ -223,7 +223,7 @@ fn build_http(out_dir: &Path, manifest_dir: &Path) {
         out_dir,
         &rustc,
         &dir.join("src/main.rs"),
-        &manifest_dir.join("../user-common/link.ld"),
+        &manifest_dir.join("../el0/user-common/link.ld"),
         "http",
         &[
             format!("http_server={}", http.display()),
@@ -238,7 +238,7 @@ fn build_http(out_dir: &Path, manifest_dir: &Path) {
 }
 
 fn build_log(out_dir: &Path, manifest_dir: &Path) {
-    let dir = manifest_dir.join("../log-el0");
+    let dir = manifest_dir.join("../el0/log");
     {
         let rel = "src/main.rs";
         println!("cargo:rerun-if-changed={}", dir.join(rel).display());
@@ -249,7 +249,7 @@ fn build_log(out_dir: &Path, manifest_dir: &Path) {
         out_dir,
         &rustc,
         &dir.join("src/main.rs"),
-        &manifest_dir.join("../user-common/link.ld"),
+        &manifest_dir.join("../el0/user-common/link.ld"),
         "log",
         &[
             format!("panic_rt={}", panic_rt.display()),
@@ -261,14 +261,14 @@ fn build_log(out_dir: &Path, manifest_dir: &Path) {
 }
 
 fn build_telnet(out_dir: &Path, manifest_dir: &Path) {
-    let dir = manifest_dir.join("../telnet-el0");
+    let dir = manifest_dir.join("../el0/telnet");
     {
         let rel = "src/main.rs";
         println!("cargo:rerun-if-changed={}", dir.join(rel).display());
     }
     println!(
         "cargo:rerun-if-changed={}",
-        manifest_dir.join("../user-common/thread.rs").display()
+        manifest_dir.join("../el0/user-common/thread.rs").display()
     );
     let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
     let (panic_rt, minfmt) = compile_panic_rt(out_dir, manifest_dir, &rustc);
@@ -276,7 +276,7 @@ fn build_telnet(out_dir: &Path, manifest_dir: &Path) {
         out_dir,
         &rustc,
         &dir.join("src/main.rs"),
-        &manifest_dir.join("../user-common/link.ld"),
+        &manifest_dir.join("../el0/user-common/link.ld"),
         "telnet",
         &[
             format!("panic_rt={}", panic_rt.display()),
@@ -288,7 +288,7 @@ fn build_telnet(out_dir: &Path, manifest_dir: &Path) {
 }
 
 fn build_ntp(out_dir: &Path, manifest_dir: &Path) {
-    let dir = manifest_dir.join("../ntp-el0");
+    let dir = manifest_dir.join("../el0/ntp");
     println!(
         "cargo:rerun-if-changed={}",
         dir.join("src/main.rs").display()
@@ -310,7 +310,7 @@ fn build_ntp(out_dir: &Path, manifest_dir: &Path) {
         out_dir,
         &rustc,
         &dir.join("src/main.rs"),
-        &manifest_dir.join("../user-common/link.ld"),
+        &manifest_dir.join("../el0/user-common/link.ld"),
         "ntp",
         &[
             format!("ntp={}", ntp_rlib.display()),
@@ -323,7 +323,7 @@ fn build_ntp(out_dir: &Path, manifest_dir: &Path) {
 }
 
 fn build_vnc(out_dir: &Path, manifest_dir: &Path, rustc: &str, rfb: &Path, console: &Path) {
-    let dir = manifest_dir.join("../vnc-el0");
+    let dir = manifest_dir.join("../el0/vnc");
     {
         let rel = "src/main.rs";
         println!("cargo:rerun-if-changed={}", dir.join(rel).display());
@@ -351,7 +351,7 @@ fn build_vnc(out_dir: &Path, manifest_dir: &Path, rustc: &str, rfb: &Path, conso
         out_dir,
         rustc,
         &dir.join("src/main.rs"),
-        &manifest_dir.join("../user-common/link.ld"),
+        &manifest_dir.join("../el0/user-common/link.ld"),
         "vnc",
         &[
             format!("rfb={}", rfb.display()),
@@ -366,9 +366,9 @@ fn build_vnc(out_dir: &Path, manifest_dir: &Path, rustc: &str, rfb: &Path, conso
 
 fn build_hdmi(out_dir: &Path, manifest_dir: &Path, rustc: &str, console: &Path) {
     let dir = if env::var("CARGO_FEATURE_BOARD_PI5").is_ok() {
-        manifest_dir.join("../hdmi-el0/pi5")
+        manifest_dir.join("../el0/hdmi/pi5")
     } else {
-        manifest_dir.join("../hdmi-el0/pi4")
+        manifest_dir.join("../el0/hdmi/pi4")
     };
     {
         let rel = "src/main.rs";
@@ -376,7 +376,7 @@ fn build_hdmi(out_dir: &Path, manifest_dir: &Path, rustc: &str, console: &Path) 
     }
     println!(
         "cargo:rerun-if-changed={}",
-        manifest_dir.join("../hdmi-el0/runner.rs").display()
+        manifest_dir.join("../el0/hdmi/runner.rs").display()
     );
     println!(
         "cargo:rerun-if-changed={}",
@@ -387,7 +387,7 @@ fn build_hdmi(out_dir: &Path, manifest_dir: &Path, rustc: &str, console: &Path) 
         out_dir,
         rustc,
         &dir.join("src/main.rs"),
-        &manifest_dir.join("../user-common/link.ld"),
+        &manifest_dir.join("../el0/user-common/link.ld"),
         "hdmi",
         &[
             format!("display_console={}", console.display()),
@@ -533,11 +533,13 @@ fn compile_minfmt(out_dir: &Path, manifest_dir: &Path, rustc: &str) -> PathBuf {
 }
 
 fn compile_panic_rt(out_dir: &Path, manifest_dir: &Path, rustc: &str) -> (PathBuf, PathBuf) {
-    let src = manifest_dir.join("../user-common/panic_rt.rs");
+    let src = manifest_dir.join("../el0/user-common/panic_rt.rs");
     println!("cargo:rerun-if-changed={}", src.display());
     println!(
         "cargo:rerun-if-changed={}",
-        manifest_dir.join("../user-common/panic_line.rs").display()
+        manifest_dir
+            .join("../el0/user-common/panic_line.rs")
+            .display()
     );
     let minfmt = compile_minfmt(out_dir, manifest_dir, rustc);
     let out = out_dir.join("libpanic_rt.rlib");
@@ -596,7 +598,7 @@ fn compile_rlib(rustc: &str, src: &Path, name: &str, out: &Path) {
 }
 
 fn build_block(out_dir: &Path, manifest_dir: &Path) {
-    let dir = manifest_dir.join("../block-el0");
+    let dir = manifest_dir.join("../el0/block");
     for rel in [
         "src/main.rs",
         "src/fetch.rs",
@@ -612,7 +614,7 @@ fn build_block(out_dir: &Path, manifest_dir: &Path) {
     ] {
         println!("cargo:rerun-if-changed={}", dir.join(rel).display());
     }
-    let link = manifest_dir.join("../user-common/link.ld");
+    let link = manifest_dir.join("../el0/user-common/link.ld");
     let target_dir = out_dir.join("block-target");
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
     let status = Command::new(cargo)

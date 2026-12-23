@@ -511,8 +511,17 @@ upstream=10.0.2.3
 │   │   ├── dns/                # kernel DNS counters
 │   │   └── fs/                 # FAT32 on the board block device
 │   └── build.rs                # Copies the board link script and builds the EL0 programs
-├── dns-el0/                    # DNS service
-├── http-el0/                   # HTTP service
+├── el0/                        # EL0 user tasks and shared support
+│   ├── block/                  # Block-list download task
+│   ├── dns/                    # DNS service
+│   ├── hdmi/                   # HDMI console task (Pi 4 and Pi 5)
+│   ├── http/                   # HTTP service
+│   ├── log/                    # Log drain task
+│   ├── ntp/                    # NTP client task
+│   ├── telnet/                 # Telnet log task
+│   ├── user-common/            # Shared EL0 start, syscalls, heap, linker script
+│   ├── user-test/              # Boot-time EL0 test program
+│   └── vnc/                    # VNC display task
 ├── dns-protocol/               # DNS packet parser (with std tests)
 ├── http-server/                # HTTP handler (with std tests)
 ├── dns-cache/                  # DNS cache (with std tests)

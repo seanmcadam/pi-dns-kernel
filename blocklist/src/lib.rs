@@ -939,7 +939,7 @@ plain.example
 
     #[test]
     fn isrg_root_yr_is_a_self_signed_trust_anchor() {
-        let yr = include_bytes!("../../block-el0/roots/isrgyr.der");
+        let yr = include_bytes!("../../el0/block/roots/isrgyr.der");
         let subject = cert_name(yr, true).expect("subject");
         let issuer = cert_name(yr, false).expect("issuer");
         assert_eq!(subject, issuer);
@@ -950,35 +950,35 @@ plain.example
     fn root_subject_matches_its_issuer() {
         for (der, mark) in [
             (
-                include_bytes!("../../block-el0/roots/isrgx1.der").as_slice(),
+                include_bytes!("../../el0/block/roots/isrgx1.der").as_slice(),
                 &b"ISRG Root X1"[..],
             ),
             (
-                include_bytes!("../../block-el0/roots/isrgx2.der").as_slice(),
+                include_bytes!("../../el0/block/roots/isrgx2.der").as_slice(),
                 &b"ISRG Root X2"[..],
             ),
             (
-                include_bytes!("../../block-el0/roots/isrgyr.der").as_slice(),
+                include_bytes!("../../el0/block/roots/isrgyr.der").as_slice(),
                 &b"Root YR"[..],
             ),
             (
-                include_bytes!("../../block-el0/roots/digicertg2.der").as_slice(),
+                include_bytes!("../../el0/block/roots/digicertg2.der").as_slice(),
                 &b"DigiCert Global Root G2"[..],
             ),
             (
-                include_bytes!("../../block-el0/roots/globalsign.der").as_slice(),
+                include_bytes!("../../el0/block/roots/globalsign.der").as_slice(),
                 &b"GlobalSign Root CA"[..],
             ),
             (
-                include_bytes!("../../block-el0/roots/starfieldg2.der").as_slice(),
+                include_bytes!("../../el0/block/roots/starfieldg2.der").as_slice(),
                 &b"Starfield Services Root Certificate Authority - G2"[..],
             ),
             (
-                include_bytes!("../../block-el0/roots/usertrustrsa.der").as_slice(),
+                include_bytes!("../../el0/block/roots/usertrustrsa.der").as_slice(),
                 &b"USERTrust RSA Certification Authority"[..],
             ),
             (
-                include_bytes!("../../block-el0/roots/usertrustecc.der").as_slice(),
+                include_bytes!("../../el0/block/roots/usertrustecc.der").as_slice(),
                 &b"USERTrust ECC Certification Authority"[..],
             ),
         ] {
