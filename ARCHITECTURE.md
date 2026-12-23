@@ -306,7 +306,7 @@ Eight names, eight types, and eight sources are counted in the resolver. A new k
 
 ### Firmware update
 
-`kernel/src/fw.rs` and `http-el0/src/firmware.rs` stage files on the boot FAT volume. The live kernel and the live `config.txt` are never upload destinations.
+`kernel/src/fw.rs` and `el0/http/src/firmware.rs` stage files on the boot FAT volume. The live kernel and the live `config.txt` are never upload destinations.
 
 - A kernel upload lands on `KERNEL8.NEW` (Pi 4 and virt) or `K2712.NEW` (Pi 5). The browser posts raw 16 KiB chunks to `POST /firmware/chunk` with `X-Fw-Kind`, `X-Fw-Offset`, `X-Fw-Total`, and `X-Fw-Final`.
 - `POST /firmware/reboot` with `tryboot=0` is an ordinary reboot. `tryboot=1` asks the firmware to load `tryboot.txt` once, through `SET_REBOOT_FLAGS`, and only when a staged kernel is present. The next kernel clears that flag before it can crash in the firmware-log read, and retries once after that read if the first clear did not land. If the clear is still refused, `TRYBOOT.TXT` is rewritten in place to boot `kernel8.img`. Promote leaves that same file. The live `config.txt` is not renamed.

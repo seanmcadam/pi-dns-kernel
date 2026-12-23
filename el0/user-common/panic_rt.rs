@@ -46,7 +46,7 @@ pub fn report_panic(who: &[u8], info: &core::panic::PanicInfo) {
 /// The three shapes are the ones already in the EL0 tasks. DNS, HTTP, and
 /// the boot test spin. Log and telnet call `exit(1)` and then spin. VNC and
 /// HDMI call `exit(1)` and then yield. Syscall 3 is exit and syscall 1 is
-/// yield, the same numbers as `user-common/syscall.rs`. `panic_svc` is the
+/// yield, the same numbers as `el0/user-common/syscall.rs`. `panic_svc` is the
 /// same `svc #0` as `sys`.
 pub enum Stop {
     Spin,
