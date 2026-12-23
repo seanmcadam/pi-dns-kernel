@@ -27,7 +27,7 @@ set -e
 #     Test 75 reads the log task's unmapped-pointer line from that log.
 #     Test 76 reads the log task's refused file_write and config_write.
 #     Tests 24 and 25 are one check and run together.
-#     Test 18 reads the log line left by test 2.
+#     Test 18 checks that test 2's query stayed off the shared log.
 #   JSON disk guest: 30 53 54
 #     Test 30's second boot runs only when test 30 itself is selected.
 #   EL0 guest: 16 21
@@ -152,11 +152,11 @@ test_title() {
         15) echo "Virtual timer tick rate" ;;
         16) echo "EL0 round trip, IRQ, and fault isolation" ;;
         17) echo "Preemption while an EL0 task spins" ;;
-        18) echo "DNS query reaches the log task" ;;
+        18) echo "DNS query names stay off the shared log" ;;
         19) echo "Four cores online" ;;
         20) echo "Concurrent DNS and HTTP" ;;
         21) echo "Futex-protected counter" ;;
-        22) echo "Telnet client sees a DNS query log line" ;;
+        22) echo "Telnet keeps operational lines and hides query names" ;;
         23) echo "Stalled telnet client does not block the others" ;;
         24) echo "Sixteen telnet clients, the seventeenth is refused" ;;
         25) echo "Disconnecting a telnet client frees its slot" ;;
@@ -217,7 +217,7 @@ print_list() {
     echo "         Test 75 reads the log task's unmapped-pointer line from it."
     echo "         Test 76 reads the log task's refused config_write and file_write."
     echo "         Tests 24 and 25 are one check and run together."
-    echo "         Test 18 reads the log line left by test 2."
+    echo "         Test 18 checks that test 2's query stayed off the shared log."
     echo "  json   ${JSON_GUEST}"
     echo "         Test 30's second boot runs only when test 30 is selected."
     echo "  el0    ${EL0_GUEST}"
@@ -400,7 +400,7 @@ if grep -q "DNS Server ready" qemu/boot-output.txt && \
    grep -q "MMU and caches enabled" qemu/boot-output.txt && \
    grep -q "Entered at EL1" qemu/boot-output.txt && \
    grep -q "Running at EL1" qemu/boot-output.txt && \
-   grep -q "version 0.5.17" qemu/boot-output.txt && \
+   grep -q "version 0.5.18" qemu/boot-output.txt && \
    grep -q "boot unknown" qemu/boot-output.txt; then
     echo "✓ Kernel booted successfully"
     TESTS_PASSED=$((TESTS_PASSED + 1))
@@ -442,24 +442,40 @@ fi
 fi # selector
 
 if want 18; then # selector
-# Test 18: the DNS task posts a query line and the log task publishes it.
+# Test 18: queries still resolve and count, and the name stays off /logs.
 echo ""
-echo "Test 18: DNS query reaches the log task"
+echo "Test 18: DNS query names stay off the shared log"
 LOG_TEXT=""
 LOG_OK=0
+STATUS_TEXT=""
+ANSWERED=0
+DIG_TEXT=""
 for _try in 1 2 3 4 5; do
     LOG_TEXT=$(timeout 5 curl -s -u admin:admin "http://127.0.0.1:${HTTP_HOST_PORT}/logs" || true)
-    if echo "$LOG_TEXT" | grep -q "dns query test.local"; then
+    STATUS_TEXT=$(timeout 5 curl -s -u admin:admin "http://127.0.0.1:${HTTP_HOST_PORT}/status" || true)
+    DIG_TEXT=$(timeout 5 dig @127.0.0.1 -p ${DNS_HOST_PORT} test.local +short +time=3 +tries=1 || true)
+    ANSWERED=$(printf '%s' "$STATUS_TEXT" | python3 -c 'import json,sys
+try:
+    print(int(json.load(sys.stdin).get("dns_answered", 0)))
+except Exception:
+    print(0)')
+    if echo "$DIG_TEXT" | grep -q "192.168.1.100" \
+        && [ "$ANSWERED" -ge 1 ] \
+        && echo "$LOG_TEXT" | grep -q "DNS socket bound" \
+        && ! echo "$LOG_TEXT" | grep -q "dns query" \
+        && ! echo "$LOG_TEXT" | grep -q "test.local" \
+        && ! grep -q "dns query" qemu/boot-output.txt; then
         LOG_OK=1
         break
     fi
     sleep 0.3
 done
 if [ "$LOG_OK" = "1" ]; then
-    echo "✓ Log task published the DNS query"
+    echo "✓ Query resolved, counters moved, and the name stayed off the shared log"
     TESTS_PASSED=$((TESTS_PASSED + 1))
 else
-    echo "✗ DNS query did not reach the log task"
+    echo "✗ Query log privacy or counters failed"
+    echo "dig=$DIG_TEXT answered=$ANSWERED"
     echo "$LOG_TEXT"
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
@@ -514,7 +530,7 @@ echo "Test 5: HTTP GET /status"
 if command -v curl &> /dev/null; then
     if timeout 5 curl -s -u admin:admin http://127.0.0.1:${HTTP_HOST_PORT}/status > qemu/http-status.txt 2>&1; then
         RESULT=$(cat qemu/http-status.txt)
-        if echo "$RESULT" | grep -q '"status":"running"' && echo "$RESULT" | grep -q '"version":"0.5.17"'; then
+        if echo "$RESULT" | grep -q '"status":"running"' && echo "$RESULT" | grep -q '"version":"0.5.18"'; then
             echo "✓ HTTP request successful, server is running"
             TESTS_PASSED=$((TESTS_PASSED + 1))
         else
@@ -715,7 +731,7 @@ if html.lstrip().startswith("{"):
 if forced.get("status") != "running" or plain.get("status") != "running":
     print("json", forced.get("status"), plain.get("status"))
     sys.exit(1)
-if forced.get("version") != plain.get("version") or "0.5.17" not in html:
+if forced.get("version") != plain.get("version") or "0.5.18" not in html:
     print("version", forced.get("version"), plain.get("version"))
     sys.exit(1)
 if "<pre>" not in dns_page or "&quot;upstreams&quot;: [" not in dns_page:
@@ -918,19 +934,19 @@ fi
 fi # selector
 
 if want 22; then # selector
-# Test 22: a telnet client sees a live DNS log line.
+# Test 22: telnet still streams operational lines and never query names.
 echo ""
-echo "Test 22: Telnet client sees a DNS query log line"
+echo "Test 22: Telnet keeps operational lines and hides query names"
 TELNET_NAME="tn$(date +%s).local"
-if python3 - "$TELNET_HOST_PORT" "$DNS_HOST_PORT" "$TELNET_NAME" <<'PY'
-import socket, subprocess, sys, time
-port, dns, name = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+if python3 - "$TELNET_HOST_PORT" "$DNS_HOST_PORT" "$HTTP_HOST_PORT" "$TELNET_NAME" <<'PY'
+import json, socket, subprocess, sys, time, urllib.request
+port, dns, http, name = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
 s = socket.create_connection(("127.0.0.1", port), 5)
 s.settimeout(1.5)
 s.sendall(b"\xff\xfb\x03\xff\xfd\x18")
-deadline = time.time() + 3
+deadline = time.time() + 4
 buf = b""
-while time.time() < deadline and b"telnet-log" not in buf:
+while time.time() < deadline and (b"telnet-log" not in buf or b"DNS socket bound" not in buf):
     try:
         chunk = s.recv(4096)
     except socket.timeout:
@@ -941,12 +957,23 @@ while time.time() < deadline and b"telnet-log" not in buf:
 if b"telnet-log" not in buf:
     print("no banner", buf[:200])
     sys.exit(1)
+if b"DNS socket bound" not in buf:
+    print("missing operational line", buf[-300:])
+    sys.exit(1)
+auth = urllib.request.HTTPPasswordMgrWithDefaultRealm()
+auth.add_password(None, "http://127.0.0.1:%d" % http, "admin", "admin")
+opener = urllib.request.build_opener(urllib.request.HTTPBasicAuthHandler(auth))
+before = json.loads(opener.open("http://127.0.0.1:%d/status" % http, timeout=5).read())
+local = subprocess.run(
+    ["dig", "@127.0.0.1", "-p", str(dns), "test.local", "+short", "+time=3", "+tries=1"],
+    check=False, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+)
 subprocess.run(
-    ["dig", "@127.0.0.1", "-p", dns, name, "+short", "+time=3", "+tries=1"],
+    ["dig", "@127.0.0.1", "-p", str(dns), name, "+short", "+time=3", "+tries=1"],
     check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
 )
-deadline = time.time() + 5
-while time.time() < deadline and name.encode() not in buf:
+deadline = time.time() + 3
+while time.time() < deadline:
     try:
         chunk = s.recv(4096)
     except socket.timeout:
@@ -955,16 +982,23 @@ while time.time() < deadline and name.encode() not in buf:
         break
     buf += chunk
 s.close()
-if name.encode() not in buf:
-    print("missing log line", buf[-300:])
+after = json.loads(opener.open("http://127.0.0.1:%d/status" % http, timeout=5).read())
+if "192.168.1.100" not in local.stdout:
+    print("local query failed", local.stdout)
     sys.exit(1)
-print("saw", name)
+if after.get("dns_answered", 0) <= before.get("dns_answered", 0):
+    print("counter did not move", before.get("dns_answered"), after.get("dns_answered"))
+    sys.exit(1)
+if name.encode() in buf or b"dns query" in buf or b"test.local" in buf:
+    print("query name leaked", buf[-300:])
+    sys.exit(1)
+print("operational telnet, hidden", name, "answered", before.get("dns_answered"), "->", after.get("dns_answered"))
 PY
 then
-    echo "✓ Telnet client saw the DNS query log line"
+    echo "✓ Telnet kept operational lines and hid the DNS query name"
     TESTS_PASSED=$((TESTS_PASSED + 1))
 else
-    echo "✗ Telnet client did not see the DNS query log line"
+    echo "✗ Telnet query-name privacy or operational log failed"
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
 fi # selector
@@ -978,9 +1012,9 @@ timeout 12 nc 127.0.0.1 4444 > qemu/telnet-console.txt 2>&1 &
 STALL_NC=$!
 STALL_NAME="stall$(date +%s).local"
 echo "$STALL_NAME" > qemu/telnet-stall-name.txt
-if python3 - "$TELNET_HOST_PORT" "$DNS_HOST_PORT" "$STALL_NAME" <<'PY'
-import socket, subprocess, sys, time
-port, dns, name = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+if python3 - "$TELNET_HOST_PORT" "$DNS_HOST_PORT" "$HTTP_HOST_PORT" "$STALL_NAME" <<'PY'
+import socket, subprocess, sys, time, urllib.request
+port, dns, http, name = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
 stalled = socket.create_connection(("127.0.0.1", port), 5)
 live = socket.create_connection(("127.0.0.1", port), 5)
 live.settimeout(1.5)
@@ -994,12 +1028,43 @@ while time.time() < deadline and b"telnet-log" not in buf:
     if not chunk:
         break
     buf += chunk
+local = subprocess.run(
+    ["dig", "@127.0.0.1", "-p", str(dns), "test.local", "+short", "+time=3", "+tries=1"],
+    check=False, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+)
 subprocess.run(
-    ["dig", "@127.0.0.1", "-p", dns, name, "+short", "+time=3", "+tries=1"],
+    ["dig", "@127.0.0.1", "-p", str(dns), name, "+short", "+time=3", "+tries=1"],
     check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
 )
-deadline = time.time() + 6
-while time.time() < deadline and name.encode() not in buf:
+if "192.168.1.100" not in local.stdout:
+    print("dns stopped while a telnet client was stalled", local.stdout)
+    sys.exit(1)
+auth = urllib.request.HTTPPasswordMgrWithDefaultRealm()
+auth.add_password(None, "http://127.0.0.1:%d" % http, "admin", "admin")
+opener = urllib.request.build_opener(urllib.request.HTTPBasicAuthHandler(auth))
+page = opener.open("http://127.0.0.1:%d/config" % http, timeout=8).read()
+mark = b'name="csrf" value="'
+at = page.find(mark)
+if at < 0:
+    print("csrf missing")
+    sys.exit(1)
+csrf = page[at + len(mark):].split(b'"', 1)[0].decode()
+req = urllib.request.Request(
+    "http://127.0.0.1:%d/debug/crash/ntp" % http,
+    data=("csrf=%s&confirm=crash" % csrf).encode(),
+    method="POST",
+)
+req.add_header("Content-Type", "application/x-www-form-urlencoded")
+try:
+    armed = opener.open(req, timeout=5).read()
+except Exception as err:
+    print("ntp crash", err)
+    sys.exit(1)
+if b"armed" not in armed:
+    print("ntp crash not armed", armed[:80])
+    sys.exit(1)
+deadline = time.time() + 8
+while time.time() < deadline and b"supervisor ntp" not in buf:
     try:
         chunk = live.recv(4096)
     except socket.timeout:
@@ -1009,16 +1074,24 @@ while time.time() < deadline and name.encode() not in buf:
     buf += chunk
 live.close()
 stalled.close()
-if name.encode() not in buf:
-    print("live client missed", name, buf[-200:])
+if name.encode() in buf or b"dns query" in buf:
+    print("query name leaked", buf[-200:])
     sys.exit(1)
-print("live client saw", name)
+if b"supervisor ntp" not in buf:
+    print("live client missed operational line", buf[-200:])
+    sys.exit(1)
+print("live client saw supervisor ntp")
 PY
 then
     sleep 3
     kill $STALL_NC 2>/dev/null || true
     wait $STALL_NC 2>/dev/null || true
-    if ! grep -q "$STALL_NAME" qemu/telnet-console.txt; then
+    if grep -q "$STALL_NAME" qemu/telnet-console.txt || grep -q "dns query" qemu/telnet-console.txt; then
+        echo "✗ Console showed a DNS query name while a telnet client was stalled"
+        echo "--- console ---"
+        tail -n 40 qemu/telnet-console.txt || true
+        TESTS_FAILED=$((TESTS_FAILED + 1))
+    elif ! grep -q "supervisor ntp" qemu/telnet-console.txt; then
         echo "✗ Console stopped while a telnet client was stalled"
         echo "--- console ---"
         tail -n 40 qemu/telnet-console.txt || true
@@ -3325,12 +3398,12 @@ def uptime():
     return json.loads(page)
 
 status, home, _ = req("GET", "/")
-if status != 200 or b'href="/firmware"' not in home or b"0.5.17" not in home:
+if status != 200 or b'href="/firmware"' not in home or b"0.5.18" not in home:
     fail("home missing firmware link %s" % home[:300])
 status, page, _ = req("GET", "/firmware")
 if status != 200 or b"Firmware update" not in page or b"FWTEST.BIN" not in page:
     fail("firmware page %s %s" % (status, page[:300]))
-if b"tryboot flag: no" not in page or b"confirm('Reboot this machine?')" not in page or b"0.5.17" not in page or b"Promote" not in page or b"Rollback" not in page or b'name="csrf" value="' not in page:
+if b"tryboot flag: no" not in page or b"confirm('Reboot this machine?')" not in page or b"0.5.18" not in page or b"Promote" not in page or b"Rollback" not in page or b'name="csrf" value="' not in page:
     fail("firmware page flags %s" % page[:400])
 mark = b'name="csrf" value="'
 TOKEN = page[page.find(mark) + len(mark):].split(b'"', 1)[0].decode()
@@ -3353,7 +3426,7 @@ doc = uptime()
 for key in ("version", "fw_staged", "fw_bytes", "fw_backup", "fw_tryboot", "fw_tryboot_hw", "fw_tryboot_file", "fw_temp", "fw_sha256", "fw_result", "fw_phase", "fw_progress", "fw_total", "fw_booted", "fw_boot_sha256", "fw_bak"):
     if key not in doc:
         fail("status missing %s" % key)
-if doc["fw_backup"] != 1 or doc["fw_tryboot_hw"] != 0 or doc["fw_tryboot"] != 0 or doc["fw_tryboot_file"] != 0 or doc["fw_staged"] != 0 or doc["version"] != "0.5.17" or doc["fw_booted"] != "unknown":
+if doc["fw_backup"] != 1 or doc["fw_tryboot_hw"] != 0 or doc["fw_tryboot"] != 0 or doc["fw_tryboot_file"] != 0 or doc["fw_staged"] != 0 or doc["version"] != "0.5.18" or doc["fw_booted"] != "unknown":
     fail("initial firmware status %s" % doc)
 if doc.get("fs_mounted") != 1 or doc.get("sd_state") != "virtio" or doc.get("sd_blocks", 0) < 1 or doc.get("sd_error") != "" or doc.get("sd_mode") != "none" or doc.get("sd_clock_hz") != 0:
     fail("sd status %s" % {k: doc.get(k) for k in ("sd_state", "sd_error", "sd_blocks", "fs_mounted", "sd_mode", "sd_clock_hz")})
@@ -3605,12 +3678,12 @@ while time.time() < deadline:
         serial = open(serial_path, "rb").read()
         if b"power: reboot" not in serial or b"power: psci reset" not in serial:
             fail("firmware reboot did not log the reset")
-        if doc.get("fw_booted") != "unknown" or doc.get("fw_result") == "reboot requested" or doc.get("version") != "0.5.17":
+        if doc.get("fw_booted") != "unknown" or doc.get("fw_result") == "reboot requested" or doc.get("version") != "0.5.18":
             fail("boot report %s" % {k: doc.get(k) for k in ("fw_booted", "fw_result", "version")})
         if doc.get("fw_result") != "normal boot":
             fail("stale reboot result %s" % doc.get("fw_result"))
         serial_now = open(serial_path, "rb").read()
-        if b"version 0.5.17" not in serial_now or b"boot unknown" not in serial_now:
+        if b"version 0.5.18" not in serial_now or b"boot unknown" not in serial_now:
             fail("boot log missing version")
         print("reboot", before, doc["uptime"], "banners", old_n, new_n)
         break
@@ -7741,7 +7814,7 @@ for row in buckets:
         sums[i] += value
 if sums[0] != doc["dns_answered"] or sums[1] != doc["dns_blocked"] or sums[2] != doc["dns_failed"]:
     fail("graph %s totals %s %s %s" % (sums, doc["dns_answered"], doc["dns_blocked"], doc["dns_failed"]))
-if doc["rx_bytes"] < 1 or doc["tx_bytes"] < 1 or doc["version"] != "0.5.17":
+if doc["rx_bytes"] < 1 or doc["tx_bytes"] < 1 or doc["version"] != "0.5.18":
     fail("net %s %s %s" % (doc["rx_bytes"], doc["tx_bytes"], doc["version"]))
 page = json.loads(fetch("/status"))
 for key in ("dns_answered", "dns_blocked", "dns_clients"):
