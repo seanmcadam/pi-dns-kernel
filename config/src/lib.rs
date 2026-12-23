@@ -20,6 +20,8 @@ extern crate alloc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+pub mod first_boot;
+
 pub const SCHEMA_VERSION: u64 = 1;
 pub const UPLOAD_MAX: usize = 4096;
 

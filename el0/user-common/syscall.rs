@@ -99,6 +99,10 @@ pub const RANDOM: u64 = 84;
 /// Op 2 is `ntp(2, deadline_ms)`: the NTP task is not entered again until
 /// `time_ms` reaches that value.
 pub const NTP: u64 = 85;
+/// 86 setup(op, ...). First-boot password setup. Op 0 returns 1 while
+/// setup is active. Op 1 is `setup(1, token, token_len, pass, pass_len, err)`.
+/// HTTP task only for op 1. A build without `first-boot-setup` returns `-1`.
+pub const SETUP: u64 = 86;
 
 /// Job ring full. `TCP_CLOSE` restores the previous descriptor kind.
 pub const EAGAIN: i64 = -11;

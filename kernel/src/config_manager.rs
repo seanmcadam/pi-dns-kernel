@@ -1081,9 +1081,38 @@ pub fn credentials_match(user: &[u8], pass: &[u8]) -> bool {
     let Some(config) = current.as_ref() else {
         return false;
     };
+    #[cfg(feature = "first-boot-setup")]
+    if crate::first_boot::active() {
+        return false;
+    }
     let user_ok = config::constant_time_eq(config.http.username.as_bytes(), user);
     let pass_ok = config::constant_time_eq(config.http.password.as_bytes(), pass);
     user_ok & pass_ok
+}
+
+/// Store the password chosen on `/setup` and write pretty `CONFIG.JSN`.
+/// The password is not logged.
+#[cfg(feature = "first-boot-setup")]
+pub fn commit_setup_password(password: &str) -> Result<(), String> {
+    let mut next = {
+        let current = CURRENT.lock();
+        current.clone().unwrap_or_else(default_config)
+    };
+    next.http.password = String::from(password);
+    let stored = serialize_config(&next)?;
+    keep_config_backup()?;
+    crate::fs::write_config(&stored)?;
+    match crate::fs::read_text(crate::fs::CONFIG_NAME) {
+        Ok(got) if got == stored => {}
+        _ => {
+            restore_config_backup();
+            return Err(String::from("save verify failed"));
+        }
+    }
+    publish(&next);
+    *CURRENT.lock() = Some(next);
+    log::info!("Wrote CONFIG.JSN");
+    Ok(())
 }
 
 /// `port username` without the password. The HTTP task builds `/config` from this.
@@ -1368,6 +1397,10 @@ fn load_main() -> Config {
         match config_from_text(&text) {
             Ok(config) => {
                 log::info!("Loaded config from filesystem");
+                #[cfg(feature = "first-boot-setup")]
+                if config::first_boot::needs_setup(true, &config.http.password) {
+                    crate::first_boot::arm();
+                }
                 return finish_block(config, Some(&text));
             }
             Err(err) => log::info!("CONFIG.JSN unreadable ({err})"),
@@ -1380,21 +1413,40 @@ fn load_main() -> Config {
                 }
             }
             log::info!("Loaded config from filesystem");
+            #[cfg(feature = "first-boot-setup")]
+            if config::first_boot::needs_setup(true, &config.http.password) {
+                crate::first_boot::arm();
+            }
             return finish_block(config, None);
         }
     } else if let Ok(text) = crate::fs::read_text("CFG.OLD") {
         if let Ok(config) = config_from_text(&text) {
             let _ = crate::fs::rename_file("CFG.OLD", crate::fs::CONFIG_NAME);
             log::info!("Loaded config from filesystem");
+            #[cfg(feature = "first-boot-setup")]
+            if config::first_boot::needs_setup(true, &config.http.password) {
+                crate::first_boot::arm();
+            }
             return finish_block(config, Some(&text));
         }
     }
-    let config = default_config();
-    match serialize_config(&config).and_then(|json| crate::fs::write_config(&json)) {
-        Ok(()) => log::info!("Wrote default CONFIG.JSN"),
-        Err(_) => log::info!("Using default config"),
+    #[cfg(feature = "first-boot-setup")]
+    {
+        let mut config = default_config();
+        config.http.password.clear();
+        crate::first_boot::arm();
+        log::info!("Using default config");
+        finish_block(config, None)
     }
-    finish_block(config, None)
+    #[cfg(not(feature = "first-boot-setup"))]
+    {
+        let config = default_config();
+        match serialize_config(&config).and_then(|json| crate::fs::write_config(&json)) {
+            Ok(()) => log::info!("Wrote default CONFIG.JSN"),
+            Err(_) => log::info!("Using default config"),
+        }
+        finish_block(config, None)
+    }
 }
 
 /// `BLOCK.JSN` wins once it exists. A missing file is created from

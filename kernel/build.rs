@@ -7,6 +7,10 @@ fn lab_halt() -> bool {
     env::var("PI_DNS_LAB").ok().as_deref() == Some("1")
 }
 
+fn first_boot_setup() -> bool {
+    env::var("CARGO_FEATURE_FIRST_BOOT_SETUP").is_ok()
+}
+
 fn main() {
     // `PI_DNS_LAB=1` keeps the fault, service-crash, and spin routes for
     // the integration suite. A normal build does not set it, so those
@@ -55,6 +59,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_BOARD_VIRT");
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_BOARD_PI4");
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_BOARD_PI5");
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_FIRST_BOOT_SETUP");
+    println!("cargo:rustc-check-cfg=cfg(first_boot_setup)");
     build_user(&out_dir, &manifest_dir);
     build_dns(&out_dir, &manifest_dir);
     build_http(&out_dir, &manifest_dir);
@@ -213,10 +219,9 @@ fn build_http(out_dir: &Path, manifest_dir: &Path) {
         &http,
     );
     let config_rlib = out_dir.join("libconfig_http.rlib");
-    compile_rlib(
+    compile_config_rlib(
         &rustc,
         &manifest_dir.join("../config/src/lib.rs"),
-        "config",
         &config_rlib,
     );
     link_el0(
@@ -438,6 +443,10 @@ fn link_el0(
     if lab_halt() {
         cmd.args(["--cfg", "lab_halt"]);
     }
+    cmd.arg("--check-cfg").arg("cfg(first_boot_setup)");
+    if first_boot_setup() {
+        cmd.args(["--cfg", "first_boot_setup"]);
+    }
     let status = cmd
         .arg("-o")
         .arg(&elf)
@@ -572,21 +581,43 @@ fn compile_panic_rt(out_dir: &Path, manifest_dir: &Path, rustc: &str) -> (PathBu
 }
 
 fn compile_rlib(rustc: &str, src: &Path, name: &str, out: &Path) {
-    let status = Command::new(rustc)
-        .args([
-            "--target",
-            "aarch64-unknown-none",
-            "--edition",
-            "2021",
-            "--crate-type",
-            "rlib",
-            "--crate-name",
-            name,
-            "-C",
-            "panic=abort",
-            "-C",
-            "opt-level=z",
-        ])
+    compile_rlib_cfg(rustc, src, name, out, &[]);
+}
+
+fn compile_config_rlib(rustc: &str, src: &Path, out: &Path) {
+    if first_boot_setup() {
+        compile_rlib_cfg(
+            rustc,
+            src,
+            "config",
+            out,
+            &["--cfg", "feature=\"first-boot-setup\""],
+        );
+    } else {
+        compile_rlib(rustc, src, "config", out);
+    }
+}
+
+fn compile_rlib_cfg(rustc: &str, src: &Path, name: &str, out: &Path, extra: &[&str]) {
+    let mut cmd = Command::new(rustc);
+    cmd.args([
+        "--target",
+        "aarch64-unknown-none",
+        "--edition",
+        "2021",
+        "--crate-type",
+        "rlib",
+        "--crate-name",
+        name,
+        "-C",
+        "panic=abort",
+        "-C",
+        "opt-level=z",
+    ]);
+    for item in extra {
+        cmd.arg(item);
+    }
+    let status = cmd
         .arg("-o")
         .arg(out)
         .arg(src)

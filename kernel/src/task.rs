@@ -13,7 +13,7 @@
 //! count, and it now does so across a preemption.
 //!
 //! Syscall number in x8, arguments in x0-x5, result in x0. `syscall` handles
-//! 0 through 42, 44 through 85, and 43 in a lab build. An unknown number
+//! 0 through 42, 44 through 86, and 43 in a lab build. An unknown number
 //! returns -1. A log pointer outside the user window returns -2. Neither
 //! path faults.
 
@@ -638,7 +638,7 @@ fn syscall() -> u64 {
         | DISPLAY_IO | DISPLAY_SET | SET_DNS_TOP | SET_UPSTREAM_HEALTH | UPSTREAM_HEALTH
         | CONFIG_PROBE_SECS | NET_READY | NET_COUNTERS | SET_DNS_LOAD | NET_EXTRA | FW
         | SD_STATUS | HDMI_CONSOLE | VCLOG_READ | CRASH | BOOT | BOARD | 74 | 75 | 76 | 77 | 78
-        | 80 | 81 | 82 | 83 | 84 | 85 => {
+        | 80 | 81 | 82 | 83 | 84 | 85 | 86 => {
             let args = [ctx.x[0], ctx.x[1], ctx.x[2], ctx.x[3], ctx.x[4], ctx.x[5]];
             ctx.x[0] = crate::user_fd::call(num, args);
             RESUME

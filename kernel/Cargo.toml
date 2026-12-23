@@ -22,6 +22,10 @@ board-pi5 = []
 # delay mistakes are invisible at 100 Mbit because the MAC turns its
 # internal delay off. `./scripts/build.sh pi4 --features phy-100`.
 phy-100 = []
+# First-boot admin password setup. Off by default so development boots
+# are not stopped to set a password. Enable with
+# `--features first-boot-setup` when leaving development.
+first-boot-setup = ["config/first-boot-setup"]
 
 [dependencies]
 smoltcp = { workspace = true }

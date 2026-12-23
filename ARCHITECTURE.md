@@ -120,6 +120,7 @@ Syscall numbers are in `x8`, arguments in `x0`–`x5`, and the result in `x0`. A
 | 83 | `panel`. Op 0 copies the snapshot. Op 1 is the DNS task publishing the query book |
 | 84 | `random`. DNS and block tasks. 1..=32 bytes. Any other task gets `-4` and the generator is not read |
 | 85 | `ntp`. Op 0 copies the view. Op 1 installs one sample, NTP task only. Op 2 holds that task until `time_ms` reaches the deadline |
+| 86 | `setup`. First-boot password setup. Op 0 returns 1 while setup is active. Op 1 stores the password. HTTP task only for op 1. Absent (`-1`) unless the kernel is built with `first-boot-setup` |
 
 ### Who may change the machine
 
@@ -290,9 +291,12 @@ The live table is two separately allocated sorted-hash halves. Lookups read the 
 
 `http-el0` is an HTTP/1.1 server with basic authentication. The dashboard, the JSON endpoints, and the firmware page all require it. `http-server` parses the request and builds the response. There is no TLS.
 
+First-boot password setup is Cargo feature `first-boot-setup` on `pi4-dns-kernel` (and the matching `config` feature). It is off by default so development boots keep `admin`/`admin` when `CONFIG.JSN` is missing. Enable it with `--features first-boot-setup`. With the feature on, a missing or unreadable `CONFIG.JSN`, or a parsed config whose HTTP password is empty, enters setup instead of writing or serving `admin`/`admin`. The kernel draws 16 bytes from the same RNG used for the CSRF token, prints `first-boot token:` plus 32 lowercase hex digits once, and refuses normal credentials until `POST /setup` stores a new password. HDMI, VNC, telnet, and serial stay output-only. Browser requests for admin pages redirect to `/setup`. API requests receive HTTP 503. `POST /setup` compares the token in constant time, rejects an empty password, a password shorter than 8, `"admin"`, and reuse of the setup token, then writes pretty-printed `CONFIG.JSN` and leaves setup with no reboot. The chosen password is not logged. A later boot whose `CONFIG.JSN` already has a password skips setup.
+
 | Path | Role |
 | --- | --- |
 | `GET /` | Dashboard: records, VNC, shutdown, reboot |
+| `GET /setup`, `POST /setup` | First-boot password form. Present only while `first-boot-setup` is on and setup is active |
 | `GET /status` | Runtime JSON: uptime, ticks, cache, NIC counters, upstreams, HDMI fields, `vclog`, version |
 | `GET /vclog` | Firmware log, `text/plain`, one line per entry |
 | `GET /logs` | Recent log |
@@ -357,7 +361,7 @@ A 15 second watchdog is armed at the start of `kernel_main`, after one bounded f
 
 ## Version, build, and tests
 
-The version is `0.5.<n>` (this tree is `0.5.18`). Major stays 0 and minor stays 5. The patch starts at 0 and increases by one for each later pull request. The only literal is `release!()` in `version/src/lib.rs`. The boot banner, the telnet preface, `/status`, the firmware page, and `.bootid` all read it. Bump that literal, and the copies in `scripts/test-integration.sh`, when opening a pull request.
+The version is `0.5.<n>` (this tree is `0.5.19`). Major stays 0 and minor stays 5. The patch starts at 0 and increases by one for each later pull request. The only literal is `release!()` in `version/src/lib.rs`. The boot banner, the telnet preface, `/status`, the firmware page, and `.bootid` all read it. Bump that literal, and the copies in `scripts/test-integration.sh`, when opening a pull request.
 
 Host tests are `RUSTFLAGS="-D warnings" cargo test --lib`. That does not compile the kernel binary. `cargo test --bin kernel8` is not a supported check. Release checks are `cargo check --release --target aarch64-unknown-none` three ways: virt with default features, Pi 4 with `board-pi4,dhcp-default`, and Pi 5 with `board-pi5`. `RUSTFLAGS="-D warnings"` replaces the flags in `.cargo/config.toml`, so the check has to pass with that variable set.
 

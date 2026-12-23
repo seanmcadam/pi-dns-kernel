@@ -28,6 +28,8 @@ mod exception;
 mod fault_log;
 #[cfg(feature = "board-pi4")]
 mod fb_con;
+#[cfg(feature = "first-boot-setup")]
+mod first_boot;
 mod fs;
 mod fw;
 mod gic;
