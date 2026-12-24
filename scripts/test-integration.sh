@@ -441,7 +441,8 @@ if command -v dig &> /dev/null; then
         TESTS_FAILED=$((TESTS_FAILED + 1))
     fi
 else
-    echo "⚠ dig not available, skipping DNS test"
+    echo "✗ dig not installed; cannot run DNS query for test.local"
+    TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
 fi # selector
 
@@ -503,6 +504,9 @@ if command -v dig &> /dev/null; then
         echo "✗ DNS query timed out or failed"
         TESTS_FAILED=$((TESTS_FAILED + 1))
     fi
+else
+    echo "✗ dig not installed; cannot run DNS query for pi4.local"
+    TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
 fi # selector
 
@@ -517,13 +521,16 @@ if command -v dig &> /dev/null; then
             echo "✓ DNS CNAME query successful: www.local -> pi4.local"
             TESTS_PASSED=$((TESTS_PASSED + 1))
         else
-            echo "⚠ DNS CNAME query returned: $RESULT (may need full resolution)"
-            TESTS_PASSED=$((TESTS_PASSED + 1))
+            echo "✗ DNS CNAME query returned unexpected result: $RESULT (expected pi4.local)"
+            TESTS_FAILED=$((TESTS_FAILED + 1))
         fi
     else
         echo "✗ DNS CNAME query timed out or failed"
         TESTS_FAILED=$((TESTS_FAILED + 1))
     fi
+else
+    echo "✗ dig not installed; cannot run DNS CNAME query for www.local"
+    TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
 fi # selector
 
@@ -861,6 +868,9 @@ if command -v dig &> /dev/null; then
         cat qemu/dns-example.txt
         TESTS_FAILED=$((TESTS_FAILED + 1))
     fi
+else
+    echo "✗ dig not installed; cannot run upstream DNS query for example.com"
+    TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
 fi # selector
 
@@ -2009,6 +2019,9 @@ else
     cat qemu/dhcp-serial.txt
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
+# Restore the default virt image so later tests do not boot the DHCP kernel
+# when test 10 is not selected.
+./scripts/build.sh >/tmp/build-after-dhcp.txt
 fi # selector
 
 if want 10; then # selector
@@ -4478,6 +4491,8 @@ else
 fi
 if [ "$PI5_OK" -ne 1 ]; then
     TESTS_FAILED=$((TESTS_FAILED + 1))
+else
+    TESTS_PASSED=$((TESTS_PASSED + 1))
 fi
 fi # selector
 

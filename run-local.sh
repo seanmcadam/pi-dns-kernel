@@ -25,7 +25,7 @@ for arg in "$@"; do
         --no-build)   BUILD=0 ;;
         --fresh-disk) FRESH_DISK=1 ;;
         --no-disk)    USE_DISK=0 ;;
-        -h|--help)    sed -n '2,16p' "$0"; exit 0 ;;
+        -h|--help)    sed -n '2,15p' "$0"; exit 0 ;;
         *) echo "Unknown option: $arg (try --help)"; exit 1 ;;
     esac
 done

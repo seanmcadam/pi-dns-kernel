@@ -1,6 +1,8 @@
 #!/bin/bash
 set -e
 
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
 KERNEL="boot/kernel8.img"
 
 if [ ! -f "$KERNEL" ]; then
