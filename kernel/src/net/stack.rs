@@ -89,5 +89,36 @@ impl NetworkStack {
 
 fn netmask_to_prefix_len(netmask: [u8; 4]) -> u8 {
     let mask = u32::from_be_bytes(netmask);
-    mask.leading_ones() as u8
+    let ones = mask.leading_ones();
+    if ones + mask.trailing_zeros() == 32 {
+        ones as u8
+    } else {
+        // A holey mask is not a prefix. Keep the usual LAN length rather
+        // than treating the leading run as the installed prefix.
+        24
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::netmask_to_prefix_len;
+
+    #[test]
+    fn contiguous_netmasks_become_their_prefix_length() {
+        assert_eq!(netmask_to_prefix_len([255, 255, 255, 0]), 24);
+        assert_eq!(netmask_to_prefix_len([255, 255, 0, 0]), 16);
+        assert_eq!(netmask_to_prefix_len([255, 0, 0, 0]), 8);
+        assert_eq!(netmask_to_prefix_len([255, 255, 255, 128]), 25);
+        assert_eq!(netmask_to_prefix_len([255, 255, 255, 252]), 30);
+        assert_eq!(netmask_to_prefix_len([255, 255, 255, 255]), 32);
+        assert_eq!(netmask_to_prefix_len([0, 0, 0, 0]), 0);
+    }
+
+    #[test]
+    fn holey_netmasks_do_not_use_leading_ones() {
+        assert_eq!(netmask_to_prefix_len([255, 0, 255, 0]), 24);
+        assert_eq!(netmask_to_prefix_len([0, 255, 255, 0]), 24);
+        assert_eq!(netmask_to_prefix_len([255, 255, 0, 255]), 24);
+        assert_ne!(netmask_to_prefix_len([255, 0, 255, 0]), 8);
+    }
 }

@@ -233,40 +233,6 @@ static MAC: [AtomicU8; 6] = [
     AtomicU8::new(0),
 ];
 
-// 64 bytes so the following RX buffer cannot share this cache line.
-// A clean of that buffer would otherwise write RX bytes over a mailbox
-// reply still sitting in the same line. `guard` is not part of the
-// 32-byte property message the GPU reads.
-#[repr(C, align(64))]
-struct MacMsg {
-    size: u32,
-    code: u32,
-    tag: u32,
-    val_len: u32,
-    req: u32,
-    mac: [u8; 6],
-    pad: [u8; 2],
-    end: u32,
-    #[allow(dead_code)]
-    guard: [u8; 32],
-}
-
-const _: () = assert!(core::mem::align_of::<MacMsg>() == 64);
-const _: () = assert!(core::mem::size_of::<MacMsg>() == 64);
-
-#[link_section = ".dma"]
-static mut MAC_MSG: MacMsg = MacMsg {
-    size: 0,
-    code: 0,
-    tag: 0,
-    val_len: 0,
-    req: 0,
-    mac: [0; 6],
-    pad: [0; 2],
-    end: 0,
-    guard: [0; 32],
-};
-
 pub fn link_is_up() -> bool {
     LINK_UP.load(Ordering::Relaxed)
 }
@@ -729,7 +695,10 @@ fn enable_one_clock(ctl: usize, div: usize) -> bool {
             _ => core::hint::spin_loop(),
         }
     }
-    true
+    match crate::exception::read_u32_catching(ctl_addr as *const u32) {
+        Some(val) => (val & CM_BUSY) == 0,
+        None => false,
+    }
 }
 
 fn umac_reset() {
@@ -1281,73 +1250,30 @@ fn board_mac() -> [u8; 6] {
 }
 
 fn mailbox_mac() -> [u8; 6] {
-    unsafe {
-        let msg = &mut *core::ptr::addr_of_mut!(MAC_MSG);
-        fill_mac_msg(msg);
-        let ptr = msg as *mut MacMsg as *const u8;
-        let phys = crate::addr::virt_to_phys(msg as *mut MacMsg as u64) as u32;
-        // The buffer is Normal non-cacheable here, so the stores above
-        // reach RAM. Invalidate before the read so a stale write-back
-        // line cannot hide the GPU's reply.
-        if !mailbox_call(phys | 0xC000_0000) {
-            fill_mac_msg(msg);
-            if !mailbox_call(phys) {
-                return [0; 6];
-            }
-        }
-        invalidate_poc(ptr, core::mem::size_of::<MacMsg>());
-        if msg.code != 0x8000_0000 {
-            return [0; 6];
-        }
-        msg.mac
-    }
+    // The shared property mailbox already waits out CNTFRQ == 0 and uses a
+    // 1 s budget. GENET starts after the MMU, the same stage as EMMC.
+    read_board_mac().or_else(read_board_mac).unwrap_or([0; 6])
 }
 
-fn fill_mac_msg(msg: &mut MacMsg) {
-    msg.size = 32;
-    msg.code = 0;
-    msg.tag = 0x0001_0003;
-    msg.val_len = 6;
-    msg.req = 0;
-    msg.mac = [0; 6];
-    msg.pad = [0; 2];
-    msg.end = 0;
-}
-
-fn mailbox_call(addr: u32) -> bool {
-    const MAILBOX: usize = crate::addr::phys_to_virt(0xFE00_B880) as usize;
-    const STATUS: usize = 0x18;
-    const WRITE: usize = 0x20;
-    const READ: usize = 0x00;
-    const FULL: u32 = 0x8000_0000;
-    const EMPTY: u32 = 0x4000_0000;
-    let msg = (addr & !0xf) | 8;
-    let start = crate::timer::get_ticks();
-    let budget = crate::timer::frequency() / 5;
-    if budget == 0 {
-        return false;
+fn read_board_mac() -> Option<[u8; 6]> {
+    let mut words = [0u32; 8];
+    words[0] = 32;
+    words[1] = 0;
+    words[2] = 0x0001_0003;
+    words[3] = 6;
+    words[4] = 0;
+    words[5] = 0;
+    words[6] = 0;
+    words[7] = 0;
+    if super::mbox::run(super::MBOX_BASE, &mut words) != 0 {
+        return None;
     }
-    let mut spins = 0u32;
-    while read_at(MAILBOX + STATUS) & FULL != 0 {
-        spins = spins.saturating_add(1);
-        if spins > 100_000 || crate::timer::get_ticks().wrapping_sub(start) > budget {
-            return false;
-        }
+    if words[1] != 0x8000_0000 {
+        return None;
     }
-    write_at(MAILBOX + WRITE, msg);
-    loop {
-        spins = spins.saturating_add(1);
-        if spins > 200_000 || crate::timer::get_ticks().wrapping_sub(start) > budget {
-            return false;
-        }
-        if read_at(MAILBOX + STATUS) & EMPTY != 0 {
-            continue;
-        }
-        let response = read_at(MAILBOX + READ);
-        if response & 0xf == 8 {
-            return true;
-        }
-    }
+    let lo = words[5].to_le_bytes();
+    let hi = words[6].to_le_bytes();
+    Some([lo[0], lo[1], lo[2], lo[3], hi[0], hi[1]])
 }
 
 fn say(text: &str) {

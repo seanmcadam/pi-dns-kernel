@@ -679,15 +679,19 @@ fn tcp_connect_job(id: usize, stack: &mut crate::net::NetworkStack) -> service::
     service::Step::Done(EIO)
 }
 
+/// Ephemeral TCP source ports stay in `40000..=65535`. A `u32` counter
+/// modulo the range width wraps `65535` back to `40000` without pinning.
+const EPHEMERAL_BASE: u16 = 40000;
+const EPHEMERAL_SPAN: u32 = 65535 - 40000 + 1;
+
+fn port_from_counter(raw: u32) -> u16 {
+    EPHEMERAL_BASE + (raw % EPHEMERAL_SPAN) as u16
+}
+
 fn next_local_port() -> u16 {
-    use core::sync::atomic::{AtomicU16, Ordering};
-    static PORT: AtomicU16 = AtomicU16::new(40000);
-    let port = PORT.fetch_add(1, Ordering::Relaxed);
-    if port < 40000 {
-        40000
-    } else {
-        port
-    }
+    use core::sync::atomic::{AtomicU32, Ordering};
+    static PORT: AtomicU32 = AtomicU32::new(0);
+    port_from_counter(PORT.fetch_add(1, Ordering::Relaxed))
 }
 
 fn tcp_listen(port: u64) -> i64 {
@@ -2879,6 +2883,27 @@ mod tests {
         assert!(!dns_gone(true, true, 60_000));
         assert!(!dns_gone(true, false, 4_999));
         assert!(dns_gone(true, false, 5_000));
+    }
+
+    #[test]
+    fn ephemeral_port_wraps_from_65535_without_pinning() {
+        use super::{port_from_counter, EPHEMERAL_SPAN};
+        // Counter value `EPHEMERAL_SPAN - 1` is the last port of the range.
+        let last = EPHEMERAL_SPAN - 1;
+        assert_eq!(port_from_counter(last), 65535);
+        assert_eq!(port_from_counter(last + 1), 40000);
+        assert_eq!(port_from_counter(last + 2), 40001);
+        assert_eq!(port_from_counter(last + 3), 40002);
+        assert_ne!(port_from_counter(last + 1), port_from_counter(last + 2));
+        let mut prev = port_from_counter(0);
+        assert_eq!(prev, 40000);
+        for raw in 1..EPHEMERAL_SPAN {
+            let port = port_from_counter(raw);
+            assert_eq!(port, prev + 1);
+            prev = port;
+        }
+        assert_eq!(prev, 65535);
+        assert_eq!(port_from_counter(EPHEMERAL_SPAN), 40000);
     }
 }
 
