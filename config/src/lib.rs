@@ -1309,6 +1309,7 @@ pub fn accept_main(text: &str) -> Result<String, Error> {
     check(&value, main_fields())?;
     check_ntp(&value)?;
     check_block(&value)?;
+    check_records(&value)?;
     format_document(&value)
 }
 
@@ -1995,7 +1996,8 @@ fn host_ok(host: &str) -> bool {
     labels > 0
 }
 
-fn ipv4(text: &str) -> Option<[u8; 4]> {
+/// Strict IPv4: exactly four decimal octets, each `0..=255`.
+pub fn ipv4(text: &str) -> Option<[u8; 4]> {
     let mut parts = text.split('.');
     let mut out = [0u8; 4];
     for slot in &mut out {
@@ -2010,6 +2012,31 @@ fn ipv4(text: &str) -> Option<[u8; 4]> {
     } else {
         Some(out)
     }
+}
+
+/// Local `"A"` records must carry a strict IPv4 value. CNAME and the other
+/// record types keep their existing string checks.
+pub fn check_records(value: &Value) -> Result<(), Error> {
+    let Some(dns) = value.get("dns") else {
+        return Ok(());
+    };
+    let Some(items) = dns.get("records").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    for (index, item) in items.iter().enumerate() {
+        let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+        if kind != "A" {
+            continue;
+        }
+        let data = item.get("value").and_then(Value::as_str).unwrap_or("");
+        if ipv4(data).is_none() {
+            return Err(Error::new(
+                &alloc::format!("dns.records[{index}].value"),
+                "expected ipv4 address",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Raw `application/x-www-form-urlencoded` value, still percent-encoded.
@@ -3520,5 +3547,36 @@ mod tests {
         assert!(constant_time_eq(b"", b""));
         assert!(!constant_time_eq(b"", b"\0"));
         assert!(!constant_time_eq(b"\0", b""));
+    }
+
+    fn config_with_records(records: &str) -> String {
+        sample_config("").replace("\"records\":[]", &alloc::format!("\"records\":{records}"))
+    }
+
+    #[test]
+    fn local_a_records_require_a_strict_ipv4_value() {
+        let valid = config_with_records(
+            r#"[{"name":"a.local","type":"A","value":"192.0.2.10","ttl":300},{"name":"www.local","type":"CNAME","value":"a.local","ttl":300}]"#,
+        );
+        accept_main(&valid).unwrap();
+        check_records(&parse(&valid).unwrap()).unwrap();
+
+        for bad in ["1.2.3", "1.2.3.4.5", "999.1.1.1", "not-an-ip", ""] {
+            let text = config_with_records(&alloc::format!(
+                r#"[{{"name":"a.local","type":"A","value":"{bad}","ttl":300}}]"#
+            ));
+            let err = accept_main(&text).unwrap_err();
+            assert!(
+                err.message.contains("ipv4")
+                    || err.message.contains("out of bounds")
+                    || err.message.contains("expected"),
+                "value {bad:?}: {}",
+                err.message
+            );
+            if !bad.is_empty() {
+                let parsed = parse(&text).unwrap();
+                assert!(check_records(&parsed).is_err(), "value {bad:?}");
+            }
+        }
     }
 }
