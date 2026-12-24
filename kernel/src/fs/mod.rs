@@ -183,14 +183,39 @@ pub fn replace_file(name: &str, data: &[u8]) -> Result<(), FsError> {
         let _ = delete_file(old);
         rename_file(name, old)?;
     }
-    match rename_file(tmp, name) {
+    commit_replace(
+        lived,
+        rename_file(tmp, name),
+        || {
+            let _ = rename_file(old, name);
+        },
+        || {
+            let _ = delete_file(old);
+        },
+    )
+}
+
+/// After the live file has been moved to the spare name, a failed install of
+/// the temp file puts that spare back. A successful install drops the spare.
+fn commit_replace(
+    lived: bool,
+    installed: Result<(), FsError>,
+    restore_old: impl FnOnce(),
+    drop_old: impl FnOnce(),
+) -> Result<(), FsError> {
+    match installed {
         Ok(()) => {
             if lived {
-                let _ = delete_file(old);
+                drop_old();
             }
             Ok(())
         }
-        Err(err) => Err(err),
+        Err(err) => {
+            if lived {
+                restore_old();
+            }
+            Err(err)
+        }
     }
 }
 
@@ -781,4 +806,60 @@ pub fn swing_file(from: &str, to: &str) -> Result<(), FsError> {
     forget_chain(from);
     forget_chain(to);
     rename_file(from, to)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::cell::Cell;
+
+    fn rename_failed() -> FsError {
+        FsError::Io {
+            op: "rename",
+            detail: String::from("failed"),
+        }
+    }
+
+    #[test]
+    fn failed_log_jsn_rename_restores_logc_old() {
+        let restored = Cell::new(false);
+        let dropped = Cell::new(false);
+        let err = commit_replace(
+            true,
+            Err(rename_failed()),
+            || restored.set(true),
+            || dropped.set(true),
+        )
+        .unwrap_err();
+        assert!(matches!(err, FsError::Io { op: "rename", .. }));
+        assert!(restored.get(), "LOGC.OLD must be renamed back to LOG.JSN");
+        assert!(
+            !dropped.get(),
+            "the spare copy stays until restore finishes"
+        );
+    }
+
+    #[test]
+    fn successful_replace_drops_the_spare_copy() {
+        let restored = Cell::new(false);
+        let dropped = Cell::new(false);
+        commit_replace(true, Ok(()), || restored.set(true), || dropped.set(true)).unwrap();
+        assert!(dropped.get());
+        assert!(!restored.get());
+    }
+
+    #[test]
+    fn failed_replace_without_a_live_file_does_not_restore() {
+        let restored = Cell::new(false);
+        let dropped = Cell::new(false);
+        let err = commit_replace(
+            false,
+            Err(rename_failed()),
+            || restored.set(true),
+            || dropped.set(true),
+        );
+        assert!(err.is_err());
+        assert!(!restored.get());
+        assert!(!dropped.get());
+    }
 }

@@ -1016,19 +1016,26 @@ impl FatVolume {
             new_cluster,
             end_cluster
         );
+        // The cluster is already marked end-of-file and linked. A missing
+        // next-free hint only means the volume is now full; it is not a
+        // failed allocation. Returning NotEnoughSpace here used to leave
+        // that last cluster linked while the caller treated the write as
+        // DiskFull.
         self.next_free_cluster =
             match self.find_next_free_cluster(block_device, new_cluster, end_cluster) {
                 Ok(cluster) => Some(cluster),
-                Err(_) if new_cluster.0 > RESERVED_ENTRIES => {
+                Err(Error::NotEnoughSpace) if new_cluster.0 > RESERVED_ENTRIES => {
                     match self.find_next_free_cluster(
                         block_device,
                         ClusterId(RESERVED_ENTRIES),
                         end_cluster,
                     ) {
                         Ok(cluster) => Some(cluster),
+                        Err(Error::NotEnoughSpace) => None,
                         Err(e) => return Err(e),
                     }
                 }
+                Err(Error::NotEnoughSpace) => None,
                 Err(e) => return Err(e),
             };
         debug!("Next free cluster is {:?}", self.next_free_cluster);
@@ -1238,6 +1245,135 @@ where
             volume.name.data[..].copy_from_slice(bpb.volume_label());
             Ok(VolumeType::Fat(volume))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fat::{Fat32Info, FatSpecificInfo};
+    use core::cell::RefCell;
+
+    struct RamDisk {
+        blocks: RefCell<std::vec::Vec<Block>>,
+    }
+
+    impl RamDisk {
+        fn with_fat32(entries: &[u32]) -> Self {
+            let mut fat = Block::new();
+            for (cluster, entry) in entries.iter().enumerate() {
+                let offset = cluster * 4;
+                LittleEndian::write_u32(&mut fat.contents[offset..offset + 4], *entry);
+            }
+            Self {
+                blocks: RefCell::new(std::vec![fat, Block::new()]),
+            }
+        }
+
+        fn fat_entry(&self, cluster: u32) -> u32 {
+            let offset = (cluster * 4) as usize;
+            LittleEndian::read_u32(&self.blocks.borrow()[0].contents[offset..offset + 4])
+                & 0x0FFF_FFFF
+        }
+
+        fn used_clusters(&self, last_cluster: u32) -> u32 {
+            (2..=last_cluster)
+                .filter(|cluster| self.fat_entry(*cluster) != 0)
+                .count() as u32
+        }
+    }
+
+    impl BlockDevice for RamDisk {
+        type Error = &'static str;
+
+        fn read(
+            &self,
+            blocks: &mut [Block],
+            start_block_idx: BlockIdx,
+            _reason: &str,
+        ) -> Result<(), Self::Error> {
+            let disk = self.blocks.borrow();
+            for (i, block) in blocks.iter_mut().enumerate() {
+                let idx = start_block_idx.0 as usize + i;
+                *block = disk.get(idx).cloned().ok_or("read past end")?;
+            }
+            Ok(())
+        }
+
+        fn write(&self, blocks: &[Block], start_block_idx: BlockIdx) -> Result<(), Self::Error> {
+            let mut disk = self.blocks.borrow_mut();
+            for (i, block) in blocks.iter().enumerate() {
+                let idx = start_block_idx.0 as usize + i;
+                if idx >= disk.len() {
+                    return Err("write past end");
+                }
+                disk[idx] = block.clone();
+            }
+            Ok(())
+        }
+
+        fn num_blocks(&self) -> Result<BlockCount, Self::Error> {
+            Ok(BlockCount(self.blocks.borrow().len() as u32))
+        }
+    }
+
+    fn nearly_full_volume(last_free: ClusterId) -> FatVolume {
+        FatVolume {
+            lba_start: BlockIdx(0),
+            num_blocks: BlockCount(16),
+            name: VolumeName::new(*b"TESTVOL    "),
+            blocks_per_cluster: 1,
+            first_data_block: BlockCount(2),
+            fat_start: BlockCount(0),
+            second_fat_start: None,
+            free_clusters_count: Some(1),
+            next_free_cluster: Some(last_free),
+            cluster_count: last_free.0 - 1,
+            fat_specific_info: FatSpecificInfo::Fat32(Fat32Info {
+                first_root_dir_cluster: ClusterId(2),
+                info_location: BlockIdx(1),
+            }),
+        }
+    }
+
+    /// One free cluster remains. Allocating it must succeed and clear the
+    /// next-free hint. A later allocation fails with NotEnoughSpace and
+    /// leaves the FAT unchanged.
+    #[test]
+    fn alloc_last_free_cluster_succeeds_then_disk_full_is_clean() {
+        const LAST: u32 = 9;
+        // One FAT block holds 128 entries. Mark every slot past the last
+        // cluster so a scan cannot treat padding as free space.
+        let mut entries = std::vec![0x0FFF_FFFFu32; 128];
+        entries[0] = 0x0FFF_FFF8;
+        entries[1] = 0x0FFF_FFFF;
+        for cluster in 2..LAST {
+            entries[cluster as usize] = 0x0FFF_FFFF;
+        }
+        entries[LAST as usize] = 0;
+        let disk = RamDisk::with_fat32(&entries);
+        let mut volume = nearly_full_volume(ClusterId(LAST));
+        let prev = ClusterId(LAST - 1);
+
+        let allocated = volume
+            .alloc_cluster(&disk, Some(prev), false)
+            .expect("last free cluster must allocate");
+        assert_eq!(allocated, ClusterId(LAST));
+        assert_eq!(volume.next_free_cluster, None);
+        assert_eq!(disk.fat_entry(prev.0), LAST);
+        assert_eq!(disk.fat_entry(LAST), 0x0FFF_FFFF);
+        assert_eq!(volume.free_clusters_count, Some(0));
+        let used_after_last = disk.used_clusters(LAST);
+        assert_eq!(used_after_last, LAST - 1);
+
+        let err = volume
+            .alloc_cluster(&disk, Some(ClusterId(LAST)), false)
+            .expect_err("a full volume must refuse another cluster");
+        assert!(matches!(err, Error::NotEnoughSpace));
+        assert_eq!(disk.fat_entry(prev.0), LAST);
+        assert_eq!(disk.fat_entry(LAST), 0x0FFF_FFFF);
+        assert_eq!(disk.used_clusters(LAST), used_after_last);
+        assert_eq!(volume.next_free_cluster, None);
     }
 }
 

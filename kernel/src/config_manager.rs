@@ -439,25 +439,58 @@ pub fn log_limits() -> (u32, u32) {
 /// so a replacement file is picked up without a reboot.
 pub fn reload_log() -> Result<(), String> {
     match crate::fs::read_text(crate::fs::LOG_CONFIG_NAME) {
-        Ok(text) => {
-            if cached_log(&text) {
-                return Ok(());
-            }
-            match log_from_text(&text) {
-                Ok((max, archives)) => {
-                    remember_log(max, archives, &text);
-                    log::info!("Loaded log config from filesystem");
-                    Ok(())
-                }
-                Err(err) => {
-                    log::info!("LOG.JSN unreadable ({err}), writing default");
-                    write_default_log()
-                }
+        Ok(text) => apply_log_text(&text),
+        Err(crate::fs::FsError::NotInitialized) => Ok(()),
+        Err(err) if config_not_found(&err) => {
+            if recover_logc_old() {
+                Ok(())
+            } else {
+                write_default_log()
             }
         }
-        Err(crate::fs::FsError::NotInitialized) => Ok(()),
         Err(_) => write_default_log(),
     }
+}
+
+fn apply_log_text(text: &str) -> Result<(), String> {
+    if cached_log(text) {
+        return Ok(());
+    }
+    match log_from_text(text) {
+        Ok((max, archives)) => {
+            remember_log(max, archives, text);
+            log::info!("Loaded log config from filesystem");
+            Ok(())
+        }
+        Err(err) => {
+            log::info!("LOG.JSN unreadable ({err}), writing default");
+            write_default_log()
+        }
+    }
+}
+
+/// A power loss while replacing `LOG.JSN` can leave `LOGC.OLD` and no
+/// `LOG.JSN`. Putting the old file back keeps the previous log limits
+/// instead of writing the default.
+fn recover_logc_old() -> bool {
+    let Ok(text) = crate::fs::read_text("LOGC.OLD") else {
+        return false;
+    };
+    if !logc_old_can_restore(true, Some(&text)) {
+        return false;
+    }
+    if crate::fs::rename_file("LOGC.OLD", crate::fs::LOG_CONFIG_NAME).is_err() {
+        return false;
+    }
+    apply_log_text(&text).is_ok()
+}
+
+/// Restore `LOGC.OLD` only when `LOG.JSN` is missing and the spare parses.
+fn logc_old_can_restore(log_jsn_missing: bool, old_text: Option<&str>) -> bool {
+    if !log_jsn_missing {
+        return false;
+    }
+    old_text.is_some_and(|text| log_from_text(text).is_ok())
 }
 
 pub fn copy_config_file(which: u8, out: &mut [u8]) -> Result<usize, String> {
@@ -475,9 +508,14 @@ pub fn copy_config_file(which: u8, out: &mut [u8]) -> Result<usize, String> {
                 }
             }
         }
-        Err(_) if which == 1 => {
-            write_default_log()?;
-            default_log_json()
+        Err(err) if which == 1 => {
+            if config_not_found(&err) && recover_logc_old() {
+                crate::fs::read_text(crate::fs::LOG_CONFIG_NAME)
+                    .map_err(|read_err| alloc::format!("{read_err}"))?
+            } else {
+                write_default_log()?;
+                default_log_json()
+            }
         }
         Err(err) => return Err(alloc::format!("{err}")),
     };
@@ -2915,5 +2953,16 @@ mod tests {
             NetworkMode::Static { netmask, .. } => assert_eq!(netmask, [255, 255, 0, 0]),
             NetworkMode::Dhcp { .. } => panic!("expected static"),
         }
+    }
+
+    #[test]
+    fn missing_log_jsn_recovers_logc_old() {
+        let old = "{\n  \"version\": 1,\n  \"max_bytes\": 8192,\n  \"archives\": 2\n}\n";
+        assert!(logc_old_can_restore(true, Some(old)));
+        assert_eq!(log_from_text(old).unwrap(), (8192, 2));
+        assert!(logc_old_can_restore(true, Some(config::DEFAULT_LOG_JSON)));
+        assert!(!logc_old_can_restore(true, None));
+        assert!(!logc_old_can_restore(false, Some(old)));
+        assert!(!logc_old_can_restore(true, Some("not json")));
     }
 }
