@@ -12,9 +12,9 @@ use crate::filesystem::{
     SearchIdGenerator, TimeSource, ToShortFileName, MAX_FILE_SIZE,
 };
 use crate::{
-    debug, Block, BlockCount, BlockDevice, BlockIdx, Error, RawVolume, ShortFileName, Volume,
-    VolumeIdx, VolumeInfo, VolumeType, PARTITION_ID_FAT16, PARTITION_ID_FAT16_LBA,
-    PARTITION_ID_FAT32_CHS_LBA, PARTITION_ID_FAT32_LBA,
+    debug, Block, BlockCount, BlockDevice, BlockIdx, Error, RawVolume, ShortFileName, VolumeIdx,
+    VolumeInfo, VolumeType, PARTITION_ID_FAT16, PARTITION_ID_FAT16_LBA, PARTITION_ID_FAT32_CHS_LBA,
+    PARTITION_ID_FAT32_LBA,
 };
 use heapless::Vec;
 
@@ -113,18 +113,6 @@ where
     /// Temporarily get access to the underlying block device.
     pub fn device(&mut self) -> &mut D {
         &mut self.block_device
-    }
-
-    /// Get a volume (or partition) based on entries in the Master Boot Record.
-    ///
-    /// We do not support GUID Partition Table disks. Nor do we support any
-    /// concept of drive letters - that is for a higher layer to handle.
-    pub fn open_volume(
-        &mut self,
-        volume_idx: VolumeIdx,
-    ) -> Result<Volume<D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>, Error<D::Error>> {
-        let v = self.open_raw_volume(volume_idx)?;
-        Ok(v.to_volume(self))
     }
 
     /// Get a volume (or partition) based on entries in the Master Boot Record.
@@ -330,7 +318,7 @@ where
     /// FSInfo sector is advisory: a failure while writing it must not leave
     /// the volume in `open_volumes`. This manager is often built with
     /// `MAX_VOLUMES = 1`, and a slot that survives `close_volume` makes the
-    /// next `open_volume` return `TooManyOpenVolumes`.
+    /// next `open_raw_volume` return `TooManyOpenVolumes`.
     pub fn close_volume(&mut self, volume: RawVolume) -> Result<(), Error<D::Error>> {
         let mut first_err = None;
         while let Some(file_id) = self
@@ -963,11 +951,6 @@ where
             };
         }
         Ok(())
-    }
-
-    /// Check if any files or folders are open.
-    pub fn has_open_handles(&self) -> bool {
-        !(self.open_dirs.is_empty() || self.open_files.is_empty())
     }
 
     /// Consume self and return BlockDevice and TimeSource
