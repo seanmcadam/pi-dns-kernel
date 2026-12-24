@@ -84,7 +84,8 @@ while [ "$i" -le "$N" ]; do
         echo "iter $i: EC 0x21 or kernel exception in $ser" >&2
         fail=$((fail + 1))
     elif [ "$rc" -ne 0 ]; then
-        echo "iter $i: stress exit $rc (no instruction abort)" >&2
+        echo "iter $i: QEMU run failed with exit $rc (guest not ready or stress tool failed)" >&2
+        fail=$((fail + 1))
     else
         echo "iter $i: ok"
     fi
@@ -92,7 +93,7 @@ while [ "$i" -le "$N" ]; do
 done
 
 if [ "$fail" -ne 0 ]; then
-    echo "$fail/$N runs hit an EL1 instruction abort" >&2
+    echo "$fail/$N runs failed" >&2
     exit 1
 fi
 echo "$N/$N runs had no EC 0x21 abort"
