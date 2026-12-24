@@ -17,7 +17,7 @@ set -e
 # The script first builds the release image and checks that
 # `/debug/fault/guard` is not in it, then rebuilds with PI_DNS_LAB=1.
 # The guests boot that lab image. Pi 4 and Pi 5 builds stay release.
-# A range cannot cross the gap: the numbers are 1-31 and 52-79.
+# A range cannot cross the gap: the numbers are 1-31 and 52-80.
 #
 # Three guests are shared. The guest is booted when any of its tests is
 # selected, and a test that was not selected does not count.
@@ -38,9 +38,9 @@ set -e
 # lines below are how that skip works. With no arguments they are all
 # entered, so the suite order and the pass/fail counts stay the same.
 
-ALL_TESTS="1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79"
+ALL_TESTS="1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80"
 # The order the bodies below already run in. A selector keeps this order.
-SUITE_ORDER="1 2 18 3 4 5 55 62 56 6 7 8 15 17 22 23 24 25 52 58 59 65 66 29 9 10 30 53 54 57 12 13 16 14 11 19 75 76 21 20 26 27 28 31 60 61 63 64 67 68 69 70 71 72 73 74 78 77 79"
+SUITE_ORDER="1 2 18 3 4 5 55 62 56 6 7 8 15 17 22 23 24 25 52 58 59 65 66 29 9 10 30 53 54 57 12 13 16 14 11 19 75 76 21 20 26 27 28 31 60 61 63 64 67 68 69 70 71 72 73 74 78 77 79 80"
 TEST_GROUPS="boot dns http telnet sched dhcp fat config hdmi upstream firmware fault pi4 pi5 smp vnc display crash watchdog ntp block load"
 FIRST_GUEST="1 2 3 4 5 6 7 8 15 17 18 19 22 23 24 25 52 55 56 58 59 62 65 75 76"
 FIRST_NET="2 3 4 5 6 7 8 15 17 18 22 23 24 25 55 56 58 59 62 65"
@@ -93,7 +93,7 @@ add_id() {
 group_tests() {
     case "$1" in
         boot) echo "1 14 19" ;;
-        dns) echo "2 3 4 8 18 52 58 59 73" ;;
+        dns) echo "2 3 4 8 18 52 58 59 73 80" ;;
         http) echo "5 6 7 55 56 62 65 66 73 77" ;;
         telnet) echo "22 23 24 25" ;;
         sched) echo "15 17 29" ;;
@@ -194,6 +194,7 @@ test_title() {
         77) echo "First-boot password setup with --features first-boot-setup" ;;
         78) echo "Unparseable CONFIG.JSN is left in place" ;;
         79) echo "Block task loads lists on a boot with no NIC" ;;
+        80) echo "DNS over TCP forwards uncached names and still serves local, blocked, and cached answers" ;;
         *) echo "" ; return 1 ;;
     esac
 }
@@ -211,7 +212,7 @@ print_list() {
     echo "  ./scripts/test-integration.sh block"
     echo "  ./scripts/test-integration.sh firmware hdmi"
     echo ""
-    echo "Ranges stay inside 1-31 or 52-79. There is no test 32 through 51."
+    echo "Ranges stay inside 1-31 or 52-80. There is no test 32 through 51."
     echo "The virt image is built either way."
     echo ""
     echo "Shared guests. That boot is kept if any of its tests is selected."
@@ -265,8 +266,8 @@ parse_token() {
         local lo hi n
         lo="${BASH_REMATCH[1]}"
         hi="${BASH_REMATCH[2]}"
-        if [ "$lo" -gt "$hi" ] || [ "$lo" -lt 1 ] || [ "$hi" -gt 79 ]; then
-            echo "bad range ${tok} (tests are 1-31 and 52-79)" >&2
+        if [ "$lo" -gt "$hi" ] || [ "$lo" -lt 1 ] || [ "$hi" -gt 80 ]; then
+            echo "bad range ${tok} (tests are 1-31 and 52-80)" >&2
             exit 2
         fi
         n="$lo"
@@ -403,7 +404,7 @@ if grep -q "DNS Server ready" qemu/boot-output.txt && \
    grep -q "MMU and caches enabled" qemu/boot-output.txt && \
    grep -q "Entered at EL1" qemu/boot-output.txt && \
    grep -q "Running at EL1" qemu/boot-output.txt && \
-   grep -q "version 0.5.21" qemu/boot-output.txt && \
+   grep -q "version 0.5.22" qemu/boot-output.txt && \
    grep -q "boot unknown" qemu/boot-output.txt; then
     echo "✓ Kernel booted successfully"
     TESTS_PASSED=$((TESTS_PASSED + 1))
@@ -533,7 +534,7 @@ echo "Test 5: HTTP GET /status"
 if command -v curl &> /dev/null; then
     if timeout 5 curl -s -u admin:admin http://127.0.0.1:${HTTP_HOST_PORT}/status > qemu/http-status.txt 2>&1; then
         RESULT=$(cat qemu/http-status.txt)
-        if echo "$RESULT" | grep -q '"status":"running"' && echo "$RESULT" | grep -q '"version":"0.5.21"'; then
+        if echo "$RESULT" | grep -q '"status":"running"' && echo "$RESULT" | grep -q '"version":"0.5.22"'; then
             echo "✓ HTTP request successful, server is running"
             TESTS_PASSED=$((TESTS_PASSED + 1))
         else
@@ -734,7 +735,7 @@ if html.lstrip().startswith("{"):
 if forced.get("status") != "running" or plain.get("status") != "running":
     print("json", forced.get("status"), plain.get("status"))
     sys.exit(1)
-if forced.get("version") != plain.get("version") or "0.5.21" not in html:
+if forced.get("version") != plain.get("version") or "0.5.22" not in html:
     print("version", forced.get("version"), plain.get("version"))
     sys.exit(1)
 if "<pre>" not in dns_page or "&quot;upstreams&quot;: [" not in dns_page:
@@ -3401,12 +3402,12 @@ def uptime():
     return json.loads(page)
 
 status, home, _ = req("GET", "/")
-if status != 200 or b'href="/firmware"' not in home or b"0.5.21" not in home:
+if status != 200 or b'href="/firmware"' not in home or b"0.5.22" not in home:
     fail("home missing firmware link %s" % home[:300])
 status, page, _ = req("GET", "/firmware")
 if status != 200 or b"Firmware update" not in page or b"FWTEST.BIN" not in page:
     fail("firmware page %s %s" % (status, page[:300]))
-if b"tryboot flag: no" not in page or b"confirm('Reboot this machine?')" not in page or b"0.5.21" not in page or b"Promote" not in page or b"Rollback" not in page or b'name="csrf" value="' not in page:
+if b"tryboot flag: no" not in page or b"confirm('Reboot this machine?')" not in page or b"0.5.22" not in page or b"Promote" not in page or b"Rollback" not in page or b'name="csrf" value="' not in page:
     fail("firmware page flags %s" % page[:400])
 mark = b'name="csrf" value="'
 TOKEN = page[page.find(mark) + len(mark):].split(b'"', 1)[0].decode()
@@ -3429,7 +3430,7 @@ doc = uptime()
 for key in ("version", "fw_staged", "fw_bytes", "fw_backup", "fw_tryboot", "fw_tryboot_hw", "fw_tryboot_file", "fw_temp", "fw_sha256", "fw_result", "fw_phase", "fw_progress", "fw_total", "fw_booted", "fw_boot_sha256", "fw_bak"):
     if key not in doc:
         fail("status missing %s" % key)
-if doc["fw_backup"] != 1 or doc["fw_tryboot_hw"] != 0 or doc["fw_tryboot"] != 0 or doc["fw_tryboot_file"] != 0 or doc["fw_staged"] != 0 or doc["version"] != "0.5.21" or doc["fw_booted"] != "unknown":
+if doc["fw_backup"] != 1 or doc["fw_tryboot_hw"] != 0 or doc["fw_tryboot"] != 0 or doc["fw_tryboot_file"] != 0 or doc["fw_staged"] != 0 or doc["version"] != "0.5.22" or doc["fw_booted"] != "unknown":
     fail("initial firmware status %s" % doc)
 if doc.get("fs_mounted") != 1 or doc.get("sd_state") != "virtio" or doc.get("sd_blocks", 0) < 1 or doc.get("sd_error") != "" or doc.get("sd_mode") != "none" or doc.get("sd_clock_hz") != 0:
     fail("sd status %s" % {k: doc.get(k) for k in ("sd_state", "sd_error", "sd_blocks", "fs_mounted", "sd_mode", "sd_clock_hz")})
@@ -3681,12 +3682,12 @@ while time.time() < deadline:
         serial = open(serial_path, "rb").read()
         if b"power: reboot" not in serial or b"power: psci reset" not in serial:
             fail("firmware reboot did not log the reset")
-        if doc.get("fw_booted") != "unknown" or doc.get("fw_result") == "reboot requested" or doc.get("version") != "0.5.21":
+        if doc.get("fw_booted") != "unknown" or doc.get("fw_result") == "reboot requested" or doc.get("version") != "0.5.22":
             fail("boot report %s" % {k: doc.get(k) for k in ("fw_booted", "fw_result", "version")})
         if doc.get("fw_result") != "normal boot":
             fail("stale reboot result %s" % doc.get("fw_result"))
         serial_now = open(serial_path, "rb").read()
-        if b"version 0.5.21" not in serial_now or b"boot unknown" not in serial_now:
+        if b"version 0.5.22" not in serial_now or b"boot unknown" not in serial_now:
             fail("boot log missing version")
         print("reboot", before, doc["uptime"], "banners", old_n, new_n)
         break
@@ -7817,7 +7818,7 @@ for row in buckets:
         sums[i] += value
 if sums[0] != doc["dns_answered"] or sums[1] != doc["dns_blocked"] or sums[2] != doc["dns_failed"]:
     fail("graph %s totals %s %s %s" % (sums, doc["dns_answered"], doc["dns_blocked"], doc["dns_failed"]))
-if doc["rx_bytes"] < 1 or doc["tx_bytes"] < 1 or doc["version"] != "0.5.21":
+if doc["rx_bytes"] < 1 or doc["tx_bytes"] < 1 or doc["version"] != "0.5.22":
     fail("net %s %s %s" % (doc["rx_bytes"], doc["tx_bytes"], doc["version"]))
 page = json.loads(fetch("/status"))
 for key in ("dns_answered", "dns_blocked", "dns_clients"):
@@ -8464,6 +8465,125 @@ else
     cat qemu/nonic-serial.txt 2>/dev/null || true
     echo "--- qemu ---"
     cat /tmp/qemu-nonic.txt 2>/dev/null || true
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
+fi # selector
+
+if want 80; then # selector
+# Test 80: DNS over TCP. Local, blocked, and cached names still answer.
+# An uncached name must be forwarded and come back NOERROR, not SERVFAIL.
+echo ""
+echo "Test 80: DNS over TCP forwards uncached names"
+TCPDNS_HTTP_PORT=18131
+TCPDNS_DNS_PORT=18130
+rm -f qemu/tcpdns-disk.img qemu/tcpdns-serial.txt
+dd if=/dev/zero of=qemu/tcpdns-disk.img bs=1M count=8 status=none
+sfdisk --quiet qemu/tcpdns-disk.img <<'EOF'
+label: dos
+start=2048, type=c
+EOF
+mkfs.vfat -F 32 -n PI4DNS --offset 2048 qemu/tcpdns-disk.img >/dev/null
+TCPDNS_OFF=$((2048 * 512))
+cat > /tmp/tcpdns-config.json <<'EOF'
+{"version":1,"network":{"mode":"dhcp","ip":"10.0.2.15","netmask":"255.255.255.0","gateway":"10.0.2.2","timeout_ms":3000},"dns":{"cache_size":1024,"cache_reap_interval_secs":300,"upstreams":["8.8.8.8","10.0.2.3"],"blocklist":["ads.example"],"records":[{"name":"test.local","type":"A","value":"192.168.1.100","ttl":300}]},"http":{"port":80,"username":"admin","password":"admin"},"display":{"vnc":0,"vnc_port":5900,"vnc_password":"","hdmi":0},"ntp":{"servers":["10.0.2.2"],"interval_secs":86400,"serve":0},"block":{"enabled":0,"refresh_secs":86400,"urls":[],"allow":[]}}
+EOF
+mcopy -i qemu/tcpdns-disk.img@@${TCPDNS_OFF} /tmp/tcpdns-config.json ::CONFIG.JSN
+TCPDNS_FWD="hostfwd=udp::${TCPDNS_DNS_PORT}-:53,hostfwd=tcp::${TCPDNS_DNS_PORT}-:53,hostfwd=tcp::${TCPDNS_HTTP_PORT}-:80"
+timeout 90 qemu-system-aarch64 \
+    -M virt,gic-version=2 -cpu cortex-a72 -smp 4 -m 512M \
+    -kernel boot/kernel8.img \
+    -serial file:qemu/tcpdns-serial.txt \
+    -display none -monitor none -nographic \
+    -netdev user,id=net0,${TCPDNS_FWD} \
+    -device virtio-net-device,netdev=net0 \
+    -drive file=qemu/tcpdns-disk.img,if=none,format=raw,id=hd0,cache=writethrough \
+    -device virtio-blk-device,drive=hd0 \
+    >/tmp/qemu-tcpdns.txt 2>&1 &
+TCPDNS_PID=$!
+TCPDNS_RC=0
+python3 - "$TCPDNS_HTTP_PORT" "$TCPDNS_DNS_PORT" <<'PY' || TCPDNS_RC=$?
+import json, subprocess, sys, time
+
+http, dns = sys.argv[1:]
+
+def fail(msg):
+    print(msg, file=sys.stderr)
+    sys.exit(1)
+
+def status():
+    raw = subprocess.check_output(
+        ["curl", "-sf", "-u", "admin:admin", "--max-time", "5",
+         "http://127.0.0.1:%s/json/status" % http],
+        stderr=subprocess.DEVNULL,
+    )
+    return json.loads(raw)
+
+def dig(name, tcp=False, extra=None):
+    cmd = ["dig", "@127.0.0.1", "-p", dns, name, "A", "+time=8", "+tries=1"]
+    if tcp:
+        cmd.append("+tcp")
+    if extra:
+        cmd.extend(extra)
+    return subprocess.run(cmd, text=True, capture_output=True)
+
+deadline = time.time() + 25
+ready = False
+while time.time() < deadline:
+    try:
+        status()
+        ready = True
+        break
+    except Exception:
+        time.sleep(0.4)
+if not ready:
+    fail("no /json/status")
+
+local = dig("test.local", tcp=True, extra=["+short"])
+if "192.168.1.100" not in local.stdout:
+    fail("tcp local %s %s" % (local.stdout.strip(), local.stderr.strip()))
+
+blocked = dig("ads.example", tcp=True)
+blocked_text = blocked.stdout + blocked.stderr
+if "NXDOMAIN" not in blocked_text:
+    fail("tcp blocked %s" % blocked_text[:240])
+
+forward = dig("example.com", tcp=True)
+forward_text = forward.stdout + forward.stderr
+if "SERVFAIL" in forward_text:
+    fail("tcp uncached SERVFAIL %s" % forward_text[:240])
+if "NOERROR" not in forward_text:
+    fail("tcp uncached missing NOERROR %s" % forward_text[:240])
+if "ANSWER: 0" in forward_text:
+    fail("tcp uncached empty answer %s" % forward_text[:240])
+
+cached = dig("example.com", tcp=True, extra=["+short"])
+if not cached.stdout.strip():
+    fail("tcp cached empty %s" % cached.stderr.strip())
+
+udp = dig("test.local", tcp=False, extra=["+short"])
+if "192.168.1.100" not in udp.stdout:
+    fail("udp local after tcp %s" % udp.stdout.strip())
+
+logs = subprocess.check_output(
+    ["curl", "-sf", "-u", "admin:admin", "--max-time", "5",
+     "http://127.0.0.1:%s/logs" % http],
+    stderr=subprocess.DEVNULL,
+).decode("utf-8", "replace")
+if "dns query" in logs or "example.com" in logs or "ads.example" in logs:
+    fail("query name reached the shared log")
+print("tcp local, blocked, forward, cache, and udp ok")
+PY
+kill $TCPDNS_PID 2>/dev/null || true
+wait $TCPDNS_PID 2>/dev/null || true
+if [ "$TCPDNS_RC" -eq 0 ] \
+    && ! grep -F -q "!!! KERNEL PANIC !!!" qemu/tcpdns-serial.txt \
+    && ! grep -F -q "=== EXCEPTION ===" qemu/tcpdns-serial.txt; then
+    echo "✓ TCP DNS forwarded an uncached name and still served local, blocked, and cached answers"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    echo "✗ TCP DNS query failed"
+    cat qemu/tcpdns-serial.txt 2>/dev/null || true
+    cat /tmp/qemu-tcpdns.txt 2>/dev/null || true
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
 fi # selector

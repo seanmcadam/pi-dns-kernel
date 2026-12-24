@@ -13,9 +13,9 @@ use dns_protocol::{
 
 use crate::syscall::{
     sys, CACHE_PLANT, CONFIG_BLOCKLIST, CONFIG_CACHE_REAP, CONFIG_CACHE_SIZE, CONFIG_PROBE_SECS,
-    CONFIG_RECORDS, CONFIG_UPSTREAMS, EXIT, LOG, LOG_POST, NET_READY, PANEL, RANDOM, SET_CACHE_STATS,
-    SET_DNS_LOAD, SET_DNS_TOP, SET_UPSTREAM_HEALTH, TCP_ACCEPT, TCP_LISTEN, TCP_RECV, TCP_SEND,
-    TIMER_FREQ, TIMER_TICKS, TIME_MS, UDP_BIND, UDP_RECV, UDP_SEND, YIELD,
+    CONFIG_RECORDS, CONFIG_UPSTREAMS, EAGAIN, EXIT, LOG, LOG_POST, NET_READY, PANEL, RANDOM,
+    SET_CACHE_STATS, SET_DNS_LOAD, SET_DNS_TOP, SET_UPSTREAM_HEALTH, TCP_ACCEPT, TCP_LISTEN,
+    TCP_RECV, TCP_SEND, TIMER_FREQ, TIMER_TICKS, TIME_MS, UDP_BIND, UDP_RECV, UDP_SEND, YIELD,
 };
 
 const UPSTREAM_PORT: u16 = 53535;
@@ -32,6 +32,8 @@ struct PendingQuery {
     upstream_id: u16,
     client_ip: [u8; 4],
     client_port: u16,
+    /// Accepted TCP connection, or `-1` when the client asked over UDP.
+    tcp_fd: i64,
     name: String,
     qtype: u16,
     qclass: u16,
@@ -114,6 +116,7 @@ pub fn run() -> ! {
         probes: [ProbeSlot::empty(); crate::health::MAX],
         out_replies: Vec::new(),
         out_forwards: Vec::new(),
+        tcp_reply: None,
     });
     unsafe {
         SHARED = Box::into_raw(shared);
@@ -186,6 +189,8 @@ struct Shared {
     probes: [ProbeSlot; crate::health::MAX],
     out_replies: Vec<(Vec<u8>, [u8; 4], u16)>,
     out_forwards: Vec<(Vec<u8>, [u8; 4])>,
+    /// Finished TCP DNS payload waiting for `tcp_worker` to frame and send.
+    tcp_reply: Option<(i64, Vec<u8>)>,
 }
 
 static mut SHARED: *mut Shared = core::ptr::null_mut();
@@ -245,6 +250,7 @@ extern "C" fn upstream_worker(_index: u64) {
                         &mut shared.health,
                         &mut shared.probes,
                         &mut shared.out_replies,
+                        &mut shared.tcp_reply,
                         &mut shared.book,
                     );
                 }
@@ -333,88 +339,237 @@ extern "C" fn tcp_worker(_index: u64) {
             if let Some(shared) = SHARED.as_mut() {
                 shared.tcp_fd = accepted;
                 shared.tcp_buf.clear();
+                if shared
+                    .tcp_reply
+                    .as_ref()
+                    .is_some_and(|(fd, _)| *fd != accepted)
+                {
+                    shared.tcp_reply = None;
+                }
             }
         }
         crate::thread::mutex_unlock(&STATE_LOCK);
-        loop {
-            let mut tmp = [0u8; 512];
-            let n = sys(
-                TCP_RECV,
-                accepted as u64,
-                tmp.as_mut_ptr() as u64,
-                tmp.len() as u64,
-                0,
-                0,
-                0,
-            );
-            if n <= 0 {
-                crate::syscall::close_tcp(accepted);
-                break;
-            }
-            let mut outbound = None;
-            crate::thread::mutex_lock(&STATE_LOCK);
-            unsafe {
-                if let Some(shared) = SHARED.as_mut() {
-                    shared.tcp_buf.extend_from_slice(&tmp[..n as usize]);
-                    outbound = take_tcp_query(shared);
-                }
-            }
-            crate::thread::mutex_unlock(&STATE_LOCK);
-            flush_outbound();
-            if let Some(bytes) = outbound {
+        serve_tcp(accepted);
+    }
+}
+
+/// One TCP DNS connection: read a framed query, answer it, close.
+/// Recv is non-blocking so a stalled client cannot pin this thread, and
+/// UDP lookups keep running on their own sockets.
+fn serve_tcp(accepted: i64) {
+    let mut last_progress = time_ms();
+    let mut waiting_forward = false;
+    loop {
+        if waiting_forward {
+            if let Some(bytes) = take_tcp_reply(accepted) {
                 send_tcp(accepted, &bytes);
-                break;
+                finish_tcp(accepted);
+                return;
+            }
+            match tcp_recv_nb(accepted) {
+                TcpRead::Closed | TcpRead::Error => {
+                    finish_tcp(accepted);
+                    return;
+                }
+                TcpRead::Data(_) | TcpRead::Idle => {}
+            }
+            if crate::tcp::idle_expired(time_ms(), last_progress, crate::tcp::FORWARD_WAIT_MS) {
+                finish_tcp(accepted);
+                return;
+            }
+            yield_now();
+            continue;
+        }
+
+        let mut step = TcpTake::NeedMore;
+        crate::thread::mutex_lock(&STATE_LOCK);
+        unsafe {
+            if let Some(shared) = SHARED.as_mut() {
+                step = take_tcp_query(shared);
+            }
+        }
+        crate::thread::mutex_unlock(&STATE_LOCK);
+        flush_outbound();
+        match step {
+            TcpTake::Reply(bytes) => {
+                send_tcp(accepted, &bytes);
+                finish_tcp(accepted);
+                return;
+            }
+            TcpTake::Forwarded => {
+                waiting_forward = true;
+                last_progress = time_ms();
+                continue;
+            }
+            TcpTake::Bad => {
+                finish_tcp(accepted);
+                return;
+            }
+            TcpTake::NeedMore => {}
+        }
+
+        match tcp_recv_nb(accepted) {
+            TcpRead::Data(chunk) => {
+                last_progress = time_ms();
+                crate::thread::mutex_lock(&STATE_LOCK);
+                unsafe {
+                    if let Some(shared) = SHARED.as_mut() {
+                        if shared.tcp_buf.len().saturating_add(chunk.len())
+                            > 2 + crate::tcp::MAX_PAYLOAD
+                        {
+                            crate::thread::mutex_unlock(&STATE_LOCK);
+                            finish_tcp(accepted);
+                            return;
+                        }
+                        shared.tcp_buf.extend_from_slice(&chunk);
+                    }
+                }
+                crate::thread::mutex_unlock(&STATE_LOCK);
+            }
+            TcpRead::Idle => {
+                if crate::tcp::idle_expired(time_ms(), last_progress, crate::tcp::IDLE_MS) {
+                    finish_tcp(accepted);
+                    return;
+                }
+                yield_now();
+            }
+            TcpRead::Closed | TcpRead::Error => {
+                finish_tcp(accepted);
+                return;
             }
         }
     }
 }
 
-/// `Some` is a finished answer. The caller sends it after dropping the lock.
-fn take_tcp_query(shared: &mut Shared) -> Option<Vec<u8>> {
-    if shared.tcp_buf.len() < 2 {
-        return None;
-    }
-    let need = u16::from_be_bytes([shared.tcp_buf[0], shared.tcp_buf[1]]) as usize;
-    if need == 0 || shared.tcp_buf.len() < 2 + need {
-        return None;
-    }
-    let query = shared.tcp_buf[2..2 + need].to_vec();
-    shared.tcp_buf.drain(..2 + need);
-    let mut replies = Vec::new();
-    let mut forwards = Vec::new();
-    handle_bytes(
-        &query,
-        [0, 0, 0, 0],
+enum TcpRead {
+    Data(Vec<u8>),
+    Idle,
+    Closed,
+    Error,
+}
+
+fn tcp_recv_nb(fd: i64) -> TcpRead {
+    let mut tmp = [0u8; 512];
+    let n = sys(
+        TCP_RECV,
+        fd as u64,
+        tmp.as_mut_ptr() as u64,
+        tmp.len() as u64,
+        1,
         0,
-        &mut shared.cache,
-        &mut shared.pending,
-        &mut replies,
-        &mut forwards,
-        false,
-        &mut shared.traffic,
-        &mut shared.health,
-        &mut shared.book,
+        0,
     );
-    publish(&shared.cache);
-    if !forwards.is_empty() {
-        queue_forwards(&mut shared.out_forwards, forwards);
-        poke_send();
+    if n > 0 {
+        TcpRead::Data(tmp[..n as usize].to_vec())
+    } else if n == 0 {
+        TcpRead::Closed
+    } else if n == EAGAIN {
+        TcpRead::Idle
+    } else {
+        TcpRead::Error
     }
-    if let Some((bytes, _, _)) = replies.into_iter().next() {
-        shared.tcp_fd = -1;
-        return Some(bytes);
+}
+
+fn take_tcp_reply(fd: i64) -> Option<Vec<u8>> {
+    let mut bytes = None;
+    crate::thread::mutex_lock(&STATE_LOCK);
+    unsafe {
+        if let Some(shared) = SHARED.as_mut() {
+            if shared
+                .tcp_reply
+                .as_ref()
+                .is_some_and(|(reply_fd, _)| *reply_fd == fd)
+            {
+                bytes = shared.tcp_reply.take().map(|(_, payload)| payload);
+            }
+        }
     }
-    None
+    crate::thread::mutex_unlock(&STATE_LOCK);
+    bytes
+}
+
+fn finish_tcp(fd: i64) {
+    crate::thread::mutex_lock(&STATE_LOCK);
+    unsafe {
+        if let Some(shared) = SHARED.as_mut() {
+            crate::tcp::drop_fd(&mut shared.pending, fd, |item| item.tcp_fd);
+            if shared.tcp_fd == fd {
+                shared.tcp_fd = -1;
+                shared.tcp_buf.clear();
+            }
+            if shared
+                .tcp_reply
+                .as_ref()
+                .is_some_and(|(reply_fd, _)| *reply_fd == fd)
+            {
+                shared.tcp_reply = None;
+            }
+            publish_load(shared.pending.len());
+        }
+    }
+    crate::thread::mutex_unlock(&STATE_LOCK);
+    crate::syscall::close_tcp(fd);
+}
+
+enum TcpTake {
+    NeedMore,
+    Reply(Vec<u8>),
+    Forwarded,
+    Bad,
+}
+
+/// Parse one framed query. Immediate answers come back as `Reply`.
+/// An uncached name is queued upstream and the caller waits for
+/// `tcp_reply`.
+fn take_tcp_query(shared: &mut Shared) -> TcpTake {
+    match crate::tcp::frame_status(&shared.tcp_buf) {
+        crate::tcp::Frame::NeedMore => TcpTake::NeedMore,
+        crate::tcp::Frame::Bad => TcpTake::Bad,
+        crate::tcp::Frame::Ready { len } => {
+            let query = shared.tcp_buf[2..2 + len].to_vec();
+            shared.tcp_buf.drain(..2 + len);
+            let mut replies = Vec::new();
+            let mut forwards = Vec::new();
+            let before = shared.pending.len();
+            handle_bytes(
+                &query,
+                [0, 0, 0, 0],
+                0,
+                shared.tcp_fd,
+                &mut shared.cache,
+                &mut shared.pending,
+                &mut replies,
+                &mut forwards,
+                false,
+                &mut shared.traffic,
+                &mut shared.health,
+                &mut shared.book,
+            );
+            publish(&shared.cache);
+            if !forwards.is_empty() {
+                queue_forwards(&mut shared.out_forwards, forwards);
+                poke_send();
+            }
+            if let Some((bytes, _, _)) = replies.into_iter().next() {
+                return TcpTake::Reply(bytes);
+            }
+            if shared.pending.len() > before
+                && shared
+                    .pending
+                    .last()
+                    .is_some_and(|item| item.tcp_fd == shared.tcp_fd)
+            {
+                return TcpTake::Forwarded;
+            }
+            TcpTake::NeedMore
+        }
+    }
 }
 
 fn send_tcp(fd: i64, payload: &[u8]) {
-    if payload.len() > 4000 {
+    let Some(frame) = crate::tcp::encode_frame(payload) else {
         return;
-    }
-    let mut frame = Vec::with_capacity(payload.len() + 2);
-    let len = (payload.len() as u16).to_be_bytes();
-    frame.extend_from_slice(&len);
-    frame.extend_from_slice(payload);
+    };
     let mut off = 0;
     while off < frame.len() {
         let n = sys(
@@ -431,7 +586,6 @@ fn send_tcp(fd: i64, payload: &[u8]) {
         }
         off += n as usize;
     }
-    crate::syscall::close_tcp(fd);
 }
 
 fn handle_client(
@@ -452,6 +606,7 @@ fn handle_client(
         packet,
         ip,
         port,
+        -1,
         cache,
         pending,
         &mut one_reply,
@@ -487,6 +642,7 @@ fn handle_bytes(
     packet: &[u8],
     ip: [u8; 4],
     port: u16,
+    tcp_fd: i64,
     cache: &mut DnsCache,
     pending: &mut Vec<PendingQuery>,
     replies: &mut Vec<(Vec<u8>, [u8; 4], u16)>,
@@ -612,8 +768,9 @@ fn handle_bytes(
         );
         return;
     };
-    if !remember_client || !forward_room(pending.len()) {
-        if remember_client {
+    let can_forward = remember_client || tcp_fd >= 0;
+    if !can_forward || !forward_room(pending.len()) {
+        if can_forward {
             FORWARD_FULL.fetch_add(1, Ordering::Relaxed);
         }
         if let Some(bytes) = error_response(&query, 2) {
@@ -637,6 +794,7 @@ fn handle_bytes(
         upstream_id,
         client_ip: ip,
         client_port: port,
+        tcp_fd,
         name,
         qtype,
         qclass,
@@ -656,6 +814,7 @@ fn retry_expired(
     health: &mut crate::health::Health,
     replies: &mut Vec<(Vec<u8>, [u8; 4], u16)>,
     forwards: &mut Vec<(Vec<u8>, [u8; 4])>,
+    tcp_reply: &mut Option<(i64, Vec<u8>)>,
     book: &mut version::panel::QueryBook,
 ) -> bool {
     if pending.is_empty() {
@@ -708,12 +867,17 @@ fn retry_expired(
                 now,
                 item.client_ip,
                 version::panel::Kind::Failed(version::panel::Fail::Servfail),
-                true,
+                item.tcp_fd < 0,
             );
             if let Some(bytes) = servfail_from_query(&item.original) {
-                let mut one = Vec::new();
-                one.push((bytes, item.client_ip, item.client_port));
-                queue_replies(replies, one);
+                deliver_reply(
+                    item.tcp_fd,
+                    bytes,
+                    item.client_ip,
+                    item.client_port,
+                    replies,
+                    tcp_reply,
+                );
                 queued = true;
             }
         }
@@ -731,6 +895,7 @@ fn take_upstream(
     health: &mut crate::health::Health,
     probes: &mut [ProbeSlot],
     replies: &mut Vec<(Vec<u8>, [u8; 4], u16)>,
+    tcp_reply: &mut Option<(i64, Vec<u8>)>,
     book: &mut version::panel::QueryBook,
 ) {
     if !crate::health::is_dns_response(packet, from_port) {
@@ -784,7 +949,7 @@ fn take_upstream(
         }
     }
     let mut packet = packet.to_vec();
-    set_id(&mut packet, item.client_id);
+    crate::tcp::restore_client_id(&mut packet, item.client_id);
     remember(cache, &item.name, item.qtype, item.qclass, &packet);
     let remembered = item.upstream_idx as u32 + 1;
     let previous = PREFERRED.swap(remembered, Ordering::Relaxed);
@@ -802,10 +967,32 @@ fn take_upstream(
         time_ms(),
         item.client_ip,
         version::panel::kind_from_rcode(rcode),
-        true,
+        item.tcp_fd < 0,
     );
+    deliver_reply(
+        item.tcp_fd,
+        packet,
+        item.client_ip,
+        item.client_port,
+        replies,
+        tcp_reply,
+    );
+}
+
+fn deliver_reply(
+    tcp_fd: i64,
+    bytes: Vec<u8>,
+    ip: [u8; 4],
+    port: u16,
+    replies: &mut Vec<(Vec<u8>, [u8; 4], u16)>,
+    tcp_reply: &mut Option<(i64, Vec<u8>)>,
+) {
+    if tcp_fd >= 0 {
+        *tcp_reply = Some((tcp_fd, bytes));
+        return;
+    }
     let mut one = Vec::new();
-    one.push((packet, item.client_ip, item.client_port));
+    one.push((bytes, ip, port));
     queue_replies(replies, one);
 }
 
@@ -915,6 +1102,7 @@ extern "C" fn cache_reaper(_arg: u64) {
                     &mut shared.health,
                     &mut shared.out_replies,
                     &mut shared.out_forwards,
+                    &mut shared.tcp_reply,
                     &mut shared.book,
                 ) {
                     poke_send();
@@ -1105,14 +1293,23 @@ fn error_response(query: &DnsPacket, rcode: u8) -> Option<Vec<u8>> {
 }
 
 fn next_upstream_id(pending: &[PendingQuery]) -> u16 {
-    choose_upstream_id(|| random_sample(), |id| {
-        pending.iter().any(|item| item.upstream_id == id)
-    })
+    choose_upstream_id(
+        || random_sample(),
+        |id| pending.iter().any(|item| item.upstream_id == id),
+    )
 }
 
 fn random_sample() -> u16 {
     let mut buf = [0u8; 2];
-    let n = sys(RANDOM, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0, 0, 0);
+    let n = sys(
+        RANDOM,
+        buf.as_mut_ptr() as u64,
+        buf.len() as u64,
+        0,
+        0,
+        0,
+        0,
+    );
     if n == 2 {
         return u16::from_le_bytes(buf);
     }
@@ -1510,5 +1707,17 @@ mod tests {
         assert!(live.contains("traffic.note(name.as_bytes(), qtype, &ip)"));
         assert!(live.contains("post_bytes(&buf[..n])"));
         assert!(live.contains("dns upstream timeout "));
+    }
+
+    #[test]
+    fn tcp_queries_can_forward_and_keep_the_connection() {
+        let src = include_str!("server.rs");
+        let live = src.split("#[cfg(test)]").next().unwrap();
+        assert!(live.contains("let can_forward = remember_client || tcp_fd >= 0;"));
+        assert!(live.contains("tcp_fd,"));
+        assert!(live.contains("crate::tcp::drop_fd(&mut shared.pending, fd, |item| item.tcp_fd)"));
+        assert!(live.contains("crate::tcp::encode_frame(payload)"));
+        assert!(live.contains("TcpTake::Forwarded"));
+        assert!(!live.contains("if !remember_client || !forward_room"));
     }
 }
