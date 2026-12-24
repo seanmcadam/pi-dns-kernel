@@ -232,10 +232,13 @@ exc_sp0_serr:
     enter 3
 exc_el1_sync:
     // A device probe can ask to survive one synchronous external abort.
-    // PROBE_RECOVER holds the instruction to resume at. Any other fault,
-    // and a fault with that word clear, still prints and halts. x16 and
-    // x17 are restored on that path so the report shows the real values.
-    stp     x16, x17, [sp, #-16]!
+    // PROBE_RECOVER is one word per core, indexed by MPIDR_EL1 Aff0.
+    // The stride is 8. Aff0 at or above 4 is not a slot. Any other fault,
+    // and a fault with that core's word clear, still prints and halts.
+    // x16-x19 are restored on both paths so the report shows the real
+    // values and the recover path does not clobber them.
+    stp     x16, x17, [sp, #-32]!
+    stp     x18, x19, [sp, #16]
     mrs     x16, esr_el1
     lsr     x17, x16, #26
     cmp     x17, #0x25
@@ -246,16 +249,22 @@ exc_el1_sync:
     cmp     x17, #0x14
     b.ne    92f
 91:
+    mrs     x18, mpidr_el1
+    and     x18, x18, #0xff
+    cmp     x18, #4
+    b.hs    92f
     adrp    x16, PROBE_RECOVER
     add     x16, x16, :lo12:PROBE_RECOVER
-    ldr     x17, [x16]
+    ldr     x17, [x16, x18, lsl #3]
     cbz     x17, 92f
-    str     xzr, [x16]
+    str     xzr, [x16, x18, lsl #3]
     msr     elr_el1, x17
-    add     sp, sp, #16
+    ldp     x18, x19, [sp, #16]
+    ldp     x16, x17, [sp], #32
     eret
 92:
-    ldp     x16, x17, [sp], #16
+    ldp     x18, x19, [sp, #16]
+    ldp     x16, x17, [sp], #32
     enter 4
 exc_el1_irq:
     enter_irq

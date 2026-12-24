@@ -9,6 +9,19 @@
 use core::ptr::{addr_of_mut, copy_nonoverlapping};
 use core::sync::atomic::{AtomicU32, Ordering};
 
+/// One property-channel transaction at a time. IRQ handlers do not take
+/// this lock. `IrqSpin` still masks IRQ on this core so a nested caller
+/// cannot re-enter the FIFO. Early boot has no allocator and IRQs still
+/// masked from reset, so the atomic and DAIF save are enough.
+static LOCK: crate::spin::IrqSpin = crate::spin::IrqSpin::new();
+
+/// Shared choke point for every property-channel user, including the HDMI
+/// console path in `fb_con`.
+pub fn with_lock<R>(body: impl FnOnce() -> R) -> R {
+    let _guard = LOCK.lock();
+    body()
+}
+
 const STATUS: u64 = 0x18;
 const WRITE: u64 = 0x20;
 const FULL: u32 = 0x8000_0000;
@@ -29,6 +42,10 @@ pub fn run(base: u64, words: &mut [u32]) -> i64 {
     if words.is_empty() || words.len() > 256 {
         return -4;
     }
+    with_lock(|| run_locked(base, words))
+}
+
+fn run_locked(base: u64, words: &mut [u32]) -> i64 {
     // Callers pass the physical mailbox. After the MMU is on, a load of
     // that address is a translation fault, not an external abort, so the
     // probe helper does not catch it.

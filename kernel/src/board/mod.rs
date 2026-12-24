@@ -415,6 +415,13 @@ pub fn hdmi_mailbox(words: &mut [u32]) -> i64 {
     <Active as Board>::hdmi_mailbox(words)
 }
 
+/// Serialize a property-channel transaction. The HDMI console shares the
+/// lock in `board/mailbox.rs`. Only the Pi 4 image compiles that console.
+#[cfg(feature = "board-pi4")]
+pub fn with_mbox_lock<R>(body: impl FnOnce() -> R) -> R {
+    pi4::mbox::with_lock(body)
+}
+
 pub fn hdmi_image() -> Option<HdmiImage> {
     <Active as Board>::hdmi_image()
 }
