@@ -1927,7 +1927,7 @@ fn config_from_value(value: &Value) -> Result<Config, String> {
         .and_then(Value::as_str)
         .unwrap_or("static");
     let ip = require_ipv4(network, "ip")?;
-    let netmask = require_ipv4(network, "netmask")?;
+    let netmask = require_netmask(network)?;
     let gateway = require_ipv4(network, "gateway")?;
     let timeout_ms = network
         .get("timeout_ms")
@@ -2251,6 +2251,14 @@ fn require_ipv4(value: &Value, key: &str) -> Result<[u8; 4], String> {
     parse_ipv4(text).ok_or_else(|| alloc::format!("{key}: expected ipv4 address"))
 }
 
+fn require_netmask(value: &Value) -> Result<[u8; 4], String> {
+    let mask = require_ipv4(value, "netmask")?;
+    if !config::contiguous_netmask(mask) {
+        return Err(String::from("netmask: expected contiguous netmask"));
+    }
+    Ok(mask)
+}
+
 fn require_secret(value: &Value, key: &str) -> Result<String, String> {
     let text = value.get(key).and_then(Value::as_str).unwrap_or("");
     if text.is_empty()
@@ -2331,7 +2339,13 @@ fn parse_legacy(text: &str) -> Option<Config> {
         match key {
             "mode" => mode_dhcp = value.eq_ignore_ascii_case("dhcp"),
             "ip" => ip = parse_ipv4(value)?,
-            "netmask" => netmask = parse_ipv4(value)?,
+            "netmask" => {
+                let mask = parse_ipv4(value)?;
+                if !config::contiguous_netmask(mask) {
+                    return None;
+                }
+                netmask = mask;
+            }
             "gateway" => gateway = parse_ipv4(value)?,
             "timeout_ms" => timeout_ms = value.parse().unwrap_or(3_000),
             "upstream" => {
@@ -2858,5 +2872,48 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("hdmi_warm_native"));
         assert!(err.contains("0..=2"));
+    }
+
+    #[test]
+    fn contiguous_netmasks_load_and_holey_masks_are_rejected() {
+        let text = serialize_config(&default_config()).unwrap();
+        for mask in [
+            "255.255.255.0",
+            "255.255.0.0",
+            "255.0.0.0",
+            "255.255.255.128",
+            "255.255.255.252",
+            "255.255.255.255",
+        ] {
+            let loaded = config_from_text(&text.replace("255.255.255.0", mask)).unwrap();
+            match loaded.network.mode {
+                NetworkMode::Static { netmask, .. }
+                | NetworkMode::Dhcp {
+                    fallback_netmask: netmask,
+                    ..
+                } => {
+                    let expect = parse_ipv4(mask).unwrap();
+                    assert_eq!(netmask, expect, "{mask}");
+                }
+            }
+        }
+        for mask in ["255.0.255.0", "0.255.255.0", "255.255.0.255"] {
+            let err = config_from_text(&text.replace("255.255.255.0", mask)).unwrap_err();
+            assert!(err.contains("netmask"), "mask {mask}: {err}");
+            assert!(
+                parse_legacy(&alloc::format!(
+                    "mode=static\nip=10.0.2.15\nnetmask={mask}\ngateway=10.0.2.2\n"
+                ))
+                .is_none(),
+                "legacy {mask}"
+            );
+        }
+        let legacy =
+            parse_legacy("mode=static\nip=10.0.2.15\nnetmask=255.255.0.0\ngateway=10.0.2.2\n")
+                .unwrap();
+        match legacy.network.mode {
+            NetworkMode::Static { netmask, .. } => assert_eq!(netmask, [255, 255, 0, 0]),
+            NetworkMode::Dhcp { .. } => panic!("expected static"),
+        }
     }
 }

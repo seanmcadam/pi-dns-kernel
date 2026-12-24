@@ -1310,6 +1310,7 @@ pub fn accept_main(text: &str) -> Result<String, Error> {
     check_ntp(&value)?;
     check_block(&value)?;
     check_records(&value)?;
+    check_network(&value)?;
     format_document(&value)
 }
 
@@ -1994,6 +1995,30 @@ fn host_ok(host: &str) -> bool {
         }
     }
     labels > 0
+}
+
+/// A netmask is contiguous when its 1-bits form a single prefix.
+/// `255.0.255.0` and `0.255.255.0` are rejected; `255.255.255.0` is kept.
+pub fn contiguous_netmask(mask: [u8; 4]) -> bool {
+    let value = u32::from_be_bytes(mask);
+    value.leading_ones() + value.trailing_zeros() == 32
+}
+
+/// `network.netmask` must be a dotted-quad IPv4 mask with contiguous bits.
+pub fn check_network(value: &Value) -> Result<(), Error> {
+    let Some(network) = value.get("network") else {
+        return Ok(());
+    };
+    let Some(text) = network.get("netmask").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let Some(mask) = ipv4(text) else {
+        return Err(Error::new("network.netmask", "expected ipv4 address"));
+    };
+    if !contiguous_netmask(mask) {
+        return Err(Error::new("network.netmask", "expected contiguous netmask"));
+    }
+    Ok(())
 }
 
 /// Strict IPv4: exactly four decimal octets, each `0..=255`.
@@ -3578,5 +3603,49 @@ mod tests {
                 assert!(check_records(&parsed).is_err(), "value {bad:?}");
             }
         }
+    }
+
+    fn config_with_netmask(mask: &str) -> String {
+        sample_config("").replace(
+            "\"netmask\":\"255.255.255.0\"",
+            &alloc::format!("\"netmask\":\"{mask}\""),
+        )
+    }
+
+    #[test]
+    fn contiguous_netmasks_are_accepted() {
+        for mask in [
+            "255.255.255.0",
+            "255.255.0.0",
+            "255.0.0.0",
+            "255.255.255.128",
+            "255.255.255.252",
+            "255.255.255.255",
+        ] {
+            let parsed = ipv4(mask).expect(mask);
+            assert!(contiguous_netmask(parsed), "{mask}");
+            accept_main(&config_with_netmask(mask)).unwrap();
+            check_network(&parse(&config_with_netmask(mask)).unwrap()).unwrap();
+        }
+        assert!(contiguous_netmask([0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn holey_netmasks_are_rejected() {
+        for mask in ["255.0.255.0", "0.255.255.0", "255.255.0.255"] {
+            let parsed = ipv4(mask).expect(mask);
+            assert!(!contiguous_netmask(parsed), "{mask}");
+            let err = accept_main(&config_with_netmask(mask)).unwrap_err();
+            assert!(
+                err.message.contains("contiguous") || err.path.contains("netmask"),
+                "mask {mask}: {} {}",
+                err.path,
+                err.message
+            );
+            assert!(check_network(&parse(&config_with_netmask(mask)).unwrap()).is_err());
+        }
+        assert!(!contiguous_netmask([255, 0, 255, 0]));
+        assert!(!contiguous_netmask([0, 255, 255, 0]));
+        assert!(!contiguous_netmask([255, 255, 0, 255]));
     }
 }
