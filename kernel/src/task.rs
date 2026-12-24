@@ -1735,12 +1735,7 @@ fn maintain_code(kernel_ptr: *mut u8, len: usize) {
 const MAX_THREADS: usize = 32;
 const _: () = assert!(MAX_THREADS == 32);
 include!("futex_link.rs");
-const ST_EMPTY: u8 = 0;
-const ST_RUNNABLE: u8 = 1;
-const ST_RUNNING: u8 = 2;
-const ST_BLOCKED: u8 = 3;
-const ST_EXITED: u8 = 4;
-const ST_DYING: u8 = 5;
+include!("pool_sched.rs");
 const WAITER_NONE: i16 = -1;
 const WAITER_MAIN: i16 = -2;
 
@@ -1749,6 +1744,11 @@ struct PoolThread {
     slot: u8,
     asid: u64,
     state: u8,
+    /// True from `schedule_one` setting `ST_RUNNING` until `enter()` returns
+    /// and `SCHED` is held again. A waker may set `ST_RUNNABLE` during that
+    /// window, but it must not enqueue the thread: the kernel stack is still
+    /// live on the core that is unwinding.
+    on_cpu: bool,
     exit_code: i64,
     waiter: i16,
     waiter_slot: u8,
@@ -1855,20 +1855,19 @@ pub fn kill_slot(slot: usize) {
                             && THREADS[other].state == ST_BLOCKED
                         {
                             THREADS[other].task.ctx.x[0] = (-1i64) as u64;
-                            THREADS[other].state = ST_RUNNABLE;
-                            queue_push(waiter);
-                            sev();
+                            wake_pool_locked(other);
                         }
                     }
                     #[cfg(lab_halt)]
                     THREAD_INJECT[i].store(false, Ordering::Release);
                     if THREADS[i].state == ST_RUNNING {
                         DOOMED.fetch_or(1u32 << i, Ordering::Release);
-                    } else if THREADS[i].state == ST_RUNNABLE {
-                        THREADS[i].state = ST_DYING;
                     } else {
-                        THREADS[i].state = ST_EMPTY;
-                        DOOMED.fetch_and(!(1u32 << i), Ordering::Release);
+                        let next = kill_next_state(THREADS[i].state, THREADS[i].on_cpu);
+                        THREADS[i].state = next;
+                        if next == ST_EMPTY {
+                            DOOMED.fetch_and(!(1u32 << i), Ordering::Release);
+                        }
                     }
                 }
                 i += 1;
@@ -1895,11 +1894,10 @@ pub fn slot_busy(slot: usize) -> bool {
         let mut busy = false;
         let mut i = 0;
         while i < MAX_THREADS {
-            if THREADS[i].slot as usize == slot {
-                match THREADS[i].state {
-                    ST_RUNNING | ST_DYING | ST_RUNNABLE => busy = true,
-                    _ => {}
-                }
+            if THREADS[i].slot as usize == slot
+                && slot_thread_busy(THREADS[i].state, THREADS[i].on_cpu)
+            {
+                busy = true;
             }
             i += 1;
         }
@@ -1945,9 +1943,7 @@ pub fn inject_worker(slot: usize) -> i64 {
         if THREADS[index].state == ST_BLOCKED {
             unlink_futex(index);
             THREADS[index].futex_addr = 0;
-            THREADS[index].state = ST_RUNNABLE;
-            queue_push(index as i16);
-            sev();
+            wake_pool_locked(index);
         }
     }
     0
@@ -2223,12 +2219,14 @@ pub fn wake_locked(slot: usize, thread_index: u64, result: u64) {
     unsafe {
         if mine < MAX_THREADS && THREADS[mine].state == ST_BLOCKED {
             THREADS[mine].task.ctx.x[0] = result;
-            THREADS[mine].state = ST_RUNNABLE;
-            queue_push(mine as i16);
-            sev();
+            wake_pool_locked(mine);
         }
     }
 }
+/// Main threads are not pool threads. Each slot has its own `Task` stack,
+/// and only core 0's poll loop enters that stack. Secondary cores run
+/// `schedule_one` for pool threads, so `MAIN_BLOCKED` cannot hand a main
+/// stack to another core while the first is still inside `enter()`.
 static MAIN_BLOCKED: [core::sync::atomic::AtomicBool; TASK_SLOTS] =
     [const { core::sync::atomic::AtomicBool::new(false) }; TASK_SLOTS];
 static mut MAIN_FUTEX: [u64; TASK_SLOTS] = [0; TASK_SLOTS];
@@ -2239,6 +2237,7 @@ const fn blank_thread() -> PoolThread {
         slot: 0,
         asid: 0,
         state: ST_EMPTY,
+        on_cpu: false,
         exit_code: 0,
         waiter: WAITER_NONE,
         waiter_slot: 0,
@@ -2306,14 +2305,58 @@ fn sev() {
     }
 }
 
+fn queue_contains(index: i16) -> bool {
+    unsafe {
+        let mut n = 0;
+        let mut i = RUN_HEAD;
+        while n < RUN_LEN {
+            if RUN_Q[i] == index {
+                return true;
+            }
+            i = (i + 1) % MAX_THREADS;
+            n += 1;
+        }
+        false
+    }
+}
+
+/// Caller holds `SCHED`. Never enqueue a thread that is still on a core,
+/// already queued, or not `ST_RUNNABLE`.
 fn queue_push(index: i16) {
     unsafe {
-        if RUN_LEN >= MAX_THREADS {
+        if index < 0 {
+            return;
+        }
+        let slot = index as usize;
+        if slot >= MAX_THREADS {
+            return;
+        }
+        if THREADS[slot].on_cpu || THREADS[slot].state != ST_RUNNABLE {
+            return;
+        }
+        if queue_contains(index) || RUN_LEN >= MAX_THREADS {
             return;
         }
         RUN_Q[RUN_TAIL] = index;
         RUN_TAIL = (RUN_TAIL + 1) % MAX_THREADS;
         RUN_LEN += 1;
+    }
+}
+
+/// Caller holds `SCHED`. Sets `ST_RUNNABLE` and enqueues only when the
+/// thread is off CPU.
+fn wake_pool_locked(index: usize) {
+    unsafe {
+        if index >= MAX_THREADS {
+            return;
+        }
+        let queued = queue_contains(index as i16);
+        let plan = plan_wake(THREADS[index].state, THREADS[index].on_cpu, queued);
+        THREADS[index].state = plan.state;
+        if plan.push {
+            queue_push(index as i16);
+            sev();
+        }
     }
 }
 
@@ -2342,14 +2385,22 @@ pub fn schedule_one() -> bool {
         unsafe {
             let slot = THREADS[index].slot as usize;
             let doomed = DOOMED.load(Ordering::Relaxed) & (1u32 << index) != 0;
+            if THREADS[index].on_cpu {
+                return true;
+            }
             if THREADS[index].state == ST_DYING || doomed || crate::supervisor::dead(slot) {
                 THREADS[index].state = ST_EMPTY;
+                THREADS[index].on_cpu = false;
                 DOOMED.fetch_and(!(1u32 << index), Ordering::Release);
                 #[cfg(lab_halt)]
                 THREAD_INJECT[index].store(false, Ordering::Release);
                 return true;
             }
+            if !can_enter(THREADS[index].state, THREADS[index].on_cpu) {
+                return true;
+            }
             THREADS[index].state = ST_RUNNING;
+            THREADS[index].on_cpu = true;
         }
         index
     };
@@ -2370,31 +2421,32 @@ pub fn schedule_one() -> bool {
     crate::percpu::set_thread_index(0);
     let _guard = SCHED.lock();
     unsafe {
+        THREADS[index].on_cpu = false;
         let slot = THREADS[index].slot as usize;
         let doomed = DOOMED.load(Ordering::Relaxed) & (1u32 << index) != 0;
-        if doomed || THREADS[index].state == ST_DYING || crate::supervisor::dead(slot) {
-            unlink_futex(index);
-            THREADS[index].state = ST_EMPTY;
-            THREADS[index].waiter = WAITER_NONE;
-            DOOMED.fetch_and(!(1u32 << index), Ordering::Release);
-            #[cfg(lab_halt)]
-            THREAD_INJECT[index].store(false, Ordering::Release);
-            return true;
-        }
-        let thread = &mut THREADS[index];
-        match action {
-            YIELD | PREEMPT => {
-                if thread.state == ST_RUNNING {
-                    thread.state = ST_RUNNABLE;
-                    queue_push(index as i16);
-                    sev();
-                }
+        let dead = crate::supervisor::dead(slot);
+        match after_enter(THREADS[index].state, action, doomed || dead) {
+            AfterEnter::Reap => {
+                unlink_futex(index);
+                THREADS[index].state = ST_EMPTY;
+                THREADS[index].waiter = WAITER_NONE;
+                DOOMED.fetch_and(!(1u32 << index), Ordering::Release);
+                #[cfg(lab_halt)]
+                THREAD_INJECT[index].store(false, Ordering::Release);
+                return true;
             }
-            BLOCK => {}
-            _ => {
-                if thread.state == ST_RUNNING {
-                    thread.exit_code = -1;
-                    thread.state = ST_EXITED;
+            AfterEnter::Requeue => {
+                if THREADS[index].state == ST_RUNNING {
+                    THREADS[index].state = ST_RUNNABLE;
+                }
+                queue_push(index as i16);
+                sev();
+            }
+            AfterEnter::Stay => {}
+            AfterEnter::ExitFault => {
+                if THREADS[index].state == ST_RUNNING {
+                    THREADS[index].exit_code = -1;
+                    THREADS[index].state = ST_EXITED;
                     wake_waiter(index);
                 }
             }
@@ -2420,9 +2472,7 @@ fn wake_waiter(index: usize) {
             let other = waiter as usize;
             if other < MAX_THREADS {
                 THREADS[other].task.ctx.x[0] = code as u64;
-                THREADS[other].state = ST_RUNNABLE;
-                queue_push(waiter);
-                sev();
+                wake_pool_locked(other);
             }
         }
     }
@@ -2447,7 +2497,7 @@ fn thread_create(entry: u64, stack: u64, arg: u64) -> u64 {
         let mut i = 0;
         while i < MAX_THREADS {
             let state = THREADS[i].state;
-            if state == ST_EMPTY || (state == ST_EXITED && THREADS[i].waiter == WAITER_NONE) {
+            if slot_reusable(state, THREADS[i].waiter == WAITER_NONE, THREADS[i].on_cpu) {
                 chosen = Some(i);
                 break;
             }
@@ -2466,6 +2516,7 @@ fn thread_create(entry: u64, stack: u64, arg: u64) -> u64 {
         thread.slot = slot as u8;
         thread.asid = asid;
         thread.state = ST_RUNNABLE;
+        thread.on_cpu = false;
         thread.exit_code = 0;
         thread.waiter = WAITER_NONE;
         thread.waiter_slot = slot as u8;
@@ -2510,7 +2561,8 @@ fn thread_join(tid: u64) -> u64 {
         }
         if THREADS[index].state == ST_EXITED {
             ctx.x[0] = THREADS[index].exit_code as u64;
-            THREADS[index].state = ST_EMPTY;
+            THREADS[index].state = join_reap_state(THREADS[index].state, THREADS[index].on_cpu);
+            THREADS[index].waiter = WAITER_NONE;
             return RESUME;
         }
         THREADS[index].waiter_slot = slot as u8;
@@ -2541,7 +2593,8 @@ fn thread_try_join(tid: u64) -> u64 {
         }
         if THREADS[index].state == ST_EXITED {
             ctx.x[0] = THREADS[index].exit_code as u64;
-            THREADS[index].state = ST_EMPTY;
+            THREADS[index].state = join_reap_state(THREADS[index].state, THREADS[index].on_cpu);
+            THREADS[index].waiter = WAITER_NONE;
             return RESUME;
         }
     }
@@ -2805,10 +2858,8 @@ unsafe fn wake_waiters(addr: u64, limit: u64, caller: u8) -> (u64, bool) {
             }
             THREADS[index].futex_next = WAITER_NONE;
             THREADS[index].task.ctx.x[0] = 0;
-            THREADS[index].state = ST_RUNNABLE;
-            queue_push(index as i16);
+            wake_pool_locked(index);
             woke += 1;
-            sev();
         } else if bad {
             THREADS[index].futex_next = WAITER_NONE;
         } else {
@@ -2841,4 +2892,56 @@ fn note_bad_futex() {
     // `try_queue_fault` does not wait, so this is safe if `SCHED` is held.
     crate::logger::direct_fault("futex wake: bad index");
     let _ = crate::logger::try_queue_fault("futex wake: bad index");
+}
+
+// Host `cargo test --lib` does not compile this kernel binary. The same
+// transitions are compiled from `pool_sched.rs` through `fault-log`. These
+// cases stay here so the scheduler file itself names the race, the double
+// wake, and the kill/reuse hold.
+#[cfg(test)]
+mod pool_on_cpu_tests {
+    use super::{
+        after_enter, can_enter, join_reap_state, kill_next_state, plan_wake, slot_reusable,
+        AfterEnter, ACT_BLOCK, ST_BLOCKED, ST_DYING, ST_EMPTY, ST_EXITED, ST_RUNNABLE, ST_RUNNING,
+    };
+
+    #[test]
+    fn wake_while_on_cpu_sets_runnable_without_queueing() {
+        let plan = plan_wake(ST_BLOCKED, true, false);
+        assert_eq!(plan.state, ST_RUNNABLE);
+        assert!(!plan.push);
+        assert!(!can_enter(plan.state, true));
+
+        let after = after_enter(plan.state, ACT_BLOCK, false);
+        assert_eq!(after, AfterEnter::Requeue);
+        assert!(can_enter(ST_RUNNABLE, false));
+    }
+
+    #[test]
+    fn double_wake_does_not_push_a_runnable_or_queued_thread() {
+        let first = plan_wake(ST_BLOCKED, true, false);
+        let second = plan_wake(first.state, true, false);
+        assert_eq!(second.state, ST_RUNNABLE);
+        assert!(!second.push);
+
+        let queued = plan_wake(ST_BLOCKED, false, true);
+        assert!(!queued.push);
+        let again = plan_wake(ST_RUNNABLE, false, true);
+        assert!(!again.push);
+        assert!(plan_wake(ST_BLOCKED, false, false).push);
+    }
+
+    #[test]
+    fn kill_or_exit_while_on_cpu_does_not_free_the_slot() {
+        assert_eq!(kill_next_state(ST_BLOCKED, true), ST_DYING);
+        assert!(!slot_reusable(ST_DYING, true, true));
+        assert_eq!(kill_next_state(ST_RUNNING, true), ST_RUNNING);
+        assert_eq!(join_reap_state(ST_EXITED, true), ST_EXITED);
+        assert!(!slot_reusable(ST_EXITED, true, true));
+
+        assert_eq!(kill_next_state(ST_BLOCKED, false), ST_EMPTY);
+        assert!(slot_reusable(ST_EMPTY, true, false));
+        assert_eq!(join_reap_state(ST_EXITED, false), ST_EMPTY);
+        assert!(slot_reusable(ST_EXITED, true, false));
+    }
 }

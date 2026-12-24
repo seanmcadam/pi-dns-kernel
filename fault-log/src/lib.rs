@@ -37,6 +37,10 @@ mod debug_page;
 #[path = "../../kernel/src/futex_link.rs"]
 mod futex_link;
 
+#[cfg(test)]
+#[path = "../../kernel/src/pool_sched.rs"]
+mod pool_sched;
+
 #[path = "../../kernel/src/hdmi_decision.rs"]
 mod hdmi_decision;
 
