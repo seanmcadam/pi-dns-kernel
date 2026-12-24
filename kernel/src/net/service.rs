@@ -664,6 +664,11 @@ fn set_ttbr0(old: u64) {
 }
 
 pub fn submit(op: u8, fill: impl FnOnce(&mut Body)) -> Option<usize> {
+    // No NIC means `install` never ran. A queued bind would sleep forever,
+    // and the block task would never load the on-disk lists.
+    if !READY.load(Ordering::Acquire) {
+        return None;
+    }
     let id = alloc_job()?;
     let body = unsafe { &mut *JOBS[id].body.get() };
     *body = Body {

@@ -995,7 +995,7 @@ pub fn start_dns() -> Result<(), ()> {
 }
 
 pub fn poll_dns() {
-    resume(DNS_SLOT, addr_of_mut!(TASK), true);
+    resume(DNS_SLOT, addr_of_mut!(TASK));
 }
 
 pub fn start_http() -> Result<(), ()> {
@@ -1028,7 +1028,7 @@ pub fn start_http() -> Result<(), ()> {
 }
 
 pub fn poll_http() {
-    resume(HTTP_SLOT, addr_of_mut!(HTTP_TASK), false);
+    resume(HTTP_SLOT, addr_of_mut!(HTTP_TASK));
 }
 
 pub fn start_block() -> Result<(), ()> {
@@ -1067,11 +1067,11 @@ pub fn start_block() -> Result<(), ()> {
 }
 
 pub fn poll_block() {
-    resume(BLOCK_SLOT, addr_of_mut!(BLOCK_TASK), false);
+    resume(BLOCK_SLOT, addr_of_mut!(BLOCK_TASK));
 }
 
 pub fn log_live() -> bool {
-    unsafe { LOG_LIVE }
+    slot_live(LOG_SLOT)
 }
 
 pub fn start_log() -> Result<(), ()> {
@@ -1125,7 +1125,7 @@ pub fn start_log() -> Result<(), ()> {
 }
 
 pub fn poll_log() {
-    if !unsafe { LOG_LIVE } {
+    if !slot_live(LOG_SLOT) {
         return;
     }
     if main_blocked(LOG_SLOT) {
@@ -1207,7 +1207,7 @@ pub fn start_telnet() -> Result<(), ()> {
 }
 
 pub fn poll_telnet() {
-    if !unsafe { TELNET_LIVE } {
+    if !slot_live(TELNET_SLOT) {
         return;
     }
     if main_blocked(TELNET_SLOT) {
@@ -1291,7 +1291,7 @@ fn clear_ntp_park() {
 }
 
 pub fn poll_ntp() {
-    if !unsafe { NTP_LIVE } {
+    if !slot_live(NTP_SLOT) {
         return;
     }
     if main_blocked(NTP_SLOT) {
@@ -1372,7 +1372,7 @@ pub fn start_vnc() -> Result<(), ()> {
 }
 
 pub fn poll_vnc() {
-    if !unsafe { VNC_LIVE } {
+    if !slot_live(VNC_SLOT) {
         return;
     }
     if main_blocked(VNC_SLOT) {
@@ -1429,7 +1429,7 @@ pub fn start_hdmi() -> Result<(), ()> {
 }
 
 pub fn poll_hdmi() {
-    if !unsafe { HDMI_LIVE } {
+    if !slot_live(HDMI_SLOT) {
         return;
     }
     if main_blocked(HDMI_SLOT) {
@@ -1454,7 +1454,7 @@ pub fn poll_hdmi() {
 /// The syscall only stores the request. This runs from the poll loop, which
 /// is not holding an FD lock.
 pub fn vnc_is_live() -> bool {
-    unsafe { VNC_LIVE }
+    slot_live(VNC_SLOT)
 }
 
 /// `0` query, `1` start, `2` stop. The query reads the supervisor phase and
@@ -1541,7 +1541,7 @@ fn apply_display(slot: usize, cmd: u8) -> u8 {
 }
 
 pub fn poll_spin() {
-    if !unsafe { SPIN_LIVE } {
+    if !slot_live(SPIN_SLOT) {
         return;
     }
     crate::user_fd::set_task(SPIN_SLOT);
@@ -1563,7 +1563,7 @@ pub fn poll_spin() {
 /// is in a syscall, so this only publishes the task. The poll loop runs it.
 #[cfg(lab_halt)]
 pub fn arm_spinner() -> i64 {
-    if unsafe { SPIN_LIVE } {
+    if slot_live(SPIN_SLOT) {
         return 0;
     }
     if start_spin().is_err() {
@@ -1578,7 +1578,7 @@ pub fn arm_spinner() -> i64 {
 
 pub fn start_spin() -> Result<(), ()> {
     unsafe {
-        if SPIN_LIVE {
+        if slot_live(SPIN_SLOT) {
             return Ok(());
         }
         let code = addr_of_mut!(SPIN_MEM.code) as *mut u8;
@@ -1602,15 +1602,28 @@ pub fn start_spin() -> Result<(), ()> {
     }
 }
 
-fn resume(slot: usize, task: *mut Task, dns: bool) {
-    let live = unsafe {
-        if dns {
-            DNS_LIVE
-        } else {
-            HTTP_LIVE
-        }
-    };
-    if !live || main_blocked(slot) {
+fn live_flags() -> [bool; TASK_SLOTS] {
+    unsafe {
+        [
+            DNS_LIVE,
+            HTTP_LIVE,
+            SPIN_LIVE,
+            LOG_LIVE,
+            TELNET_LIVE,
+            VNC_LIVE,
+            HDMI_LIVE,
+            BLOCK_LIVE,
+            NTP_LIVE,
+        ]
+    }
+}
+
+fn slot_live(slot: usize) -> bool {
+    blocklist::gate::slot_is_live(slot, live_flags())
+}
+
+fn resume(slot: usize, task: *mut Task) {
+    if !blocklist::gate::resume_ready(slot, live_flags(), main_blocked(slot)) {
         return;
     }
     crate::user_fd::set_task(slot);
