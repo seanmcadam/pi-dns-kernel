@@ -404,7 +404,7 @@ if grep -q "DNS Server ready" qemu/boot-output.txt && \
    grep -q "MMU and caches enabled" qemu/boot-output.txt && \
    grep -q "Entered at EL1" qemu/boot-output.txt && \
    grep -q "Running at EL1" qemu/boot-output.txt && \
-   grep -q "version 0.5.22" qemu/boot-output.txt && \
+   grep -q "version 0.5.23" qemu/boot-output.txt && \
    grep -q "boot unknown" qemu/boot-output.txt; then
     echo "✓ Kernel booted successfully"
     TESTS_PASSED=$((TESTS_PASSED + 1))
@@ -534,7 +534,7 @@ echo "Test 5: HTTP GET /status"
 if command -v curl &> /dev/null; then
     if timeout 5 curl -s -u admin:admin http://127.0.0.1:${HTTP_HOST_PORT}/status > qemu/http-status.txt 2>&1; then
         RESULT=$(cat qemu/http-status.txt)
-        if echo "$RESULT" | grep -q '"status":"running"' && echo "$RESULT" | grep -q '"version":"0.5.22"'; then
+        if echo "$RESULT" | grep -q '"status":"running"' && echo "$RESULT" | grep -q '"version":"0.5.23"'; then
             echo "✓ HTTP request successful, server is running"
             TESTS_PASSED=$((TESTS_PASSED + 1))
         else
@@ -735,7 +735,7 @@ if html.lstrip().startswith("{"):
 if forced.get("status") != "running" or plain.get("status") != "running":
     print("json", forced.get("status"), plain.get("status"))
     sys.exit(1)
-if forced.get("version") != plain.get("version") or "0.5.22" not in html:
+if forced.get("version") != plain.get("version") or "0.5.23" not in html:
     print("version", forced.get("version"), plain.get("version"))
     sys.exit(1)
 if "<pre>" not in dns_page or "&quot;upstreams&quot;: [" not in dns_page:
@@ -1882,22 +1882,64 @@ if want 9; then # selector
 echo ""
 echo "Test 9: DHCP client and static fallback"
 ./scripts/build.sh --features dhcp-default >/tmp/build-dhcp.txt
-rm -f qemu/dhcp-serial.txt qemu/dhcp-fallback.txt
-timeout 20 qemu-system-aarch64 \
+rm -f qemu/dhcp-serial.txt qemu/dhcp-fallback.txt qemu/dhcp-idle-a.txt qemu/dhcp-idle-b.txt
+# QEMU SLIRP hands out an 86400 s lease, so T1 is 12 hours away. This
+# guest checks that the lease arrives and that idle polling stays quiet
+# afterwards. Renewal, rebind, expiry, and re-acquisition are covered by
+# the host tests in kernel/src/dhcp_lease.rs.
+timeout 25 qemu-system-aarch64 \
     -M virt,gic-version=2 -cpu cortex-a72 -smp 4 -m 512M \
     -kernel boot/kernel8.img \
     -serial file:qemu/dhcp-serial.txt \
     -display none -monitor none -nographic \
-    -netdev user,id=net0 \
+    -netdev user,id=net0,hostfwd=tcp::${HTTP_HOST_PORT}-:80 \
     -device virtio-net-device,netdev=net0 \
     >/tmp/qemu-dhcp.txt 2>&1 &
 DHCP_PID=$!
-sleep 6
+DHCP_READY=0
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    if grep -q "DHCP configured 10.0.2.15" qemu/dhcp-serial.txt 2>/dev/null; then
+        DHCP_READY=1
+        break
+    fi
+    sleep 1
+done
+DHCP_IDLE_OK=0
+if [ "$DHCP_READY" -eq 1 ] \
+    && timeout 5 curl -s -u admin:admin "http://127.0.0.1:${HTTP_HOST_PORT}/status" > qemu/dhcp-idle-a.txt \
+    && sleep 3 \
+    && timeout 5 curl -s -u admin:admin "http://127.0.0.1:${HTTP_HOST_PORT}/status" > qemu/dhcp-idle-b.txt \
+    && python3 - qemu/dhcp-idle-a.txt qemu/dhcp-idle-b.txt <<'PY'
+import json, sys
+a = json.load(open(sys.argv[1]))
+b = json.load(open(sys.argv[2]))
+idle = b["net_idle_ms"] - a["net_idle_ms"]
+busy = b["net_busy_ms"] - a["net_busy_ms"]
+polls = b["poll_count"] - a["poll_count"]
+print("idle_d", idle, "busy_d", busy, "poll_d", polls)
+# Three quiet seconds after the lease. The owner should spend them in
+# wfi. A stuck zero poll delay would keep busy time high and push
+# poll_count into the thousands. Virt still wakes for the timer, so a
+# few dozen polls in that window is the idle rate, not a spin.
+if idle < 1500 or idle <= busy * 4 or polls > 400:
+    sys.exit(1)
+sys.exit(0)
+PY
+then
+    DHCP_IDLE_OK=1
+fi
 kill $DHCP_PID 2>/dev/null || true
 wait $DHCP_PID 2>/dev/null || true
 if grep -q "DHCP configured 10.0.2.15" qemu/dhcp-serial.txt; then
     echo "✓ QEMU user-net DHCP leased 10.0.2.15"
     grep "DHCP configured" qemu/dhcp-serial.txt
+    if [ "$DHCP_IDLE_OK" -eq 1 ]; then
+        echo "✓ DHCP idle polling stayed asleep after the lease"
+    else
+        echo "✗ DHCP idle polling spun or /status was unavailable after the lease"
+        cat qemu/dhcp-idle-a.txt qemu/dhcp-idle-b.txt 2>/dev/null || true
+        TESTS_FAILED=$((TESTS_FAILED + 1))
+    fi
     # Test static fallback with no DHCP server (mcast socket has no DHCP).
     # Parse serial output for 10.0.2.15, robust to UART interleaving.
     timeout 20 qemu-system-aarch64 \
@@ -3402,12 +3444,12 @@ def uptime():
     return json.loads(page)
 
 status, home, _ = req("GET", "/")
-if status != 200 or b'href="/firmware"' not in home or b"0.5.22" not in home:
+if status != 200 or b'href="/firmware"' not in home or b"0.5.23" not in home:
     fail("home missing firmware link %s" % home[:300])
 status, page, _ = req("GET", "/firmware")
 if status != 200 or b"Firmware update" not in page or b"FWTEST.BIN" not in page:
     fail("firmware page %s %s" % (status, page[:300]))
-if b"tryboot flag: no" not in page or b"confirm('Reboot this machine?')" not in page or b"0.5.22" not in page or b"Promote" not in page or b"Rollback" not in page or b'name="csrf" value="' not in page:
+if b"tryboot flag: no" not in page or b"confirm('Reboot this machine?')" not in page or b"0.5.23" not in page or b"Promote" not in page or b"Rollback" not in page or b'name="csrf" value="' not in page:
     fail("firmware page flags %s" % page[:400])
 mark = b'name="csrf" value="'
 TOKEN = page[page.find(mark) + len(mark):].split(b'"', 1)[0].decode()
@@ -3430,7 +3472,7 @@ doc = uptime()
 for key in ("version", "fw_staged", "fw_bytes", "fw_backup", "fw_tryboot", "fw_tryboot_hw", "fw_tryboot_file", "fw_temp", "fw_sha256", "fw_result", "fw_phase", "fw_progress", "fw_total", "fw_booted", "fw_boot_sha256", "fw_bak"):
     if key not in doc:
         fail("status missing %s" % key)
-if doc["fw_backup"] != 1 or doc["fw_tryboot_hw"] != 0 or doc["fw_tryboot"] != 0 or doc["fw_tryboot_file"] != 0 or doc["fw_staged"] != 0 or doc["version"] != "0.5.22" or doc["fw_booted"] != "unknown":
+if doc["fw_backup"] != 1 or doc["fw_tryboot_hw"] != 0 or doc["fw_tryboot"] != 0 or doc["fw_tryboot_file"] != 0 or doc["fw_staged"] != 0 or doc["version"] != "0.5.23" or doc["fw_booted"] != "unknown":
     fail("initial firmware status %s" % doc)
 if doc.get("fs_mounted") != 1 or doc.get("sd_state") != "virtio" or doc.get("sd_blocks", 0) < 1 or doc.get("sd_error") != "" or doc.get("sd_mode") != "none" or doc.get("sd_clock_hz") != 0:
     fail("sd status %s" % {k: doc.get(k) for k in ("sd_state", "sd_error", "sd_blocks", "fs_mounted", "sd_mode", "sd_clock_hz")})
@@ -3682,12 +3724,12 @@ while time.time() < deadline:
         serial = open(serial_path, "rb").read()
         if b"power: reboot" not in serial or b"power: psci reset" not in serial:
             fail("firmware reboot did not log the reset")
-        if doc.get("fw_booted") != "unknown" or doc.get("fw_result") == "reboot requested" or doc.get("version") != "0.5.22":
+        if doc.get("fw_booted") != "unknown" or doc.get("fw_result") == "reboot requested" or doc.get("version") != "0.5.23":
             fail("boot report %s" % {k: doc.get(k) for k in ("fw_booted", "fw_result", "version")})
         if doc.get("fw_result") != "normal boot":
             fail("stale reboot result %s" % doc.get("fw_result"))
         serial_now = open(serial_path, "rb").read()
-        if b"version 0.5.22" not in serial_now or b"boot unknown" not in serial_now:
+        if b"version 0.5.23" not in serial_now or b"boot unknown" not in serial_now:
             fail("boot log missing version")
         print("reboot", before, doc["uptime"], "banners", old_n, new_n)
         break
@@ -7818,7 +7860,7 @@ for row in buckets:
         sums[i] += value
 if sums[0] != doc["dns_answered"] or sums[1] != doc["dns_blocked"] or sums[2] != doc["dns_failed"]:
     fail("graph %s totals %s %s %s" % (sums, doc["dns_answered"], doc["dns_blocked"], doc["dns_failed"]))
-if doc["rx_bytes"] < 1 or doc["tx_bytes"] < 1 or doc["version"] != "0.5.22":
+if doc["rx_bytes"] < 1 or doc["tx_bytes"] < 1 or doc["version"] != "0.5.23":
     fail("net %s %s %s" % (doc["rx_bytes"], doc["tx_bytes"], doc["version"]))
 page = json.loads(fetch("/status"))
 for key in ("dns_answered", "dns_blocked", "dns_clients"):

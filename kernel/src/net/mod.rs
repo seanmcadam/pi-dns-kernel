@@ -18,14 +18,18 @@ pub(crate) struct NetworkState {
     dhcp: Option<DhcpClient>,
 }
 
-struct DhcpClient {
+pub(crate) struct DhcpClient {
     handle: SocketHandle,
     started_ms: u64,
     timeout_ms: u64,
     fallback_ip: [u8; 4],
     fallback_netmask: [u8; 4],
     fallback_gateway: [u8; 4],
+    /// Timeout fallback is installed and the DHCP socket is gone.
     finished: bool,
+    /// A lease is installed. The socket stays so T1, T2, and expiry run.
+    leased: bool,
+    lease: Option<crate::dhcp_lease::Lease>,
     /// First millisecond the link was down. Zero once the link is up.
     link_wait_ms: u64,
     link_noted: bool,
@@ -162,6 +166,9 @@ pub fn init(config: &crate::config_manager::NetworkConfig) -> Result<(), Network
             retry.request_retries = 4;
             dhcp.set_retry_config(retry);
             let handle = stack.sockets_mut().add(dhcp);
+            // A fresh socket reports Deconfigured once. Drain that so the
+            // first real event is the lease, or a later loss of one.
+            let _ = stack.sockets_mut().get_mut::<dhcpv4::Socket>(handle).poll();
             service::install(NetworkState {
                 stack,
                 device,
@@ -173,6 +180,8 @@ pub fn init(config: &crate::config_manager::NetworkConfig) -> Result<(), Network
                     fallback_netmask,
                     fallback_gateway,
                     finished: false,
+                    leased: false,
+                    lease: None,
                     link_wait_ms: 0,
                     link_noted: false,
                 }),
@@ -231,23 +240,26 @@ fn poll_device_inner(state: &mut NetworkState) {
     let fallback_ip = dhcp.fallback_ip;
     let fallback_netmask = dhcp.fallback_netmask;
     let fallback_gateway = dhcp.fallback_gateway;
+    let leased = dhcp.leased;
+    let previous = dhcp.lease;
 
     let action = {
         let socket = state.stack.sockets_mut().get_mut::<dhcpv4::Socket>(handle);
         match socket.poll() {
             Some(dhcpv4::Event::Configured(config)) => {
                 let ip = config.address.address().0;
-                let mask = prefix_to_mask(config.address.prefix_len());
-                let mut dns = [[0u8; 4]; 3];
-                let mut count = 0;
+                let mask = crate::dhcp_lease::prefix_to_mask(config.address.prefix_len());
+                let mut servers = [[0u8; 4]; 3];
+                let mut count = 0usize;
                 for server in config.dns_servers.iter() {
-                    if count >= dns.len() {
+                    if count >= servers.len() {
                         break;
                     }
-                    dns[count] = server.0;
+                    servers[count] = server.0;
                     count += 1;
                 }
-                crate::config_manager::note_dhcp_dns_from_stack(&dns[..count]);
+                let (dns, dns_n) = crate::dhcp_lease::dns_from_config(&servers[..count]);
+                crate::config_manager::note_dhcp_dns_from_stack(&dns[..dns_n as usize]);
                 let gateway = crate::dhcp_rx::lease_gateway(
                     ip,
                     mask,
@@ -255,9 +267,20 @@ fn poll_device_inner(state: &mut NetworkState) {
                     config.server.address.0,
                     fallback_gateway,
                 );
-                Some(DhcpAction::Configured { ip, mask, gateway })
+                Some(DhcpAction::Configured {
+                    lease: crate::dhcp_lease::Lease {
+                        ip,
+                        mask,
+                        gateway,
+                        dns,
+                        dns_n,
+                    },
+                })
             }
-            _ if crate::timer::millis().saturating_sub(started_ms) >= timeout_ms => {
+            Some(dhcpv4::Event::Deconfigured) if crate::dhcp_lease::lost_lease(leased) => {
+                Some(DhcpAction::Deconfigured)
+            }
+            _ if !leased && crate::timer::millis().saturating_sub(started_ms) >= timeout_ms => {
                 Some(DhcpAction::Timeout)
             }
             _ => None,
@@ -269,75 +292,11 @@ fn poll_device_inner(state: &mut NetworkState) {
         return;
     };
     match action {
-        DhcpAction::Configured { ip, mask, gateway } => {
-            state.stack.configure_static(ip, mask, gateway);
-            crate::config_manager::note_lease(ip);
-            DHCP_PHASE.store(2, Ordering::Relaxed);
-            store_iface(ip, mask);
-            let prefix: u32 = mask.iter().map(|byte| byte.count_ones()).sum();
-            log::info!(
-                "DHCP configured {}.{}.{}.{}/{} gateway {}.{}.{}.{}",
-                ip[0],
-                ip[1],
-                ip[2],
-                ip[3],
-                prefix,
-                gateway[0],
-                gateway[1],
-                gateway[2],
-                gateway[3]
-            );
-            if let Some(mac) = crate::dhcp_rx::reply_mac() {
-                if crate::dhcp_rx::stage_gateway_arp(
-                    &state.device.mac_address(),
-                    ip,
-                    mask,
-                    &mac,
-                    gateway,
-                ) {
-                    log::info!(
-                        "gateway neighbor {}.{}.{}.{} via {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-                        gateway[0],
-                        gateway[1],
-                        gateway[2],
-                        gateway[3],
-                        mac[0],
-                        mac[1],
-                        mac[2],
-                        mac[3],
-                        mac[4],
-                        mac[5]
-                    );
-                    // The seeded reply fills our cache, so the stack never
-                    // transmits a request. This gateway did not forward
-                    // until it had answered a real ARP. Send that request
-                    // before any DNS query, then let the seed in.
-                    if request_gateway(&mut state.device, ip, gateway) {
-                        log::info!(
-                            "gateway arp request {}.{}.{}.{}",
-                            gateway[0],
-                            gateway[1],
-                            gateway[2],
-                            gateway[3]
-                        );
-                    }
-                    remember_gateway(ip, mask, gateway, mac);
-                    let timestamp = Instant::from_millis(crate::timer::millis() as i64);
-                    state.stack.poll(timestamp, &mut state.device);
-                    if crate::dhcp_rx::arp_pending() {
-                        log::info!("gateway arp not consumed");
-                    }
-                }
-            }
-            // The lease is applied above. The DHCP socket would keep
-            // unicasting renewals at the server (often the gateway). A
-            // renew whose timer is already due and whose emit fails stays
-            // at PollAt in the past, which is a zero poll delay, and it
-            // solicits the gateway again every silent interval. The kernel
-            // never reads the socket again once `finished` is set.
-            state.stack.sockets_mut().remove(handle);
-            console_line_ip("[OK] DHCP leased", ip);
-            console_line_ip("[OK] DHCP gateway", gateway);
+        DhcpAction::Configured { lease } => {
+            apply_lease(state, lease, previous);
+        }
+        DhcpAction::Deconfigured => {
+            lose_lease(state);
         }
         DhcpAction::Timeout => {
             crate::dhcp_rx::clear_ntp();
@@ -360,13 +319,129 @@ fn poll_device_inner(state: &mut NetworkState) {
                 fallback_ip[2],
                 fallback_ip[3]
             );
+            if let Some(dhcp) = state.dhcp.as_mut() {
+                dhcp.finished = true;
+                dhcp.leased = false;
+                dhcp.lease = None;
+            }
         }
-    }
-    if let Some(dhcp) = state.dhcp.as_mut() {
-        dhcp.finished = true;
     }
     maybe_announce(&mut state.device);
     refresh_banner();
+}
+
+fn apply_lease(
+    state: &mut NetworkState,
+    lease: crate::dhcp_lease::Lease,
+    previous: Option<crate::dhcp_lease::Lease>,
+) {
+    let ip = lease.ip;
+    let mask = lease.mask;
+    let gateway = lease.gateway;
+    let changed = crate::dhcp_lease::lease_changed(previous, lease);
+    state.stack.configure_static(ip, mask, gateway);
+    crate::config_manager::note_lease(ip);
+    DHCP_PHASE.store(2, Ordering::Relaxed);
+    store_iface(ip, mask);
+    if previous.map(|old| old.ip) != Some(ip) {
+        ANNOUNCED.store(false, Ordering::Relaxed);
+        ARP_NEXT_MS.store(0, Ordering::Relaxed);
+    }
+    if changed {
+        log::info!(
+            "DHCP configured {}.{}.{}.{}/{} gateway {}.{}.{}.{}",
+            ip[0],
+            ip[1],
+            ip[2],
+            ip[3],
+            lease.prefix(),
+            gateway[0],
+            gateway[1],
+            gateway[2],
+            gateway[3]
+        );
+        seed_gateway(state, ip, mask, gateway, previous.is_none());
+        console_line_ip("[OK] DHCP leased", ip);
+        console_line_ip("[OK] DHCP gateway", gateway);
+    } else {
+        // Same lease. Keep the neighbor the renew needs, without another
+        // console or log line.
+        seed_gateway(state, ip, mask, gateway, false);
+    }
+    if let Some(dhcp) = state.dhcp.as_mut() {
+        dhcp.leased = true;
+        dhcp.lease = Some(lease);
+    }
+}
+
+fn seed_gateway(
+    state: &mut NetworkState,
+    ip: [u8; 4],
+    mask: [u8; 4],
+    gateway: [u8; 4],
+    announce: bool,
+) {
+    let Some(mac) = crate::dhcp_rx::reply_mac() else {
+        return;
+    };
+    if !crate::dhcp_rx::stage_gateway_arp(&state.device.mac_address(), ip, mask, &mac, gateway) {
+        return;
+    }
+    if announce {
+        log::info!(
+            "gateway neighbor {}.{}.{}.{} via {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+            gateway[0],
+            gateway[1],
+            gateway[2],
+            gateway[3],
+            mac[0],
+            mac[1],
+            mac[2],
+            mac[3],
+            mac[4],
+            mac[5]
+        );
+        // The seeded reply fills our cache, so the stack never
+        // transmits a request. This gateway did not forward
+        // until it had answered a real ARP. Send that request
+        // before any DNS query, then let the seed in.
+        if request_gateway(&mut state.device, ip, gateway) {
+            log::info!(
+                "gateway arp request {}.{}.{}.{}",
+                gateway[0],
+                gateway[1],
+                gateway[2],
+                gateway[3]
+            );
+        }
+    }
+    remember_gateway(ip, mask, gateway, mac);
+    let timestamp = Instant::from_millis(crate::timer::millis() as i64);
+    state.stack.poll(timestamp, &mut state.device);
+    if announce && crate::dhcp_rx::arp_pending() {
+        log::info!("gateway arp not consumed");
+    }
+}
+
+fn lose_lease(state: &mut NetworkState) {
+    crate::dhcp_rx::clear_ntp();
+    crate::config_manager::note_dhcp_dns(&[]);
+    crate::config_manager::note_lease([0, 0, 0, 0]);
+    state.stack.deconfigure();
+    DHCP_PHASE.store(1, Ordering::Relaxed);
+    store_iface([0, 0, 0, 0], [0, 0, 0, 0]);
+    forget_gateway();
+    ANNOUNCED.store(false, Ordering::Relaxed);
+    ARP_NEXT_MS.store(0, Ordering::Relaxed);
+    if let Some(dhcp) = state.dhcp.as_mut() {
+        dhcp.leased = false;
+        dhcp.lease = None;
+        dhcp.started_ms = crate::timer::millis();
+        dhcp.link_wait_ms = 0;
+        dhcp.link_noted = false;
+    }
+    log::info!("DHCP lease lost, requesting a new address");
+    console_line("[WARN] DHCP lease lost");
 }
 
 /// requests, replies, hits, misses.
@@ -430,6 +505,14 @@ fn classify_frame(frame: &[u8]) -> FrameKind {
 
 fn unicast_mac(mac: &[u8]) -> bool {
     mac.len() == 6 && mac[0] & 1 == 0 && mac != [0xff; 6]
+}
+
+fn forget_gateway() {
+    GW_OUR.store(0, Ordering::Relaxed);
+    GW_MASK.store(0, Ordering::Relaxed);
+    GW_IP.store(0, Ordering::Relaxed);
+    GW_MAC.store(0, Ordering::Relaxed);
+    GW_REFRESH_MS.store(0, Ordering::Relaxed);
 }
 
 fn remember_gateway(our: [u8; 4], mask: [u8; 4], gw: [u8; 4], mac: [u8; 6]) {
@@ -568,7 +651,7 @@ fn hold_for_link(state: &mut NetworkState) {
     let Some(dhcp) = state.dhcp.as_mut() else {
         return;
     };
-    if dhcp.finished {
+    if dhcp.finished || dhcp.leased {
         return;
     }
     let now = crate::timer::millis();
@@ -594,21 +677,9 @@ fn hold_for_link(state: &mut NetworkState) {
 }
 
 enum DhcpAction {
-    Configured {
-        ip: [u8; 4],
-        mask: [u8; 4],
-        gateway: [u8; 4],
-    },
+    Configured { lease: crate::dhcp_lease::Lease },
+    Deconfigured,
     Timeout,
-}
-
-fn prefix_to_mask(prefix: u8) -> [u8; 4] {
-    let prefix = prefix.min(32);
-    if prefix == 0 {
-        return [0; 4];
-    }
-    let mask = u32::MAX << (32 - prefix);
-    mask.to_be_bytes()
 }
 
 pub fn packet_counts() -> (u32, u32) {

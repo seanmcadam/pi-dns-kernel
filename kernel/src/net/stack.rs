@@ -37,10 +37,20 @@ impl NetworkStack {
             addrs.push(IpCidr::new(ip_addr.into(), prefix_len)).ok();
         });
 
+        let _ = self.iface.routes_mut().remove_default_ipv4_route();
         self.iface
             .routes_mut()
             .add_default_ipv4_route(Ipv4Address::from_bytes(&gateway))
             .ok();
+    }
+
+    /// Drop the leased address and the default route. DHCP calls this on
+    /// `Event::Deconfigured` before it asks for a new lease.
+    pub fn deconfigure(&mut self) {
+        self.iface.update_ip_addrs(|addrs| {
+            addrs.clear();
+        });
+        let _ = self.iface.routes_mut().remove_default_ipv4_route();
     }
 
     /// `Interface::poll` answers ARP and ICMPv4 echo for the configured

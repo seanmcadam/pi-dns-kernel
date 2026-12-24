@@ -524,7 +524,7 @@ fn arm_deadline(state: &mut super::NetworkState) {
     // The DHCP fallback is a kernel deadline, not a smoltcp timer. Without
     // this cap the owner sleeps through `timeout_ms` and never applies it.
     if let Some(dhcp) = state.dhcp.as_ref() {
-        if !dhcp.finished {
+        if !dhcp.finished && !dhcp.leased {
             let at = dhcp.started_ms.saturating_add(dhcp.timeout_ms);
             if at < deadline {
                 deadline = at;
