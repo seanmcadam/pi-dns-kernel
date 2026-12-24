@@ -46,10 +46,20 @@ pub fn write_serial(s: &str) {
 fn write_uart_bytes(s: &str) {
     let uart = crate::addr::phys_to_virt(crate::board::UART_PHYS) as *mut u32;
     for byte in s.bytes() {
+        wait_txff(uart);
         unsafe {
             core::ptr::write_volatile(uart, byte as u32);
         }
     }
+}
+
+/// Wait until the PL011 transmit FIFO has room. The flag register sits at
+/// offset `0x18`. The wait is bounded so a stuck FIFO cannot hang the core.
+pub(crate) fn wait_txff(uart: *mut u32) {
+    let fr = unsafe { uart.add(0x18 / 4) };
+    let _ = minfmt::wait_txff(minfmt::PL011_TXFF_SPINS, || unsafe {
+        core::ptr::read_volatile(fr) & minfmt::PL011_TXFF != 0
+    });
 }
 
 fn with_uart(write: impl FnOnce()) {

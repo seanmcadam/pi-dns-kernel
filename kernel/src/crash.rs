@@ -779,6 +779,7 @@ fn clean(start: u64, len: usize) {
 fn raw_line(bytes: &[u8]) {
     let uart = crate::addr::phys_to_virt(crate::board::UART_PHYS) as *mut u32;
     for &byte in bytes {
+        crate::console::wait_txff(uart);
         unsafe {
             core::ptr::write_volatile(uart, byte as u32);
         }

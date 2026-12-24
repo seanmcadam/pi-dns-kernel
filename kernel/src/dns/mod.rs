@@ -302,28 +302,20 @@ pub fn write_top(out: &mut [u8]) -> usize {
     push(out, cursor, b"\n")
 }
 
+/// Copy the published top-N blob. Odd generation or a generation change
+/// retries, and both paths share a cap of 8 so a busy writer cannot keep
+/// the reader spinning. An exhausted budget returns 0.
 fn copy_top(out: &mut [u8]) -> usize {
-    let mut spins = 0;
-    loop {
-        let gen = TOP_GEN.load(Ordering::Acquire);
-        if gen & 1 != 0 {
-            spins += 1;
-            if spins > 8 {
-                return 0;
-            }
-            core::hint::spin_loop();
-            continue;
-        }
-        let n = TOP_LEN.load(Ordering::Acquire) as usize;
-        let n = if n < out.len() { n } else { out.len() };
-        let n = if n < TOP_CAP { n } else { TOP_CAP };
-        unsafe {
+    minfmt::copy_seqlock(
+        out,
+        TOP_CAP,
+        8,
+        || TOP_GEN.load(Ordering::Acquire),
+        || TOP_LEN.load(Ordering::Acquire) as usize,
+        |out, n| unsafe {
             core::ptr::copy_nonoverlapping(TOP_BUF.bytes.get().cast::<u8>(), out.as_mut_ptr(), n);
-        }
-        if TOP_GEN.load(Ordering::Acquire) == gen {
-            return n;
-        }
-    }
+        },
+    )
 }
 
 struct TopView {
