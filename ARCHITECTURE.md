@@ -273,7 +273,7 @@ EMMC2 is SPI 126 (INTID 158). Transfers poll with IRQs unmasked. After the card 
 
 The cache is `dns-cache`: a fixed pool, default 1024 slots, each 800 bytes, reserved at start. Free list, hash chains, LRU eviction, and a reaper. Expiry is an absolute `CNTPCT` value. Replies that do not fit, and names over 255 bytes, are not stored. `cache_size` is 1..=1024. `cache_reap_interval_secs` is 1..=3600, default 5. Changing the size restarts the DNS task. The reaper returns expired slots to the free list.
 
-Forwards are queued and sent off the client lock, so one dead upstream cannot stall the others. In-flight forwards are capped. A full table counts `forward_full` and refuses a new forward. A client reply the UDP queue will not take counts `reply_drops`. The first attempt uses the upstream that answered last. A timeout walks each other upstream once, then the query fails.
+Forwards are queued and sent off the client lock, so one dead upstream cannot stall the others. In-flight forwards are capped. A full table counts `forward_full` and refuses a new forward. A client reply the UDP queue will not take counts `reply_drops`. The first attempt uses the upstream that answered last. A timeout walks each other upstream once, then the query fails. TCP queries use that same path: a local, blocked, or cached name is answered on the connection, and an uncached name is forwarded and written back with the RFC 1035 2-byte length prefix. SERVFAIL on TCP is only when the table is full, no upstream walk exists, or every upstream times out.
 
 Health is a streak. Every upstream starts up. A probe timeout or a forwarded query timing out counts as one failure. Three failures in a row, with no reply between them, mark that server down and the next lookup skips it. Any reply clears the streak. When every server is down the rotation is the full list. Probes are a short query on the shared upstream socket. Their ids use bit 15 (`0x8000` and up) so a probe reply is not returned to a client. `probe_interval_secs` is optional, 1..=3600, default 5. Probes do not start before the interface has an address. The DNS task publishes the up/down list, and `/status` prints it.
 
@@ -361,7 +361,7 @@ A 15 second watchdog is armed at the start of `kernel_main`, after one bounded f
 
 ## Version, build, and tests
 
-The version is `0.5.<n>` (this tree is `0.5.21`). Major stays 0 and minor stays 5. The patch starts at 0 and increases by one for each later pull request. The only literal is `release!()` in `version/src/lib.rs`. The boot banner, the telnet preface, `/status`, the firmware page, and `.bootid` all read it. Bump that literal, and the copies in `scripts/test-integration.sh`, when opening a pull request.
+The version is `0.5.<n>` (this tree is `0.5.22`). Major stays 0 and minor stays 5. The patch starts at 0 and increases by one for each later pull request. The only literal is `release!()` in `version/src/lib.rs`. The boot banner, the telnet preface, `/status`, the firmware page, and `.bootid` all read it. Bump that literal, and the copies in `scripts/test-integration.sh`, when opening a pull request.
 
 Host tests are `RUSTFLAGS="-D warnings" cargo test --lib`. That does not compile the kernel binary. `cargo test --bin kernel8` is not a supported check. Release checks are `cargo check --release --target aarch64-unknown-none` three ways: virt with default features, Pi 4 with `board-pi4,dhcp-default`, and Pi 5 with `board-pi5`. `RUSTFLAGS="-D warnings"` replaces the flags in `.cargo/config.toml`, so the check has to pass with that variable set.
 

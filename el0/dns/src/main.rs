@@ -11,6 +11,7 @@ extern crate version;
 mod failover;
 mod health;
 mod server;
+mod tcp;
 
 core::arch::global_asm!(include_str!("../../user-common/start.s"));
 

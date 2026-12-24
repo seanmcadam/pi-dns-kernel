@@ -4,6 +4,8 @@
 #![cfg_attr(not(test), no_std)]
 #![allow(dead_code)]
 
+extern crate alloc;
+
 #[path = "../../kernel/src/addr.rs"]
 mod addr;
 
@@ -46,6 +48,9 @@ mod health;
 
 #[path = "../../el0/dns/src/ipv6.rs"]
 mod ipv6;
+
+#[path = "../../el0/dns/src/tcp.rs"]
+mod tcp;
 
 #[cfg(test)]
 mod early_boot;
