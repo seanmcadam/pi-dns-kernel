@@ -80,6 +80,10 @@ echo "Creating kernel8.img..."
 aarch64-linux-gnu-objcopy -O binary \
     target/aarch64-unknown-none/release/kernel8 boot/kernel8.img
 
+START_ADDR=$(aarch64-linux-gnu-nm target/aarch64-unknown-none/release/kernel8 | awk '/ _start$/ {print $1}')
+echo "_start = 0x${START_ADDR}"
+echo "$START_ADDR" | grep -Eq '^0*ffff000040080000$'
+
 echo "Creating kernel8.asm (disassembly)..."
 aarch64-linux-gnu-objdump -d target/aarch64-unknown-none/release/kernel8 > boot/kernel8.asm 2>/dev/null || \
     echo "Warning: Could not create disassembly (objdump not found)"
