@@ -211,6 +211,8 @@ static UPSTREAM_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 static FORWARD_FULL: AtomicU64 = AtomicU64::new(0);
 /// Client replies `udp_send` would not queue. The bytes are dropped.
 static REPLY_DROPS: AtomicU64 = AtomicU64::new(0);
+/// Forwards dropped because `out_forwards` was already `MAX_PENDING`.
+static FORWARD_DROPS: AtomicU64 = AtomicU64::new(0);
 
 fn thread_stack(index: u64) -> u64 {
     (crate::HEAP_VA + crate::HEAP_SIZE
@@ -631,11 +633,23 @@ fn queue_replies(queue: &mut Vec<(Vec<u8>, [u8; 4], u16)>, more: Vec<(Vec<u8>, [
 
 fn queue_forwards(queue: &mut Vec<(Vec<u8>, [u8; 4])>, more: Vec<(Vec<u8>, [u8; 4])>) {
     for item in more {
-        if queue.len() >= 64 {
-            break;
-        }
-        queue.push(item);
+        let _ = enqueue_forward(queue, item);
     }
+}
+
+fn enqueue_forward(queue: &mut Vec<(Vec<u8>, [u8; 4])>, item: (Vec<u8>, [u8; 4])) -> bool {
+    if queue.len() >= MAX_PENDING {
+        FORWARD_DROPS.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    queue.push(item);
+    true
+}
+
+fn mark_retry_sent(item: &mut PendingQuery, id: u16, upstream_idx: usize, now: u64) {
+    item.upstream_id = id;
+    item.upstream_idx = upstream_idx;
+    item.sent_ms = now;
 }
 
 fn handle_bytes(
@@ -842,6 +856,11 @@ fn retry_expired(
             index += 1;
             continue;
         }
+        if forwards.len() >= MAX_PENDING {
+            FORWARD_DROPS.fetch_add(1, Ordering::Relaxed);
+            index += 1;
+            continue;
+        }
         let step = pending[index].walk.on_timeout(health, now);
         UPSTREAM_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
         if step.log_down {
@@ -852,13 +871,11 @@ fn retry_expired(
             let mut forwarded = pending[index].original.clone();
             set_id(&mut forwarded, id);
             note_failover(Some(step.failed), dest);
-            pending[index].upstream_id = id;
-            pending[index].upstream_idx = upstreams.iter().position(|ip| *ip == dest).unwrap_or(0);
-            pending[index].sent_ms = now;
-            let mut one = Vec::new();
-            one.push((forwarded, dest));
-            queue_forwards(forwards, one);
-            queued = true;
+            let upstream_idx = upstreams.iter().position(|ip| *ip == dest).unwrap_or(0);
+            if enqueue_forward(forwards, (forwarded, dest)) {
+                mark_retry_sent(&mut pending[index], id, upstream_idx, now);
+                queued = true;
+            }
             index += 1;
         } else {
             let item = pending.remove(index);
@@ -1745,6 +1762,89 @@ mod tests {
             super::parse_rdata("A", "not-an-ip"),
             Some(dns_protocol::RData::A([0, 0, 0, 0]))
         );
+    }
+
+    fn pending_query(sent_ms: u64, upstream_id: u16) -> super::PendingQuery {
+        let health = crate::health::Health::new(1);
+        let walk = crate::health::start_walk(&health, &[[8, 8, 8, 8]], 0).expect("walk");
+        super::PendingQuery {
+            client_id: 1,
+            upstream_id,
+            client_ip: [10, 0, 2, 2],
+            client_port: 53000,
+            tcp_fd: -1,
+            name: alloc::string::String::from("example.test"),
+            qtype: 1,
+            qclass: 1,
+            sent_ms,
+            upstream_idx: 0,
+            walk,
+            original: alloc::vec![0, 1, 2, 3],
+        }
+    }
+
+    #[test]
+    fn expired_forwards_beyond_64_all_enqueue_retries() {
+        let mut queue = alloc::vec::Vec::new();
+        let mut pending = alloc::vec::Vec::new();
+        let count = 100usize;
+        let mut index = 0usize;
+        while index < count {
+            pending.push(pending_query(1_000, index as u16 + 1));
+            index += 1;
+        }
+        let before_drops = super::FORWARD_DROPS.load(core::sync::atomic::Ordering::Relaxed);
+        index = 0;
+        while index < pending.len() {
+            let id = 0x1000 + index as u16;
+            let packet = pending[index].original.clone();
+            assert!(super::enqueue_forward(&mut queue, (packet, [8, 8, 8, 8])));
+            super::mark_retry_sent(&mut pending[index], id, 0, 3_000);
+            index += 1;
+        }
+        assert_eq!(queue.len(), count);
+        assert!(queue.len() > 64);
+        assert_eq!(
+            super::FORWARD_DROPS.load(core::sync::atomic::Ordering::Relaxed),
+            before_drops
+        );
+        for (slot, item) in pending.iter().enumerate() {
+            assert_eq!(item.upstream_id, 0x1000 + slot as u16);
+            assert_eq!(item.sent_ms, 3_000);
+        }
+
+        queue.clear();
+        index = 0;
+        while index < super::MAX_PENDING {
+            assert!(super::enqueue_forward(
+                &mut queue,
+                (alloc::vec![index as u8], [1, 1, 1, 1])
+            ));
+            index += 1;
+        }
+        assert_eq!(queue.len(), super::MAX_PENDING);
+        let mut leftover = pending_query(1_000, 7);
+        let drops_before = super::FORWARD_DROPS.load(core::sync::atomic::Ordering::Relaxed);
+        assert!(!super::enqueue_forward(
+            &mut queue,
+            (alloc::vec![9, 9], [8, 8, 4, 4])
+        ));
+        if queue.len() < super::MAX_PENDING {
+            super::mark_retry_sent(&mut leftover, 99, 1, 5_000);
+        }
+        assert_eq!(leftover.upstream_id, 7);
+        assert_eq!(leftover.sent_ms, 1_000);
+        assert_eq!(leftover.upstream_idx, 0);
+        assert_eq!(
+            super::FORWARD_DROPS.load(core::sync::atomic::Ordering::Relaxed),
+            drops_before + 1
+        );
+        let src = include_str!("server.rs");
+        let live = src.split("#[cfg(test)]").next().unwrap();
+        assert!(live.contains("if queue.len() >= MAX_PENDING"));
+        assert!(!live.contains("if queue.len() >= 64"));
+        assert!(live.contains("if enqueue_forward(forwards, (forwarded, dest))"));
+        assert!(live.contains("mark_retry_sent(&mut pending[index], id, upstream_idx, now)"));
     }
 
     #[test]

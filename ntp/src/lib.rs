@@ -323,40 +323,70 @@ pub fn write_a_query(out: &mut [u8], id: u16, name: &[u8]) -> Option<usize> {
     Some(n + 4)
 }
 
-pub fn read_a(packet: &[u8], id: u16) -> Option<[u8; 4]> {
-    let (mut i, count) = answers_at(packet, id)?;
+/// True when a UDP datagram came from the resolver that was queried on port 53.
+pub fn dns_from_resolver(from_ip: [u8; 4], from_port: u16, resolver: [u8; 4]) -> bool {
+    from_ip == resolver && from_port == 53
+}
+
+/// A record for `qname`, following CNAME answers whose owner matches the
+/// current target. Authority and additional records are ignored.
+pub fn read_a(packet: &[u8], id: u16, qname: &[u8]) -> Option<[u8; 4]> {
+    let (start, count) = answers_at(packet, id, qname)?;
+    let mut current = [0u8; 255];
+    let mut current_len = copy_qname(qname, &mut current)?;
+    let mut i = start;
     let mut seen = 0;
+    let mut hops = 0;
     while seen < count && seen < 32 {
-        let (kind, class, rdlen, next) = record_at(packet, i)?;
-        if kind == 1 && class == 1 && rdlen == 4 {
+        let mut owner = [0u8; 255];
+        let (kind, class, rdlen, data, next, owner_len) = record_at(packet, i, &mut owner)?;
+        if class == 1
+            && kind == 1
+            && rdlen == 4
+            && names_eq(&owner[..owner_len], &current[..current_len])
+        {
             return Some([
-                packet[next],
-                packet[next + 1],
-                packet[next + 2],
-                packet[next + 3],
+                packet[data],
+                packet[data + 1],
+                packet[data + 2],
+                packet[data + 3],
             ]);
         }
-        i = next + rdlen;
+        if class == 1 && kind == 5 && names_eq(&owner[..owner_len], &current[..current_len]) {
+            if hops >= 8 {
+                return None;
+            }
+            let (_, n) = copy_name(packet, data, &mut current)?;
+            if n == 0 {
+                return None;
+            }
+            current_len = n;
+            hops += 1;
+        }
+        i = next;
         seen += 1;
     }
     None
 }
 
-/// First CNAME in the answer, authority, or additional section.
+/// First CNAME in the answer section whose owner matches `qname`.
 /// The name is written without a trailing dot. `None` when this packet is
-/// not a matching response or it has no CNAME.
-pub fn read_cname(packet: &[u8], id: u16, out: &mut [u8]) -> Option<usize> {
-    let (mut i, count) = answers_at(packet, id)?;
+/// not a matching response or it has no CNAME for that name.
+pub fn read_cname(packet: &[u8], id: u16, qname: &[u8], out: &mut [u8]) -> Option<usize> {
+    let (mut i, count) = answers_at(packet, id, qname)?;
+    let mut current = [0u8; 255];
+    let current_len = copy_qname(qname, &mut current)?;
     let mut seen = 0;
     while seen < count && seen < 32 {
-        let (kind, class, rdlen, next) = record_at(packet, i)?;
-        if kind == 5 && class == 1 {
-            let (_, n) = copy_name(packet, next, out)?;
+        let mut owner = [0u8; 255];
+        let (kind, class, _rdlen, data, next, owner_len) = record_at(packet, i, &mut owner)?;
+        if kind == 5 && class == 1 && names_eq(&owner[..owner_len], &current[..current_len]) {
+            let (_, n) = copy_name(packet, data, out)?;
             if n > 0 {
                 return Some(n);
             }
         }
-        i = next + rdlen;
+        i = next;
         seen += 1;
     }
     None
@@ -383,7 +413,7 @@ pub fn parse_resolvers(text: &[u8], out: &mut [[u8; 4]]) -> usize {
     n
 }
 
-fn answers_at(packet: &[u8], id: u16) -> Option<(usize, usize)> {
+fn answers_at(packet: &[u8], id: u16, qname: &[u8]) -> Option<(usize, usize)> {
     if packet.len() < 12 || u16::from_be_bytes([packet[0], packet[1]]) != id {
         return None;
     }
@@ -392,24 +422,39 @@ fn answers_at(packet: &[u8], id: u16) -> Option<(usize, usize)> {
         return None;
     }
     let questions = u16::from_be_bytes([packet[4], packet[5]]) as usize;
-    let records = u16::from_be_bytes([packet[6], packet[7]]) as usize
-        + u16::from_be_bytes([packet[8], packet[9]]) as usize
-        + u16::from_be_bytes([packet[10], packet[11]]) as usize;
-    let mut i = 12;
-    let mut q = 0;
+    let answers = u16::from_be_bytes([packet[6], packet[7]]) as usize;
+    if questions == 0 {
+        return None;
+    }
+    let mut asked = [0u8; 255];
+    let (mut i, asked_len) = copy_name(packet, 12, &mut asked)?;
+    if i + 4 > packet.len() {
+        return None;
+    }
+    let qtype = u16::from_be_bytes([packet[i], packet[i + 1]]);
+    let qclass = u16::from_be_bytes([packet[i + 2], packet[i + 3]]);
+    if qtype != 1 || qclass != 1 || !names_eq(&asked[..asked_len], qname) {
+        return None;
+    }
+    i += 4;
+    let mut q = 1;
     while q < questions {
-        i = skip_name(packet, i)?;
-        i = i.checked_add(4)?;
+        let (end, _) = copy_name(packet, i, &mut asked)?;
+        i = end.checked_add(4)?;
         if i > packet.len() {
             return None;
         }
         q += 1;
     }
-    Some((i, records))
+    Some((i, answers))
 }
 
-fn record_at(packet: &[u8], i: usize) -> Option<(u16, u16, usize, usize)> {
-    let next_name = skip_name(packet, i)?;
+fn record_at(
+    packet: &[u8],
+    i: usize,
+    owner: &mut [u8],
+) -> Option<(u16, u16, usize, usize, usize, usize)> {
+    let (next_name, owner_len) = copy_name(packet, i, owner)?;
     if next_name + 10 > packet.len() {
         return None;
     }
@@ -420,7 +465,40 @@ fn record_at(packet: &[u8], i: usize) -> Option<(u16, u16, usize, usize)> {
     if data + rdlen > packet.len() {
         return None;
     }
-    Some((kind, class, rdlen, data))
+    Some((kind, class, rdlen, data, data + rdlen, owner_len))
+}
+
+fn copy_qname(qname: &[u8], out: &mut [u8]) -> Option<usize> {
+    let name = strip_dot(qname);
+    if name.is_empty() || name.len() > out.len() {
+        return None;
+    }
+    out[..name.len()].copy_from_slice(name);
+    Some(name.len())
+}
+
+fn names_eq(left: &[u8], right: &[u8]) -> bool {
+    let left = strip_dot(left);
+    let right = strip_dot(right);
+    if left.is_empty() || left.len() != right.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < left.len() {
+        if !left[i].eq_ignore_ascii_case(&right[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn strip_dot(name: &[u8]) -> &[u8] {
+    if name.last() == Some(&b'.') {
+        &name[..name.len() - 1]
+    } else {
+        name
+    }
 }
 
 fn parse_ipv4(text: &[u8], out: &mut [u8; 4]) -> bool {
@@ -483,7 +561,8 @@ fn copy_name(packet: &[u8], start: usize, out: &mut [u8]) -> Option<(usize, usiz
                 end = i + 2;
             }
             let ptr = ((usize::from(len) & 0x3f) << 8) | usize::from(packet[i + 1]);
-            if ptr >= packet.len() {
+            // RFC 1035: a compression pointer must point backward.
+            if ptr >= i {
                 return None;
             }
             i = ptr;
@@ -568,30 +647,6 @@ pub fn ntp_from_bootreply(frame: &[u8], out: &mut [[u8; 4]]) -> usize {
         o += 2 + n;
     }
     nout
-}
-
-fn skip_name(packet: &[u8], mut i: usize) -> Option<usize> {
-    let mut hops = 0;
-    loop {
-        if i >= packet.len() || hops > 16 {
-            return None;
-        }
-        let len = packet[i];
-        if len == 0 {
-            return Some(i + 1);
-        }
-        if len & 0xc0 == 0xc0 {
-            if i + 1 >= packet.len() {
-                return None;
-            }
-            return Some(i + 2);
-        }
-        if len & 0xc0 != 0 {
-            return None;
-        }
-        i = i.checked_add(1 + len as usize)?;
-        hops += 1;
-    }
 }
 
 fn write_u16(out: &mut [u8], value: u16) {
@@ -1053,8 +1108,11 @@ mod tests {
         response[i + 11] = 2;
         response[i + 12] = 3;
         response[i + 13] = 4;
-        assert_eq!(read_a(&response[..i + 14], 0x1234), Some([1, 2, 3, 4]));
-        assert!(read_a(&query[..n], 0x1234).is_none());
+        assert_eq!(
+            read_a(&response[..i + 14], 0x1234, b"0.pool.ntp.org"),
+            Some([1, 2, 3, 4])
+        );
+        assert!(read_a(&query[..n], 0x1234, b"0.pool.ntp.org").is_none());
 
         let mut frame = [0u8; 300];
         frame[14] = 0x45;
@@ -1074,11 +1132,31 @@ mod tests {
     fn response_for(name: &[u8]) -> (Vec<u8>, usize) {
         let mut query = [0u8; 96];
         let n = write_a_query(&mut query, 7, name).unwrap();
-        let mut response = vec![0u8; n + 64];
+        let mut response = vec![0u8; n + 128];
         response[..n].copy_from_slice(&query[..n]);
         response[2] = 0x81;
         response[3] = 0x80;
         (response, n)
+    }
+
+    fn put_name(packet: &mut [u8], mut i: usize, name: &[u8]) -> usize {
+        for label in name.split(|byte| *byte == b'.') {
+            packet[i] = label.len() as u8;
+            i += 1;
+            packet[i..i + label.len()].copy_from_slice(label);
+            i += label.len();
+        }
+        packet[i] = 0;
+        i + 1
+    }
+
+    fn put_a_owner(packet: &mut [u8], i: usize, owner: &[u8], ip: [u8; 4]) -> usize {
+        let i = put_name(packet, i, owner);
+        packet[i + 1] = 1;
+        packet[i + 3] = 1;
+        packet[i + 9] = 4;
+        packet[i + 10..i + 14].copy_from_slice(&ip);
+        i + 14
     }
 
     fn put_a(packet: &mut [u8], mut i: usize, ip: [u8; 4]) -> usize {
@@ -1092,45 +1170,150 @@ mod tests {
         i + 14
     }
 
+    fn put_cname(packet: &mut [u8], mut i: usize, owner_ptr: bool, target: &[u8]) -> usize {
+        if owner_ptr {
+            packet[i] = 0xc0;
+            packet[i + 1] = 0x0c;
+            i += 2;
+        }
+        packet[i + 1] = 5;
+        packet[i + 3] = 1;
+        packet[i + 9] = target.len() as u8;
+        i += 10;
+        packet[i..i + target.len()].copy_from_slice(target);
+        i + target.len()
+    }
+
     #[test]
     fn cname_chain_and_additional_address() {
         let (mut response, n) = response_for(b"raw.githubusercontent.com");
         response[7] = 2;
-        let mut i = n;
-        response[i] = 0xc0;
-        response[i + 1] = 0x0c;
-        i += 2;
-        response[i + 1] = 5;
-        response[i + 3] = 1;
         let target = b"\x03cdn\x07example\x03com\x00";
-        response[i + 9] = target.len() as u8;
-        i += 10;
-        response[i..i + target.len()].copy_from_slice(target);
-        i += target.len();
-        i = put_a(&mut response, i, [185, 199, 108, 153]);
-        assert_eq!(read_a(&response[..i], 7), Some([185, 199, 108, 153]));
+        let mut i = put_cname(&mut response, n, true, target);
+        i = put_a_owner(&mut response, i, b"cdn.example.com", [185, 199, 108, 153]);
+        assert_eq!(
+            read_a(&response[..i], 7, b"raw.githubusercontent.com"),
+            Some([185, 199, 108, 153])
+        );
 
         let (mut only, n) = response_for(b"raw.githubusercontent.com");
         only[7] = 1;
-        let mut i = n;
-        only[i] = 0xc0;
-        only[i + 1] = 0x0c;
-        i += 2;
-        only[i + 1] = 5;
-        only[i + 3] = 1;
-        only[i + 9] = target.len() as u8;
-        i += 10;
-        only[i..i + target.len()].copy_from_slice(target);
-        i += target.len();
-        assert!(read_a(&only[..i], 7).is_none());
+        let i = put_cname(&mut only, n, true, target);
+        assert!(read_a(&only[..i], 7, b"raw.githubusercontent.com").is_none());
         let mut name = [0u8; 64];
-        let got = read_cname(&only[..i], 7, &mut name).unwrap();
+        let got = read_cname(&only[..i], 7, b"raw.githubusercontent.com", &mut name).unwrap();
         assert_eq!(&name[..got], b"cdn.example.com");
 
         let (mut extra, n) = response_for(b"cdn.example.com");
         extra[11] = 1;
         let end = put_a(&mut extra, n, [9, 9, 9, 9]);
-        assert_eq!(read_a(&extra[..end], 7), Some([9, 9, 9, 9]));
+        assert!(read_a(&extra[..end], 7, b"cdn.example.com").is_none());
+    }
+
+    #[test]
+    fn lookup_accepts_direct_a_and_case_insensitive_cname_owners() {
+        let (mut direct, n) = response_for(b"pool.ntp.org");
+        direct[7] = 1;
+        let end = put_a(&mut direct, n, [1, 2, 3, 4]);
+        assert_eq!(
+            read_a(&direct[..end], 7, b"POOL.NTP.ORG"),
+            Some([1, 2, 3, 4])
+        );
+
+        let (mut chain, n) = response_for(b"Raw.GitHubUserContent.Com");
+        chain[7] = 2;
+        let target = b"\x03CDN\x07Example\x03COM\x00";
+        let mut i = put_cname(&mut chain, n, true, target);
+        i = put_a_owner(&mut chain, i, b"cdn.example.com", [8, 8, 8, 8]);
+        assert_eq!(
+            read_a(&chain[..i], 7, b"raw.githubusercontent.com"),
+            Some([8, 8, 8, 8])
+        );
+    }
+
+    #[test]
+    fn lookup_rejects_mismatched_question_and_unrelated_records() {
+        let (mut response, n) = response_for(b"pool.ntp.org");
+        response[7] = 1;
+        let end = put_a(&mut response, n, [1, 2, 3, 4]);
+        assert!(read_a(&response[..end], 7, b"other.ntp.org").is_none());
+
+        let mut wrong_type = response.clone();
+        wrong_type[n - 4] = 0;
+        wrong_type[n - 3] = 28;
+        assert!(read_a(&wrong_type[..end], 7, b"pool.ntp.org").is_none());
+
+        let mut wrong_class = response.clone();
+        wrong_class[n - 2] = 0;
+        wrong_class[n - 1] = 2;
+        assert!(read_a(&wrong_class[..end], 7, b"pool.ntp.org").is_none());
+
+        let (mut unrelated, n) = response_for(b"pool.ntp.org");
+        unrelated[7] = 1;
+        let end = put_a_owner(&mut unrelated, n, b"other.example", [9, 9, 9, 9]);
+        assert!(read_a(&unrelated[..end], 7, b"pool.ntp.org").is_none());
+
+        let (mut authority, n) = response_for(b"pool.ntp.org");
+        authority[9] = 1;
+        let end = put_a_owner(&mut authority, n, b"pool.ntp.org", [4, 4, 4, 4]);
+        assert!(read_a(&authority[..end], 7, b"pool.ntp.org").is_none());
+
+        let (mut extra, n) = response_for(b"pool.ntp.org");
+        extra[11] = 1;
+        let end = put_a_owner(&mut extra, n, b"other.example", [5, 5, 5, 5]);
+        assert!(read_a(&extra[..end], 7, b"pool.ntp.org").is_none());
+        let mut cname_out = [0u8; 64];
+        assert!(read_cname(&extra[..end], 7, b"pool.ntp.org", &mut cname_out).is_none());
+    }
+
+    #[test]
+    fn udp_source_must_match_the_queried_resolver() {
+        assert!(dns_from_resolver([8, 8, 8, 8], 53, [8, 8, 8, 8]));
+        assert!(!dns_from_resolver([1, 1, 1, 1], 53, [8, 8, 8, 8]));
+        assert!(!dns_from_resolver([8, 8, 8, 8], 5353, [8, 8, 8, 8]));
+        assert!(!dns_from_resolver([8, 8, 8, 8], 0, [8, 8, 8, 8]));
+    }
+
+    #[test]
+    fn copy_name_rejects_forward_and_self_compression_pointers() {
+        let (mut forward, n) = response_for(b"pool.ntp.org");
+        forward[7] = 1;
+        // CNAME owner is the question. RDATA is a pointer that jumps forward
+        // to a name written after the record.
+        let mut i = n;
+        forward[i] = 0xc0;
+        forward[i + 1] = 0x0c;
+        i += 2;
+        forward[i + 1] = 5;
+        forward[i + 3] = 1;
+        forward[i + 9] = 2;
+        i += 10;
+        let ptr_at = i;
+        let target_at = ptr_at + 2;
+        forward[ptr_at] = 0xc0 | ((target_at >> 8) as u8);
+        forward[ptr_at + 1] = target_at as u8;
+        let target = b"\x03cdn\x07example\x03com\x00";
+        forward[target_at..target_at + target.len()].copy_from_slice(target);
+        let end = target_at + target.len();
+        let mut name = [0u8; 64];
+        assert!(read_cname(&forward[..end], 7, b"pool.ntp.org", &mut name).is_none());
+        assert!(read_a(&forward[..end], 7, b"pool.ntp.org").is_none());
+
+        let (mut self_ptr, n) = response_for(b"pool.ntp.org");
+        self_ptr[7] = 1;
+        let mut i = n;
+        self_ptr[i] = 0xc0;
+        self_ptr[i + 1] = 0x0c;
+        i += 2;
+        self_ptr[i + 1] = 5;
+        self_ptr[i + 3] = 1;
+        self_ptr[i + 9] = 2;
+        i += 10;
+        let ptr_at = i;
+        self_ptr[ptr_at] = 0xc0 | ((ptr_at >> 8) as u8);
+        self_ptr[ptr_at + 1] = ptr_at as u8;
+        let end = ptr_at + 2;
+        assert!(read_cname(&self_ptr[..end], 7, b"pool.ntp.org", &mut name).is_none());
     }
 
     #[test]

@@ -252,7 +252,7 @@ fn step(client: &mut Client, view: &ntp::View, now: u64) {
             id,
             sent,
         } => {
-            if take_dns(client, index, id) {
+            if take_dns(client, index, resolver, id) {
                 let ip = client.targets[index as usize].ip;
                 client.targets[index as usize].have_ip = true;
                 send_query(client, view, index, ip, now);
@@ -373,21 +373,28 @@ fn current_unix(view: &ntp::View, now: u64) -> i64 {
     }
 }
 
-fn take_dns(client: &mut Client, index: u8, id: u16) -> bool {
+fn take_dns(client: &mut Client, index: u8, resolver: u8, id: u16) -> bool {
     if client.client < 0 {
         return false;
     }
+    if resolver as usize >= client.resolver_n as usize || (index as usize) >= client.count as usize
+    {
+        return false;
+    }
     let mut buf = [0u8; 512];
-    let Some((n, _, _)) = recv(client.client, &mut buf) else {
+    let Some((n, from_ip, from_port)) = recv(client.client, &mut buf) else {
         return false;
     };
-    ntp::read_a(&buf[..n], id).is_some_and(|ip| {
-        if (index as usize) < client.count as usize {
-            client.targets[index as usize].ip = ip;
-            true
-        } else {
-            false
-        }
+    let queried = client.resolvers[resolver as usize];
+    if !ntp::dns_from_resolver(from_ip, from_port, queried) {
+        return false;
+    }
+    let host_n = (client.targets[index as usize].host_len as usize).min(64);
+    let mut host = [0u8; 64];
+    host[..host_n].copy_from_slice(&client.targets[index as usize].host[..host_n]);
+    ntp::read_a(&buf[..n], id, &host[..host_n]).is_some_and(|ip| {
+        client.targets[index as usize].ip = ip;
+        true
     })
 }
 

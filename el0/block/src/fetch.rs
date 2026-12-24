@@ -480,11 +480,17 @@ fn ask_one(host: &str, dns: [u8; 4], budget: u64, id: u16, name: &mut [u8; 253])
             0,
         );
         if n > 0 {
+            let from_ip = [addr[0], addr[1], addr[2], addr[3]];
+            let from_port = u16::from_be_bytes([addr[4], addr[5]]);
+            if !ntp::dns_from_resolver(from_ip, from_port, dns) {
+                let _ = sys(YIELD, 0, 0, 0, 0, 0, 0);
+                continue;
+            }
             let packet = &buf[..n as usize];
-            if let Some(ip) = ntp::read_a(packet, id) {
+            if let Some(ip) = ntp::read_a(packet, id, host.as_bytes()) {
                 return Found::Addr(ip);
             }
-            if let Some(got) = ntp::read_cname(packet, id, name) {
+            if let Some(got) = ntp::read_cname(packet, id, host.as_bytes(), name) {
                 return Found::Cname(got);
             }
         }
