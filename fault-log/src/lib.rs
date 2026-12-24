@@ -24,6 +24,9 @@ mod boot_rec;
 #[path = "../../kernel/src/board_rev.rs"]
 mod board_rev;
 
+#[path = "../../kernel/src/dhcp_lease.rs"]
+mod dhcp_lease;
+
 #[path = "../../kernel/src/dhcp_rx.rs"]
 mod dhcp_rx;
 

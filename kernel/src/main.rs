@@ -21,6 +21,7 @@ mod cpu_stat;
 mod crash;
 mod crash_rec;
 mod debug_page;
+mod dhcp_lease;
 mod dhcp_rx;
 mod disklog;
 mod dns;

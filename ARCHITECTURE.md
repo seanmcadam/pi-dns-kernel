@@ -265,7 +265,7 @@ EMMC2 is SPI 126 (INTID 158). Transfers poll with IRQs unmasked. After the card 
 
 ### DHCP
 
-`network.mode` is `static` or `dhcp`. The Pi 4 build enables `dhcp-default`: ask for a lease, and after `timeout_ms` install the fallback (10.0.2.15/24, gateway 10.0.2.2 in that feature). A static config never sends DHCP. The client waits up to 15 s for PHY link before the DHCP timeout runs. A BOOTREPLY whose `chaddr` is not this board is dropped and is not rewritten. Health probes stay off until an address is installed. `net_ready` is that condition.
+`network.mode` is `static` or `dhcp`. The Pi 4 build enables `dhcp-default`: ask for a lease, and after `timeout_ms` install the fallback (10.0.2.15/24, gateway 10.0.2.2 in that feature). A static config never sends DHCP. The client waits up to 15 s for PHY link before the DHCP timeout runs. A BOOTREPLY whose `chaddr` is not this board is dropped and is not rewritten. After a lease the DHCPv4 socket stays in the set, so T1 renew, T2 rebind, and expiry still run. A renew that keeps the same address is silent. A changed address, prefix, gateway, or DNS list is applied. `Event::Deconfigured` clears the address and the default route and starts discovery again. After `Configured`, `poll_delay` follows T1 rather than sitting at zero, so idle polling does not spin. Health probes stay off until an address is installed. `net_ready` is that condition.
 
 ## DNS
 
@@ -361,7 +361,7 @@ A 15 second watchdog is armed at the start of `kernel_main`, after one bounded f
 
 ## Version, build, and tests
 
-The version is `0.5.<n>` (this tree is `0.5.22`). Major stays 0 and minor stays 5. The patch starts at 0 and increases by one for each later pull request. The only literal is `release!()` in `version/src/lib.rs`. The boot banner, the telnet preface, `/status`, the firmware page, and `.bootid` all read it. Bump that literal, and the copies in `scripts/test-integration.sh`, when opening a pull request.
+The version is `0.5.<n>` (this tree is `0.5.23`). Major stays 0 and minor stays 5. The patch starts at 0 and increases by one for each later pull request. The only literal is `release!()` in `version/src/lib.rs`. The boot banner, the telnet preface, `/status`, the firmware page, and `.bootid` all read it. Bump that literal, and the copies in `scripts/test-integration.sh`, when opening a pull request.
 
 Host tests are `RUSTFLAGS="-D warnings" cargo test --lib`. That does not compile the kernel binary. `cargo test --bin kernel8` is not a supported check. Release checks are `cargo check --release --target aarch64-unknown-none` three ways: virt with default features, Pi 4 with `board-pi4,dhcp-default`, and Pi 5 with `board-pi5`. `RUSTFLAGS="-D warnings"` replaces the flags in `.cargo/config.toml`, so the check has to pass with that variable set.
 
