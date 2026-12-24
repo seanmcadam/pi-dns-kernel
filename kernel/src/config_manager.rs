@@ -1240,6 +1240,9 @@ pub fn add_record(name: &str, record_type: &str, value: &str, ttl: u32) -> Resul
         return Err(String::from("invalid record"));
     }
     let record_type = RecordType::parse(record_type).ok_or_else(|| String::from("invalid type"))?;
+    if record_type == RecordType::A && config::ipv4(value).is_none() {
+        return Err(String::from("invalid record"));
+    }
     let ttl = ttl.clamp(1, 86_400);
     {
         let mut config = CURRENT.lock();
@@ -2001,6 +2004,11 @@ fn config_from_value(value: &Value) -> Result<Config, String> {
             }
             let record_type = RecordType::parse(kind)
                 .ok_or_else(|| alloc::format!("dns.records[{index}].type: out of bounds"))?;
+            if record_type == RecordType::A && config::ipv4(data).is_none() {
+                return Err(alloc::format!(
+                    "dns.records[{index}].value: expected ipv4 address"
+                ));
+            }
             records.push(DnsRecord {
                 name: name.to_string(),
                 record_type,
@@ -2107,6 +2115,7 @@ fn config_from_value(value: &Value) -> Result<Config, String> {
         ));
     }
     config::check_block(value).map_err(|err| err.text())?;
+    config::check_records(value).map_err(|err| err.text())?;
     let block = match value.get("block") {
         None => default_block(),
         Some(block) => {
@@ -2361,6 +2370,9 @@ fn parse_legacy(text: &str) -> Option<Config> {
                     .and_then(|text| text.parse().ok())
                     .unwrap_or(300);
                 if !valid_label(name) || !valid_label(data) {
+                    continue;
+                }
+                if record_type == RecordType::A && config::ipv4(data).is_none() {
                     continue;
                 }
                 config.dns.records.push(DnsRecord {

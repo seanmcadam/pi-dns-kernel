@@ -1034,20 +1034,11 @@ fn lookup_local(name: &str, qtype: QueryType) -> Option<ResourceRecord> {
 
 fn parse_rdata(kind: &str, value: &str) -> Option<RData> {
     match kind {
-        "A" => {
-            let mut parts = value.split('.');
-            let parse = |text: Option<&str>| text.and_then(|part| part.parse().ok()).unwrap_or(0);
-            Some(RData::A([
-                parse(parts.next()),
-                parse(parts.next()),
-                parse(parts.next()),
-                parse(parts.next()),
-            ]))
-        }
+        "A" => parse_ip(value).map(RData::A),
         "AAAA" => ipv6::parse_ipv6(value).map(RData::AAAA),
         "CNAME" => Some(RData::CNAME(value.to_string())),
         "PTR" => Some(RData::PTR(value.to_string())),
-        _ => Some(RData::A([0, 0, 0, 0])),
+        _ => None,
     }
 }
 
@@ -1382,6 +1373,10 @@ fn load_records() -> Vec<Record> {
     let Some(text) = read_config(CONFIG_RECORDS) else {
         return Vec::new();
     };
+    parse_record_lines(&text)
+}
+
+fn parse_record_lines(text: &str) -> Vec<Record> {
     let mut records = Vec::new();
     for line in text.lines() {
         let mut parts = line.split_whitespace();
@@ -1420,18 +1415,23 @@ mod ipv6;
 
 fn parse_ip(text: &str) -> Option<[u8; 4]> {
     let mut parts = text.split('.');
-    let a = parts.next()?.parse().ok()?;
-    let b = parts.next()?.parse().ok()?;
-    let c = parts.next()?.parse().ok()?;
-    let d = parts.next()?.parse().ok()?;
-    if parts.next().is_some() {
-        return None;
+    let mut out = [0u8; 4];
+    for slot in &mut out {
+        let part = parts.next()?;
+        if part.is_empty() || part.len() > 3 || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        *slot = part.parse().ok()?;
     }
-    Some([a, b, c, d])
+    if parts.next().is_some() {
+        None
+    } else {
+        Some(out)
+    }
 }
 
 fn read_config(num: u64) -> Option<String> {
-    let mut buf = [0u8; 2048];
+    let mut buf = [0u8; 4096];
     let n = sys(num, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0, 0, 0);
     if n < 0 {
         return None;
@@ -1719,5 +1719,68 @@ mod tests {
         assert!(live.contains("crate::tcp::encode_frame(payload)"));
         assert!(live.contains("TcpTake::Forwarded"));
         assert!(!live.contains("if !remember_client || !forward_room"));
+    }
+
+    #[test]
+    fn local_a_records_parse_strict_ipv4_and_skip_malformed_values() {
+        assert_eq!(super::parse_ip("192.0.2.10"), Some([192, 0, 2, 10]));
+        assert_eq!(
+            super::parse_rdata("A", "192.0.2.10"),
+            Some(dns_protocol::RData::A([192, 0, 2, 10]))
+        );
+        assert_eq!(
+            super::parse_rdata("CNAME", "pi4.local"),
+            Some(dns_protocol::RData::CNAME("pi4.local".into()))
+        );
+        for bad in ["1.2.3", "1.2.3.4.5", "999.1.1.1", "not-an-ip", ""] {
+            assert!(super::parse_ip(bad).is_none(), "{bad:?}");
+            assert!(super::parse_rdata("A", bad).is_none(), "{bad:?}");
+        }
+        assert!(super::parse_rdata("A", "1.2.3").is_none());
+        assert_ne!(
+            super::parse_rdata("A", "1.2.3"),
+            Some(dns_protocol::RData::A([1, 2, 3, 0]))
+        );
+        assert_ne!(
+            super::parse_rdata("A", "not-an-ip"),
+            Some(dns_protocol::RData::A([0, 0, 0, 0]))
+        );
+    }
+
+    #[test]
+    fn local_record_dump_larger_than_2048_bytes_parses() {
+        let mut dump = alloc::string::String::new();
+        let mut index = 0usize;
+        while dump.len() <= 2048 {
+            dump.push_str(&alloc::format!(
+                "h{index:04}.example.test A 192.0.2.1 300\n"
+            ));
+            index += 1;
+        }
+        while dump.len() < 4096 {
+            let line = alloc::format!("h{index:04}.example.test A 192.0.2.1 300\n");
+            if dump.len() + line.len() > 4096 {
+                break;
+            }
+            dump.push_str(&line);
+            index += 1;
+        }
+        assert!(dump.len() > 2048, "len {}", dump.len());
+        assert!(dump.len() <= 4096, "len {}", dump.len());
+        let records = super::parse_record_lines(&dump);
+        assert_eq!(records.len(), index);
+        assert_eq!(records[0].name, "h0000.example.test");
+        assert_eq!(records[0].kind, "A");
+        assert_eq!(records[0].value, "192.0.2.1");
+        let last = records.last().unwrap();
+        assert_eq!(last.kind, "A");
+        assert_eq!(
+            super::parse_rdata(&last.kind, &last.value),
+            Some(dns_protocol::RData::A([192, 0, 2, 1]))
+        );
+        let src = include_str!("server.rs");
+        let live = src.split("#[cfg(test)]").next().unwrap();
+        assert!(live.contains("let mut buf = [0u8; 4096];"));
+        assert!(!live.contains("let mut buf = [0u8; 2048];"));
     }
 }

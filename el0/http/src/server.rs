@@ -5,7 +5,7 @@
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use http_server::{listen_port, parse_basic_auth, HttpMethod, HttpRequest, HttpResponse};
 
 #[path = "firmware.rs"]
@@ -25,7 +25,8 @@ static WAITING: [AtomicU32; HTTP_WORKERS] = [
     AtomicU32::new(0),
 ];
 /// Port passed to `TCP_LISTEN`. `/status` reports this active value.
-static ACTIVE_HTTP_PORT: AtomicU32 = AtomicU32::new(80);
+/// Zero means unset so the static lives in `.bss`; the getter reports 80.
+static ACTIVE_HTTP_PORT: AtomicU16 = AtomicU16::new(0);
 
 use crate::syscall::{
     sys, AUTH, BLOCK, BLOCK_ABSENT, BOARD, BOOT, CACHE_ENTRIES, CACHE_PLANT, CLOCK, CONFIG_ADD,
@@ -45,12 +46,15 @@ fn configured_http_port() -> u16 {
 }
 
 fn active_http_port() -> u16 {
-    listen_port(ACTIVE_HTTP_PORT.load(Ordering::Acquire) as u16)
+    match ACTIVE_HTTP_PORT.load(Ordering::Acquire) {
+        0 => 80,
+        port => listen_port(port),
+    }
 }
 
 pub fn run() -> ! {
     let port = configured_http_port();
-    ACTIVE_HTTP_PORT.store(u32::from(port), Ordering::Release);
+    ACTIVE_HTTP_PORT.store(port, Ordering::Release);
     let listen = sys(TCP_LISTEN, u64::from(port), 0, 0, 0, 0, 0);
     if listen < 0 {
         panic_rt::note_text(b"http listen failed");
@@ -3566,6 +3570,7 @@ mod tests {
         ACTIVE_HTTP_PORT.store(0, Ordering::Release);
         assert_eq!(active_http_port(), 80);
         ACTIVE_HTTP_PORT.store(80, Ordering::Release);
+        assert_eq!(active_http_port(), 80);
     }
 
     #[test]
