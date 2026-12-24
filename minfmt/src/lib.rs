@@ -7,6 +7,9 @@
 //! `crc32_ieee` is the reflected IEEE CRC-32 (init and xorout `0xffffffff`).
 //! Bytes inside `skip` are treated as zero so a checksum field can sit in
 //! the buffer it covers.
+//!
+//! `copy_seqlock` copies a published blob while the generation stays even
+//! and unchanged. `wait_txff` bounds the PL011 transmit-FIFO wait.
 
 #![no_std]
 
@@ -140,6 +143,64 @@ pub fn crc32_ieee(raw: &[u8], skip: Range<usize>) -> u32 {
     !crc
 }
 
+/// Copy a seqlock-published blob into `out`.
+///
+/// An odd `gen` means a write is in progress. After the copy, `gen` must be
+/// unchanged. Both retry paths share `limit`. Returns 0 when the budget is
+/// exhausted. The copied length is capped by `out.len()` and `cap`.
+pub fn copy_seqlock(
+    out: &mut [u8],
+    cap: usize,
+    limit: u32,
+    mut load_gen: impl FnMut() -> u32,
+    mut load_len: impl FnMut() -> usize,
+    mut copy_bytes: impl FnMut(&mut [u8], usize),
+) -> usize {
+    let mut spins = 0u32;
+    while spins < limit {
+        let gen = load_gen();
+        if gen & 1 != 0 {
+            spins += 1;
+            core::hint::spin_loop();
+            continue;
+        }
+        let mut n = load_len();
+        if n > out.len() {
+            n = out.len();
+        }
+        if n > cap {
+            n = cap;
+        }
+        copy_bytes(out, n);
+        if load_gen() == gen {
+            return n;
+        }
+        spins += 1;
+    }
+    0
+}
+
+/// PL011 flag-register TXFF bit. Set while the transmit FIFO is full.
+pub const PL011_TXFF: u32 = 1 << 5;
+
+/// Generous bound for one TXFF wait. Normal 115200 output drains a 16-byte
+/// FIFO in about 1.4 ms, so this still finishes if the FIFO is stuck full.
+pub const PL011_TXFF_SPINS: u32 = 1_000_000;
+
+/// Wait until `fifo_full` is false. Returns false when `limit` full samples
+/// were seen and the FIFO is still full.
+pub fn wait_txff(limit: u32, mut fifo_full: impl FnMut() -> bool) -> bool {
+    let mut spins = 0u32;
+    while fifo_full() {
+        if spins >= limit {
+            return false;
+        }
+        spins += 1;
+        core::hint::spin_loop();
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,5 +297,104 @@ mod tests {
         zeroed[4..8].fill(0);
         assert_eq!(hole, crc32_ieee(&zeroed, 0..0));
         assert_ne!(hole, crc32_ieee(&raw, 0..0));
+    }
+
+    #[test]
+    fn copy_seqlock_reads_a_stable_blob() {
+        let blob = *b"topn";
+        let mut out = [0u8; 8];
+        let n = copy_seqlock(
+            &mut out,
+            8,
+            8,
+            || 2,
+            || blob.len(),
+            |out, n| out[..n].copy_from_slice(&blob[..n]),
+        );
+        assert_eq!(n, 4);
+        assert_eq!(&out[..4], b"topn");
+    }
+
+    #[test]
+    fn copy_seqlock_retries_a_transient_mismatch() {
+        let blob = *b"ok";
+        let mut out = [0u8; 4];
+        let copies = core::cell::Cell::new(0u32);
+        let n = copy_seqlock(
+            &mut out,
+            4,
+            8,
+            || {
+                if copies.get() == 0 {
+                    2
+                } else {
+                    4
+                }
+            },
+            || blob.len(),
+            |out, n| {
+                copies.set(copies.get() + 1);
+                out[..n].copy_from_slice(&blob[..n]);
+            },
+        );
+        assert_eq!(n, 2);
+        assert_eq!(&out[..2], b"ok");
+        assert_eq!(copies.get(), 2);
+    }
+
+    #[test]
+    fn copy_seqlock_gives_up_when_generation_keeps_changing() {
+        let mut out = [0u8; 4];
+        let gen = core::cell::Cell::new(2u32);
+        let n = copy_seqlock(
+            &mut out,
+            4,
+            8,
+            || {
+                let current = gen.get();
+                gen.set(current.wrapping_add(2));
+                current
+            },
+            || 2,
+            |out, n| out[..n].copy_from_slice(&b"zz"[..n]),
+        );
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn copy_seqlock_gives_up_when_generation_stays_odd() {
+        let mut out = [0u8; 4];
+        let n = copy_seqlock(&mut out, 4, 8, || 1, || 2, |_, _| {});
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn wait_txff_returns_when_the_fifo_is_ready() {
+        let mut samples = 0u32;
+        assert!(wait_txff(8, || {
+            samples += 1;
+            false
+        }));
+        assert_eq!(samples, 1);
+    }
+
+    #[test]
+    fn wait_txff_retries_until_the_fifo_drains() {
+        let mut samples = 0u32;
+        assert!(wait_txff(8, || {
+            samples += 1;
+            samples < 4
+        }));
+        assert_eq!(samples, 4);
+    }
+
+    #[test]
+    fn wait_txff_stops_when_the_fifo_stays_full() {
+        let mut samples = 0u32;
+        assert!(!wait_txff(8, || {
+            samples += 1;
+            true
+        }));
+        assert_eq!(samples, 9);
     }
 }

@@ -14,6 +14,19 @@ pub use auth::*;
 pub use request::*;
 pub use response::*;
 
+/// Default HTTP listen port. Config and the settings page use the same value.
+pub const HTTP_PORT_DEFAULT: u16 = 80;
+
+/// Listen port from config. Port 0 is not a TCP listen port, so it falls
+/// back to [`HTTP_PORT_DEFAULT`].
+pub fn listen_port(configured: u16) -> u16 {
+    if configured == 0 {
+        HTTP_PORT_DEFAULT
+    } else {
+        configured
+    }
+}
+
 /// Status-page helpers. The page calls these after it parses `/json/status`.
 /// Upstream rows are a table. The whole document is indented into a `<pre>`.
 pub const STATUS_SCRIPT: &str = r#"
@@ -159,6 +172,20 @@ mod tests {
         assert_eq!(path, "/status");
         assert_eq!(query, "format=json");
         assert_eq!(split_target("/json/status"), ("/json/status", ""));
+    }
+
+    #[test]
+    fn listen_port_keeps_a_configured_port() {
+        assert_eq!(listen_port(80), 80);
+        assert_eq!(listen_port(8080), 8080);
+        assert_eq!(listen_port(1), 1);
+        assert_eq!(listen_port(65535), 65535);
+    }
+
+    #[test]
+    fn listen_port_falls_back_from_zero() {
+        assert_eq!(listen_port(0), HTTP_PORT_DEFAULT);
+        assert_eq!(HTTP_PORT_DEFAULT, 80);
     }
 
     #[test]

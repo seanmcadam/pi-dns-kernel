@@ -6,7 +6,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
-use http_server::{parse_basic_auth, HttpMethod, HttpRequest, HttpResponse};
+use http_server::{listen_port, parse_basic_auth, HttpMethod, HttpRequest, HttpResponse};
 
 #[path = "firmware.rs"]
 mod firmware;
@@ -24,6 +24,8 @@ static WAITING: [AtomicU32; HTTP_WORKERS] = [
     AtomicU32::new(0),
     AtomicU32::new(0),
 ];
+/// Port passed to `TCP_LISTEN`. `/status` reports this active value.
+static ACTIVE_HTTP_PORT: AtomicU32 = AtomicU32::new(80);
 
 use crate::syscall::{
     sys, AUTH, BLOCK, BLOCK_ABSENT, BOARD, BOOT, CACHE_ENTRIES, CACHE_PLANT, CLOCK, CONFIG_ADD,
@@ -38,8 +40,18 @@ use crate::syscall::{DEBUG_CRASH, DEBUG_SPIN, FAULT_GUARD, FAULT_TEXT};
 #[cfg(first_boot_setup)]
 use crate::syscall::SETUP;
 
+fn configured_http_port() -> u16 {
+    listen_port(http_info().0)
+}
+
+fn active_http_port() -> u16 {
+    listen_port(ACTIVE_HTTP_PORT.load(Ordering::Acquire) as u16)
+}
+
 pub fn run() -> ! {
-    let listen = sys(TCP_LISTEN, 80, 0, 0, 0, 0, 0);
+    let port = configured_http_port();
+    ACTIVE_HTTP_PORT.store(u32::from(port), Ordering::Release);
+    let listen = sys(TCP_LISTEN, u64::from(port), 0, 0, 0, 0, 0);
     if listen < 0 {
         panic_rt::note_text(b"http listen failed");
         exit(1);
@@ -2404,10 +2416,11 @@ fn status_document() -> String {
         vclog_status,
     ) = hdmi_status();
     format!(
-        r#"{{"status":"running","uptime":{},"ticks":{},"tick_hz":{},"dns_port":53,"http_port":80,"cache_entries":{},"upstreams":{},"nic_irqs":{},"blk_irqs":{},"rx_packets":{},"tx_packets":{},"net_busy_ms":{},"net_idle_ms":{},"arp_requests_tx":{},"arp_replies_rx":{},"arp_cache_hits":{},"arp_cache_misses":{},"dns_inflight":{},"upstream_timeouts":{},"rx_drops":{},"rx_overruns":{},"rx_queued":{},"forward_full":{},"reply_drops":{},"poll_count":{},"poll_us":{},"poll_max_us":{},"irq_rearms":{},"tx_full":{},"tx_slow":{},"hdmi_state":"{}","hdmi_mode":"{}","hdmi_recoveries":{},"hdmi_diag":"{}","hdmi_last_shut":"{}","hdmi_regs":"{}","hdmi_port":"{}","vclog":"{}","vclog_bytes":{},"vclog_status":"{}",{},{},{},{},{},{},{},{},{}}}"#,
+        r#"{{"status":"running","uptime":{},"ticks":{},"tick_hz":{},"dns_port":53,"http_port":{},"cache_entries":{},"upstreams":{},"nic_irqs":{},"blk_irqs":{},"rx_packets":{},"tx_packets":{},"net_busy_ms":{},"net_idle_ms":{},"arp_requests_tx":{},"arp_replies_rx":{},"arp_cache_hits":{},"arp_cache_misses":{},"dns_inflight":{},"upstream_timeouts":{},"rx_drops":{},"rx_overruns":{},"rx_queued":{},"forward_full":{},"reply_drops":{},"poll_count":{},"poll_us":{},"poll_max_us":{},"irq_rearms":{},"tx_full":{},"tx_slow":{},"hdmi_state":"{}","hdmi_mode":"{}","hdmi_recoveries":{},"hdmi_diag":"{}","hdmi_last_shut":"{}","hdmi_regs":"{}","hdmi_port":"{}","vclog":"{}","vclog_bytes":{},"vclog_status":"{}",{},{},{},{},{},{},{},{},{}}}"#,
         sys(UPTIME_SECS, 0, 0, 0, 0, 0, 0),
         sys(2, 0, 0, 0, 0, 0, 0),
         sys(TICK_HZ, 0, 0, 0, 0, 0, 0),
+        active_http_port(),
         sys(CACHE_ENTRIES, 0, 0, 0, 0, 0, 0),
         upstream_status(),
         nic_irqs,
@@ -3233,10 +3246,12 @@ fn http_info() -> (u16, String) {
         return (80, String::from("admin"));
     };
     let mut parts = text.split_whitespace();
-    let port = parts
-        .next()
-        .and_then(|text| text.parse().ok())
-        .unwrap_or(80);
+    let port = listen_port(
+        parts
+            .next()
+            .and_then(|text| text.parse().ok())
+            .unwrap_or(80),
+    );
     let user = parts.next().unwrap_or("admin").into();
     (port, user)
 }
@@ -3539,6 +3554,18 @@ mod tests {
         assert!(json.contains(r#""block_stage":"""#));
         assert!(json.contains(r#""block_percent":0"#));
         assert!(!json.contains("preparing to sort"));
+    }
+
+    #[test]
+    fn listen_uses_the_configured_http_port() {
+        assert_eq!(listen_port(80), 80);
+        assert_eq!(listen_port(8080), 8080);
+        assert_eq!(listen_port(0), 80);
+        ACTIVE_HTTP_PORT.store(8080, Ordering::Release);
+        assert_eq!(active_http_port(), 8080);
+        ACTIVE_HTTP_PORT.store(0, Ordering::Release);
+        assert_eq!(active_http_port(), 80);
+        ACTIVE_HTTP_PORT.store(80, Ordering::Release);
     }
 
     #[test]
