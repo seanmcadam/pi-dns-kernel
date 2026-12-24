@@ -29,6 +29,22 @@ pub const NTP: usize = 8;
 /// How many supervisor slots there are.
 pub const SLOTS: usize = 9;
 
+/// Live-flag for `slot`. `live` is in slot order: DNS, HTTP, spin, log,
+/// telnet, VNC, HDMI, block, NTP. An unknown slot is not live.
+/// `BLOCK` reads `live[BLOCK]`, including when `live[HTTP]` is false.
+pub fn slot_is_live(slot: usize, live: [bool; SLOTS]) -> bool {
+    match slot {
+        DNS | HTTP | SPIN | LOG | TELNET | VNC | HDMI | BLOCK | NTP => live[slot],
+        _ => false,
+    }
+}
+
+/// `resume` enters a slot only when that slot's live flag is set and its
+/// main thread is not blocked on a socket.
+pub fn resume_ready(slot: usize, live: [bool; SLOTS], blocked: bool) -> bool {
+    !blocked && slot_is_live(slot, live)
+}
+
 /// Wrong task for a call that already refused with `-4`
 /// (`ntp` op 1, `http_hold`, `log_publish`, `random`).
 pub const DENIED: i64 = -4;
@@ -502,5 +518,69 @@ mod tests {
         for name in refused {
             assert!(!file_write_name(name), "{name}");
         }
+    }
+
+    fn flags_only(slot: usize) -> [bool; SLOTS] {
+        let mut live = [false; SLOTS];
+        live[slot] = true;
+        live
+    }
+
+    #[test]
+    fn each_slot_reads_its_own_live_flag() {
+        for slot in 0..SLOTS {
+            let live = flags_only(slot);
+            assert!(slot_is_live(slot, live), "slot {slot} live");
+            assert!(resume_ready(slot, live, false), "slot {slot} ready");
+            assert!(!resume_ready(slot, live, true), "slot {slot} blocked");
+            for other in 0..SLOTS {
+                if other != slot {
+                    assert!(
+                        !slot_is_live(other, live),
+                        "slot {other} stayed live from {slot}"
+                    );
+                    assert!(!resume_ready(other, live, false), "slot {other} resumed");
+                }
+            }
+        }
+        let dead = [false; SLOTS];
+        for slot in 0..SLOTS {
+            assert!(!slot_is_live(slot, dead), "dead slot {slot}");
+            assert!(!resume_ready(slot, dead, false), "dead slot {slot} resumed");
+        }
+        assert!(!slot_is_live(SLOTS, [true; SLOTS]));
+        assert!(!resume_ready(usize::MAX, [true; SLOTS], false));
+    }
+
+    #[test]
+    fn block_slot_ignores_http_live() {
+        let mut live = [false; SLOTS];
+        live[HTTP] = true;
+        assert!(slot_is_live(HTTP, live));
+        assert!(!slot_is_live(BLOCK, live));
+        assert!(!resume_ready(BLOCK, live, false));
+
+        live[HTTP] = false;
+        live[BLOCK] = true;
+        assert!(slot_is_live(BLOCK, live));
+        assert!(resume_ready(BLOCK, live, false));
+        assert!(!slot_is_live(HTTP, live));
+        assert!(!resume_ready(HTTP, live, false));
+        assert!(!resume_ready(BLOCK, live, true));
+    }
+
+    #[test]
+    fn kernel_resume_selects_the_live_flag_by_slot() {
+        let src = include_str!("../../kernel/src/task.rs");
+        let live = src.split("#[cfg(test)]").next().unwrap();
+        assert!(live.contains("fn resume(slot: usize, task: *mut Task)"));
+        assert!(!live.contains("fn resume(slot: usize, task: *mut Task, dns: bool)"));
+        assert!(live.contains("blocklist::gate::slot_is_live"));
+        assert!(live.contains("resume(DNS_SLOT, addr_of_mut!(TASK))"));
+        assert!(live.contains("resume(HTTP_SLOT, addr_of_mut!(HTTP_TASK))"));
+        assert!(live.contains("resume(BLOCK_SLOT, addr_of_mut!(BLOCK_TASK))"));
+        assert!(!live.contains("resume(BLOCK_SLOT, addr_of_mut!(BLOCK_TASK), false)"));
+        assert!(!live.contains("resume(HTTP_SLOT, addr_of_mut!(HTTP_TASK), false)"));
+        assert!(live.contains("BLOCK_LIVE"));
     }
 }
