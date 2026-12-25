@@ -177,6 +177,8 @@ fn identify() -> Result<Card, &'static str> {
     let mut high_capacity = false;
     for _ in 0..200 {
         command(55, 0, RESP_48, false, false)?;
+        // ACMD41 is R3: no CRC and no command index. CRC checking on
+        // that response is a false error.
         ocr = command(41, 0x50ff_8000, RESP_48, false, false)?;
         if ocr & (1 << 31) != 0 {
             high_capacity = ocr & (1 << 30) != 0;
@@ -456,18 +458,7 @@ fn command(
         }
     }
     write16(XFER, mode);
-    let mut cmd = ((index as u16) & 0x3f) << 8;
-    cmd |= resp & 3;
-    if resp != RESP_NONE {
-        cmd |= 1 << 3;
-        if resp != RESP_136 {
-            cmd |= 1 << 4;
-        }
-    }
-    if data {
-        cmd |= 1 << 5;
-    }
-    write16(COMMAND, cmd);
+    write16(COMMAND, crate::sdhci_cmd::command_word(index, resp, data));
     let done = wait_interrupt(INT_CMD_DONE)?;
     if done & INT_ERR != 0 || done & INT_CMD_TIMEOUT != 0 {
         return Err("sdhci command error");

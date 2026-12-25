@@ -778,20 +778,10 @@ fn sd_command(
         }
     }
     write16(XFER, mode);
-    let mut cmd = ((index as u16) & 0x3f) << 8;
-    cmd |= (resp as u16) & 3;
-    // R3 (ACMD41, command 41) has no CRC and no index. R2 has CRC but
-    // no index. Every other response has both.
-    if resp != RESP_NONE && index != 41 {
-        cmd |= 1 << 3;
-        if resp != RESP_136 {
-            cmd |= 1 << 4;
-        }
-    }
-    if data {
-        cmd |= 1 << 5;
-    }
-    write16(COMMAND, cmd);
+    write16(
+        COMMAND,
+        crate::sdhci_cmd::command_word(index, resp as u16, data),
+    );
     let done = wait_interrupt(INT_CMD_DONE, budget_ms)?;
     if done & INT_ERR != 0 || done & INT_CMD_TIMEOUT != 0 {
         return Err(cmd_error(done));

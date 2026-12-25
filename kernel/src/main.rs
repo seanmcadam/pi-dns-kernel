@@ -51,6 +51,8 @@ mod percpu;
 mod power;
 mod probe_slot;
 mod rng;
+#[cfg(any(feature = "board-pi4", feature = "board-pi5"))]
+mod sdhci_cmd;
 mod smp;
 mod spin;
 mod supervisor;
