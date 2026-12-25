@@ -49,6 +49,10 @@ mod probe_slot;
 #[path = "../../kernel/src/clock_seq.rs"]
 mod clock_seq;
 
+#[cfg(test)]
+#[path = "../../kernel/src/sdhci_cmd.rs"]
+mod sdhci_cmd;
+
 #[path = "../../kernel/src/hdmi_decision.rs"]
 mod hdmi_decision;
 
