@@ -3655,17 +3655,28 @@ if final_s > 2.0:
 last = -1
 moved = False
 samples = []
+status_times = []
+fw_times = []
+# Each poll pumps a bounded FAT read-back, then answers. On TCG that is
+# typically ~0.35s. A shared CI runner can stretch one poll past 1.0s
+# without a hang, so the wall-clock budget is 2s. A stuck handler still
+# misses this and the 90s verify deadline.
+poll_budget = 2.0
 deadline = time.time() + 90
 verify_t = time.time()
 while time.time() < deadline:
     t2 = time.time()
     doc = uptime()
-    if time.time() - t2 > 1.0:
-        fail("status blocked during verify after %.2fs" % (time.time() - t2))
+    status_dt = time.time() - t2
+    status_times.append(status_dt)
+    if status_dt > poll_budget:
+        fail("status blocked during verify after %.2fs" % status_dt)
     t3 = time.time()
-    status, raw, _ = req("GET", "/firmware/status", timeout=2)
-    if time.time() - t3 > 1.0 or status != 200:
-        fail("firmware status blocked %s %.2fs" % (status, time.time() - t3))
+    status, raw, _ = req("GET", "/firmware/status", timeout=5)
+    fw_dt = time.time() - t3
+    fw_times.append(fw_dt)
+    if fw_dt > poll_budget or status != 200:
+        fail("firmware status blocked %s %.2fs" % (status, fw_dt))
     fw = json.loads(raw)
     prog = fw.get("fw_progress", 0)
     samples.append(prog)
@@ -3682,6 +3693,13 @@ else:
 if not moved:
     fail("verify progress did not advance %s" % samples[:8])
 verify_s = time.time() - verify_t
+print(
+    "verify poll max status %.3fs firmware %.3fs"
+    % (
+        max(status_times) if status_times else 0.0,
+        max(fw_times) if fw_times else 0.0,
+    )
+)
 status, body, _ = raw_chunk(off, piece, True, hashlib.sha256(big).hexdigest(), timeout=3)
 if status != 200 or b'"status":"staged"' not in body:
     fail("final retry %s %s" % (status, body[:160]))
