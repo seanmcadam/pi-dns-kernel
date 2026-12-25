@@ -2,10 +2,14 @@
 //!
 //! The sequence is odd while a writer holds the pair and even when the two
 //! fields are stable. Readers loop while the sequence is odd or if it
-//! changed across the two field loads. Acquire/Release ordering keeps a
-//! reader from observing a torn NTP step.
+//! changed across the two field loads.
+//!
+//! AArch64 `stlr` / `ldar` only order one side of the access, so the writer
+//! claims an odd sequence with a CAS and then a Release fence before the
+//! data stores, and the reader takes an Acquire fence after the data loads
+//! before it re-reads the sequence.
 
-use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use core::sync::atomic::{fence, AtomicI64, AtomicU64, Ordering};
 
 pub struct ClockSeq {
     seq: AtomicU64,
@@ -23,11 +27,31 @@ impl ClockSeq {
     }
 
     pub fn write(&self, unix_ms: i64, timer_at: u64) {
-        let seq = self.seq.load(Ordering::Relaxed);
-        self.seq.store(seq.wrapping_add(1), Ordering::Release);
+        let seq = loop {
+            let seq = self.seq.load(Ordering::Relaxed);
+            if seq & 1 != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            if self
+                .seq
+                .compare_exchange(
+                    seq,
+                    seq.wrapping_add(1),
+                    Ordering::Acquire,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                break seq;
+            }
+        };
+        // Keep the data stores after the odd sequence is visible.
+        fence(Ordering::Release);
         self.unix_ms.store(unix_ms, Ordering::Relaxed);
         self.timer_at.store(timer_at, Ordering::Relaxed);
-        self.seq.store(seq.wrapping_add(2), Ordering::Release);
+        fence(Ordering::Release);
+        self.seq.store(seq.wrapping_add(2), Ordering::Relaxed);
     }
 
     pub fn read(&self) -> (i64, u64) {
@@ -39,7 +63,9 @@ impl ClockSeq {
             }
             let unix_ms = self.unix_ms.load(Ordering::Relaxed);
             let timer_at = self.timer_at.load(Ordering::Relaxed);
-            let end = self.seq.load(Ordering::Acquire);
+            // Keep the data loads before the second sequence sample.
+            fence(Ordering::Acquire);
+            let end = self.seq.load(Ordering::Relaxed);
             if start == end {
                 return (unix_ms, timer_at);
             }
