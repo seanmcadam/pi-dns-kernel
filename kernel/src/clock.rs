@@ -5,15 +5,14 @@
 //! the work until then. Between syncs the generic timer advances the same
 //! instant. Nothing here waits or takes the network lock.
 
-use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
 
 use ntp::Civil;
 
 pub const STATUS_LEN: usize = 100;
 
 static SYNCED: AtomicBool = AtomicBool::new(false);
-static UNIX_MS: AtomicI64 = AtomicI64::new(0);
-static TIMER_AT: AtomicU64 = AtomicU64::new(0);
+static PAIR: crate::clock_seq::ClockSeq = crate::clock_seq::ClockSeq::new();
 static OFFSET_MS: AtomicI64 = AtomicI64::new(0);
 static LAST_UNIX: AtomicI64 = AtomicI64::new(0);
 static STRATUM: AtomicU8 = AtomicU8::new(0);
@@ -33,8 +32,7 @@ pub fn unix_ms() -> Option<i64> {
     if !synced() {
         return None;
     }
-    let base = UNIX_MS.load(Ordering::Acquire);
-    let at = TIMER_AT.load(Ordering::Acquire);
+    let (base, at) = PAIR.read();
     let now = crate::timer::millis();
     Some(base.saturating_add(now.saturating_sub(at) as i64))
 }
@@ -55,8 +53,7 @@ pub fn sync(unix_ms: i64, offset_ms: i64, stratum: u8, server: &[u8], timer_ms: 
     name[..n].copy_from_slice(&server[..n]);
     drop(name);
     SERVER_LEN.store(n as u8, Ordering::Relaxed);
-    UNIX_MS.store(unix_ms, Ordering::Release);
-    TIMER_AT.store(timer_ms, Ordering::Release);
+    PAIR.write(unix_ms, timer_ms);
     OFFSET_MS.store(offset_ms, Ordering::Relaxed);
     LAST_UNIX.store(unix_ms.div_euclid(1000), Ordering::Relaxed);
     STRATUM.store(stratum, Ordering::Relaxed);

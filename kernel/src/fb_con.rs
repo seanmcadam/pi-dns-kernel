@@ -3490,6 +3490,10 @@ fn tag1(msg: &mut [u32], n: usize, tag: u32, value: u32) -> usize {
 }
 
 fn exchange(msg: &mut [u32], bus_alias: bool) -> bool {
+    crate::board::with_mbox_lock(|| exchange_locked(msg, bus_alias))
+}
+
+fn exchange_locked(msg: &mut [u32], bus_alias: bool) -> bool {
     MBOX_FAIL.store(0, Ordering::Relaxed);
     if msg.is_empty() || msg.len() > 48 {
         MBOX_FAIL.store(MBOX_TIMEOUT, Ordering::Relaxed);

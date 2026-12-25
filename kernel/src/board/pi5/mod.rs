@@ -24,7 +24,7 @@ mod hdmi_task {
     use core::ptr::{addr_of, addr_of_mut};
     include!("../hdmi_task.rs");
 }
-mod mbox {
+pub(crate) mod mbox {
     include!("../mailbox.rs");
 }
 mod nic;

@@ -128,17 +128,61 @@ fn iss_summary(ec: u64, iss: u64) {
     put("\r\n");
 }
 
-/// `exception.s` reads this. A non-zero value is the ELR to resume at after
-/// one synchronous external abort, so a missing MMIO device can be probed.
+/// `exception.s` reads this array. Index is `MPIDR_EL1` Aff0. A non-zero
+/// value is the ELR to resume at after one synchronous external abort on
+/// that core, so a missing MMIO device can be probed. Stride is 8 bytes.
 #[no_mangle]
-static mut PROBE_RECOVER: u64 = 0;
+static mut PROBE_RECOVER: [u64; crate::probe_slot::NCPU] = [0; crate::probe_slot::NCPU];
+
+const _: () = assert!(crate::probe_slot::NCPU == crate::percpu::NCPU);
+const _: () = assert!(core::mem::size_of::<u64>() == 8);
+
+fn mask_irq() -> u64 {
+    let daif: u64;
+    unsafe {
+        core::arch::asm!(
+            "mrs {daif}, daif",
+            "msr daifset, #2",
+            daif = out(reg) daif,
+            options(nomem, nostack)
+        );
+    }
+    daif
+}
+
+fn restore_daif(daif: u64) {
+    unsafe {
+        core::arch::asm!(
+            "msr daif, {daif}",
+            daif = in(reg) daif,
+            options(nomem, nostack)
+        );
+    }
+}
+
+fn probe_slot() -> *mut u64 {
+    let mpidr: u64;
+    unsafe {
+        core::arch::asm!(
+            "mrs {mpidr}, mpidr_el1",
+            mpidr = out(reg) mpidr,
+            options(nomem, nostack)
+        );
+    }
+    let cpu = crate::probe_slot::cpu_slot(mpidr).unwrap_or(0);
+    unsafe { core::ptr::addr_of_mut!(PROBE_RECOVER[cpu]) }
+}
 
 /// Read one word. An external abort returns `None` instead of halting.
 ///
-/// Only the caller that stored `PROBE_RECOVER` is resumed. A fault on
-/// another core during that window would resume there too, so this is for
-/// the boot probe, before other cores run device code.
+/// The recover PC lives in this core's slot. IRQs stay masked from the
+/// CPU-id read through the probe so a timer cannot preempt the window,
+/// migrate the thread, or let another thread on this core overwrite the
+/// slot. The recover path returns into this function, which then restores
+/// DAIF.
 pub fn read_u32_catching(addr: *const u32) -> Option<u32> {
+    let daif = mask_irq();
+    let slot = probe_slot();
     let value: u32;
     let failed: u64;
     let recover: u64;
@@ -155,7 +199,7 @@ pub fn read_u32_catching(addr: *const u32) -> Option<u32> {
             "mov {value:w}, wzr",
             "2:",
             addr = in(reg) addr,
-            slot = in(reg) core::ptr::addr_of_mut!(PROBE_RECOVER),
+            slot = in(reg) slot,
             recover = out(reg) recover,
             value = out(reg) value,
             failed = out(reg) failed,
@@ -164,6 +208,7 @@ pub fn read_u32_catching(addr: *const u32) -> Option<u32> {
             options(nostack),
         );
     }
+    restore_daif(daif);
     let _ = recover;
     if failed == 0 {
         Some(value)
@@ -174,9 +219,10 @@ pub fn read_u32_catching(addr: *const u32) -> Option<u32> {
 
 /// Store one word. An external abort returns `false` instead of halting.
 ///
-/// Same window as [`read_u32_catching`]: the boot core, before other cores
-/// run device code.
+/// Same per-core slot and IRQ mask as [`read_u32_catching`].
 pub fn write_u32_catching(addr: *mut u32, value: u32) -> bool {
+    let daif = mask_irq();
+    let slot = probe_slot();
     let failed: u64;
     let recover: u64;
     let value = u64::from(value);
@@ -193,7 +239,7 @@ pub fn write_u32_catching(addr: *mut u32, value: u32) -> bool {
             "2:",
             addr = in(reg) addr,
             value = in(reg) value,
-            slot = in(reg) core::ptr::addr_of_mut!(PROBE_RECOVER),
+            slot = in(reg) slot,
             recover = out(reg) recover,
             failed = out(reg) failed,
             out("x16") _,
@@ -201,6 +247,7 @@ pub fn write_u32_catching(addr: *mut u32, value: u32) -> bool {
             options(nostack),
         );
     }
+    restore_daif(daif);
     let _ = recover;
     failed == 0
 }

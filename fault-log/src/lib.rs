@@ -41,6 +41,14 @@ mod futex_link;
 #[path = "../../kernel/src/pool_sched.rs"]
 mod pool_sched;
 
+#[cfg(test)]
+#[path = "../../kernel/src/probe_slot.rs"]
+mod probe_slot;
+
+#[cfg(test)]
+#[path = "../../kernel/src/clock_seq.rs"]
+mod clock_seq;
+
 #[path = "../../kernel/src/hdmi_decision.rs"]
 mod hdmi_decision;
 
