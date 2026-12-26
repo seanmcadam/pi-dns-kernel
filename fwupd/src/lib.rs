@@ -7,6 +7,7 @@
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
+pub mod sd_xfer;
 pub mod sdhs;
 
 const K: [u32; 64] = [

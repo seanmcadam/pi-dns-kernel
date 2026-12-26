@@ -51,14 +51,16 @@ pub fn enable() {
 /// Mask IRQ (DAIF.I). WFI still wakes when an interrupt is pending.
 pub fn mask() {
     unsafe {
-        core::arch::asm!("msr daifset, #2", options(nomem, nostack));
+        core::arch::asm!("msr daifset, #2", options(nostack));
     }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
 pub fn unmask() {
     unsafe {
-        core::arch::asm!("msr daifclr, #2", options(nomem, nostack));
+        core::arch::asm!("msr daifclr, #2", options(nostack));
     }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
 /// Run `body` with IRQs unmasked, then restore the previous DAIF.
@@ -75,15 +77,20 @@ pub fn with_irqs<R>(body: impl FnOnce() -> R) -> R {
             "mrs {daif}, daif",
             "msr daifclr, #2",
             daif = out(reg) daif,
-            options(nomem, nostack),
+            options(nostack),
         );
     }
+    // DAIF is not memory, but the wait that follows is MMIO. `nomem`
+    // let LTO sink the unmask past that poll, so a syscall kept DAIF.I
+    // set and the hang check reported `irqs=off`.
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     let result = body();
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     unsafe {
         core::arch::asm!(
             "msr daif, {daif}",
             daif = in(reg) daif,
-            options(nomem, nostack),
+            options(nostack),
         );
     }
     result

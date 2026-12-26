@@ -38,6 +38,10 @@ pub fn set_speed_cap(cap: u32) {
     genet::set_speed_cap(cap);
 }
 
+pub(crate) fn emmc_wait_pc() -> u64 {
+    emmc::wait_pc()
+}
+
 const DEVICE_RANGES: &[(u64, u64)] = &[
     // Low-peripheral window. Mailbox, UART, GENET, EMMC, HDMI, HVS.
     (0xFC00_0000, 0x1_0000_0000),
