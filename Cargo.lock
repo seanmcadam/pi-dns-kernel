@@ -112,6 +112,7 @@ name = "fwupd"
 version = "0.1.0"
 dependencies = [
  "embedded-sdmmc",
+ "minfmt",
 ]
 
 [[package]]
