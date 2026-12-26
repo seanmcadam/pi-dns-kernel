@@ -146,7 +146,7 @@ struct Tables {
     user_l1: [Table; USER_SLOTS],
 }
 
-pub const USER_SLOTS: usize = 9;
+pub const USER_SLOTS: usize = 10;
 
 /// Level-2 tables for physical addresses at 4 GiB and above. The BCM2712
 /// device window needs two of these (gigabytes 0x40 and 0x41). Pi 4 uses

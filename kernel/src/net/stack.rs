@@ -1,12 +1,19 @@
 use super::EthernetDevice;
+use alloc::vec;
 use alloc::vec::Vec;
-use smoltcp::iface::{Config, Interface, SocketSet};
+use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
+use smoltcp::socket::icmp;
 use smoltcp::time::Instant;
-use smoltcp::wire::{EthernetAddress, IpCidr, Ipv4Address};
+use smoltcp::wire::{EthernetAddress, Icmpv4Packet, Icmpv4Repr, IpAddress, IpCidr, Ipv4Address};
+
+/// ICMP identifier bound on the watchdog echo socket.
+pub const ICMP_IDENT: u16 = config::watchdog::IDENT;
+const ICMP_ECHO_DATA: &[u8] = b"piwd";
 
 pub struct NetworkStack {
     iface: Interface,
     sockets: SocketSet<'static>,
+    icmp: Option<SocketHandle>,
 }
 
 impl NetworkStack {
@@ -25,7 +32,24 @@ impl NetworkStack {
 
         let sockets = SocketSet::new(Vec::new());
 
-        Self { iface, sockets }
+        Self {
+            iface,
+            sockets,
+            icmp: None,
+        }
+    }
+
+    fn icmp_handle(&mut self) -> SocketHandle {
+        if let Some(handle) = self.icmp {
+            return handle;
+        }
+        let rx = icmp::PacketBuffer::new(vec![icmp::PacketMetadata::EMPTY; 4], vec![0; 256]);
+        let tx = icmp::PacketBuffer::new(vec![icmp::PacketMetadata::EMPTY; 4], vec![0; 256]);
+        let mut socket = icmp::Socket::new(rx, tx);
+        let _ = socket.bind(icmp::Endpoint::Ident(ICMP_IDENT));
+        let handle = self.sockets.add(socket);
+        self.icmp = Some(handle);
+        handle
     }
 
     pub fn configure_static(&mut self, ip: [u8; 4], netmask: [u8; 4], gateway: [u8; 4]) {
@@ -84,6 +108,66 @@ impl NetworkStack {
         let cx = self.iface.context();
         let socket = self.sockets.get_mut::<tcp::Socket>(handle);
         socket.connect(cx, remote, local_ep).map_err(|_| ())
+    }
+
+    /// Queue one ICMPv4 echo request to `ip`. The identifier is the bound
+    /// watchdog ident. `seq` is the echo sequence.
+    pub fn icmp_send(&mut self, ip: [u8; 4], seq: u16) -> Result<(), ()> {
+        let repr = Icmpv4Repr::EchoRequest {
+            ident: ICMP_IDENT,
+            seq_no: seq,
+            data: ICMP_ECHO_DATA,
+        };
+        let mut payload = [0u8; 32];
+        let len = repr.buffer_len();
+        if len > payload.len() {
+            return Err(());
+        }
+        let mut packet = Icmpv4Packet::new_unchecked(&mut payload[..len]);
+        repr.emit(&mut packet, &smoltcp::phy::ChecksumCapabilities::default());
+        let handle = self.icmp_handle();
+        let socket = self.sockets.get_mut::<icmp::Socket>(handle);
+        if !socket.can_send() {
+            return Err(());
+        }
+        socket
+            .send_slice(
+                &payload[..len],
+                IpAddress::Ipv4(Ipv4Address::from_bytes(&ip)),
+            )
+            .map_err(|_| ())
+    }
+
+    /// Take one ICMP packet. `Ok(Some((src, seq)))` is an echo reply for
+    /// the watchdog ident. `Ok(None)` is a packet that did not match.
+    /// `Err(())` means the receive buffer is empty.
+    pub fn icmp_recv(&mut self) -> Result<Option<([u8; 4], u16)>, ()> {
+        let Some(handle) = self.icmp else {
+            return Err(());
+        };
+        let socket = self.sockets.get_mut::<icmp::Socket>(handle);
+        if !socket.can_recv() {
+            return Err(());
+        }
+        match socket.recv() {
+            Ok((data, IpAddress::Ipv4(src))) => {
+                let Ok(packet) = Icmpv4Packet::new_checked(data) else {
+                    return Ok(None);
+                };
+                let Ok(repr) =
+                    Icmpv4Repr::parse(&packet, &smoltcp::phy::ChecksumCapabilities::default())
+                else {
+                    return Ok(None);
+                };
+                match repr {
+                    Icmpv4Repr::EchoReply { ident, seq_no, .. } if ident == ICMP_IDENT => {
+                        Ok(Some((src.0, seq_no)))
+                    }
+                    _ => Ok(None),
+                }
+            }
+            Err(_) => Err(()),
+        }
     }
 }
 

@@ -34,7 +34,7 @@ use crate::syscall::{
     DEBUG_STATUS, DISPLAY_IO, DISPLAY_SET, EAGAIN, EXIT, HDMI_CONSOLE, HEAP, HTTP_HOLD, HTTP_INFO,
     LOG_FILE, LOG_FILL, LOG_RECENT, LOG_RELOAD, NET_ARM, NET_COUNTERS, NET_EXTRA, PANEL, POWER,
     SD_STATUS, TCP_ACCEPT, TCP_LISTEN, TCP_RECV, TCP_SEND, TICK_HZ, TIME_MS, UPSTREAM_HEALTH,
-    UPTIME_SECS, VCLOG_READ, VNC_CTRL, YIELD,
+    UPTIME_SECS, VCLOG_READ, VNC_CTRL, WATCHDOG, YIELD,
 };
 #[cfg(lab_halt)]
 use crate::syscall::{DEBUG_CRASH, DEBUG_SPIN, FAULT_GUARD, FAULT_TEXT};
@@ -2083,6 +2083,7 @@ a{{color:#0645ad}}
 <dt>Uptime</dt><dd id="uptime">…</dd>
 <dt>UTC</dt><dd id="utc">…</dd>
 <dt>NTP</dt><dd id="ntp">…</dd>
+<dt>Watchdog</dt><dd id="watchdog">…</dd>
 <dt>Heap</dt><dd id="heap">…</dd>
 <dt>Blocker</dt><dd id="block">…</dd>
 <dt>Board</dt><dd id="board">…</dd>
@@ -2139,6 +2140,7 @@ function fill(d) {{
   text("uptime", d.uptime + " s");
   text("utc", d.time_synced ? d.utc : "not synced");
   text("ntp", (d.ntp_server || "") + " stratum " + d.stratum + " offset " + d.offset_ms + " last " + (d.last_sync || ""));
+  text("watchdog", d.watchdog_enabled ? ((d.watchdog_ok ? "ok " : "wait ") + (d.watchdog_target || "") + " last " + d.watchdog_last_reply_ms) : "disabled");
   text("heap", d.heap_used + " / " + d.heap_peak + " / " + d.heap_size);
   var state = d.block_state || "down";
   if (state === "loading" && d.block_stage) {{
@@ -2379,6 +2381,36 @@ fn time_fields() -> String {
     )
 }
 
+fn watchdog_fields() -> String {
+    let mut buf = [0u8; 16];
+    let n = sys(
+        WATCHDOG,
+        5,
+        buf.as_mut_ptr() as u64,
+        buf.len() as u64,
+        0,
+        0,
+        0,
+    );
+    if n != 16 {
+        return String::from(
+            r#""watchdog_enabled":0,"watchdog_target":"","watchdog_ok":0,"watchdog_last_reply_ms":0"#,
+        );
+    }
+    let enabled = u64::from(buf[0]);
+    let ok = u64::from(buf[1]);
+    let last = u64::from_le_bytes(buf[4..12].try_into().unwrap_or([0; 8]));
+    let target = if buf[12] == 0 && buf[13] == 0 && buf[14] == 0 && buf[15] == 0 {
+        String::new()
+    } else {
+        format!("{}.{}.{}.{}", buf[12], buf[13], buf[14], buf[15])
+    };
+    format!(
+        r#""watchdog_enabled":{},"watchdog_target":"{}","watchdog_ok":{},"watchdog_last_reply_ms":{}"#,
+        enabled, target, ok, last
+    )
+}
+
 fn status_json() -> HttpResponse {
     let json = status_document();
     let mut response = HttpResponse::ok(&json);
@@ -2420,7 +2452,7 @@ fn status_document() -> String {
         vclog_status,
     ) = hdmi_status();
     format!(
-        r#"{{"status":"running","uptime":{},"ticks":{},"tick_hz":{},"dns_port":53,"http_port":{},"cache_entries":{},"upstreams":{},"nic_irqs":{},"blk_irqs":{},"rx_packets":{},"tx_packets":{},"net_busy_ms":{},"net_idle_ms":{},"arp_requests_tx":{},"arp_replies_rx":{},"arp_cache_hits":{},"arp_cache_misses":{},"dns_inflight":{},"upstream_timeouts":{},"rx_drops":{},"rx_overruns":{},"rx_queued":{},"forward_full":{},"reply_drops":{},"poll_count":{},"poll_us":{},"poll_max_us":{},"irq_rearms":{},"tx_full":{},"tx_slow":{},"hdmi_state":"{}","hdmi_mode":"{}","hdmi_recoveries":{},"hdmi_diag":"{}","hdmi_last_shut":"{}","hdmi_regs":"{}","hdmi_port":"{}","vclog":"{}","vclog_bytes":{},"vclog_status":"{}",{},{},{},{},{},{},{},{},{}}}"#,
+        r#"{{"status":"running","uptime":{},"ticks":{},"tick_hz":{},"dns_port":53,"http_port":{},"cache_entries":{},"upstreams":{},"nic_irqs":{},"blk_irqs":{},"rx_packets":{},"tx_packets":{},"net_busy_ms":{},"net_idle_ms":{},"arp_requests_tx":{},"arp_replies_rx":{},"arp_cache_hits":{},"arp_cache_misses":{},"dns_inflight":{},"upstream_timeouts":{},"rx_drops":{},"rx_overruns":{},"rx_queued":{},"forward_full":{},"reply_drops":{},"poll_count":{},"poll_us":{},"poll_max_us":{},"irq_rearms":{},"tx_full":{},"tx_slow":{},"hdmi_state":"{}","hdmi_mode":"{}","hdmi_recoveries":{},"hdmi_diag":"{}","hdmi_last_shut":"{}","hdmi_regs":"{}","hdmi_port":"{}","vclog":"{}","vclog_bytes":{},"vclog_status":"{}",{},{},{},{},{},{},{},{},{},{}}}"#,
         sys(UPTIME_SECS, 0, 0, 0, 0, 0, 0),
         sys(2, 0, 0, 0, 0, 0, 0),
         sys(TICK_HZ, 0, 0, 0, 0, 0, 0),
@@ -2466,6 +2498,7 @@ fn status_document() -> String {
         boot_fields(),
         board_fields(),
         time_fields(),
+        watchdog_fields(),
         heap_fields(),
         block_fields(),
         panel_fields(),
@@ -2910,6 +2943,11 @@ button{{margin-top:.6rem;padding:.4rem .8rem}}
 <label>NTP servers, one host per line (1..=4) <textarea id="ntp_servers" name="ntp_servers"></textarea></label>
 <label>NTP interval seconds (30..=86400) <input id="ntp_interval" name="ntp_interval" required></label>
 <label>Answer NTP on the LAN (0 or 1) <input id="ntp_serve" name="ntp_serve" value="1" required></label>
+<label>Watchdog enabled (0 or 1) <input id="wd_enabled" name="wd_enabled" value="0" required></label>
+<label>Watchdog target IPv4 <input id="wd_target" name="wd_target"></label>
+<label>Watchdog ping interval seconds (5..=300) <input id="wd_interval" name="wd_interval" value="30" required></label>
+<label>Watchdog timeout seconds (60..=86400) <input id="wd_timeout" name="wd_timeout" value="900" required></label>
+<label>Watchdog boot grace seconds (30..=600) <input id="wd_grace" name="wd_grace" value="60" required></label>
 <label><input id="reboot" name="reboot" type="checkbox" value="1" style="width:auto"> Reboot now. Required before a new static address, HTTP port, or cache size is used. A static address that does not come up within 20 seconds is restored from CONFIG.BAK.</label>
 <textarea id="json" name="json">{escaped}</textarea>
 <button type="submit">Save</button>
@@ -2953,6 +2991,12 @@ function fill() {{
   setv("ntp_servers", servers.join("\n"));
   setv("ntp_interval", ntp.interval_secs || 3600);
   setv("ntp_serve", ntp.serve === 0 ? "0" : "1");
+  var wd = base.watchdog || {{}};
+  setv("wd_enabled", wd.enabled === 1 ? "1" : "0");
+  setv("wd_target", wd.target || "");
+  setv("wd_interval", wd.interval_secs || 30);
+  setv("wd_timeout", wd.timeout_secs || 900);
+  setv("wd_grace", wd.boot_grace_secs || 60);
 }}
 function bounds(n, lo, hi, name) {{
   if (!Number.isInteger(n) || n < lo || n > hi) return name + " out of bounds";
@@ -2967,9 +3011,14 @@ function build() {{
     || bounds(Number(val("detect")), 0, 1, "detect")
     || bounds(Number(val("ntp_interval")), 30, 86400, "ntp_interval")
     || bounds(Number(val("ntp_serve")), 0, 1, "ntp_serve")
+    || bounds(Number(val("wd_enabled")), 0, 1, "wd_enabled")
+    || bounds(Number(val("wd_interval")), 5, 300, "wd_interval")
+    || bounds(Number(val("wd_timeout")), 60, 86400, "wd_timeout")
+    || bounds(Number(val("wd_grace")), 30, 600, "wd_grace")
     || bounds(Number(val("block_enabled")), 0, 1, "block_enabled")
     || bounds(Number(val("block_refresh")), 3600, 604800, "block_refresh")
     || ntpServers(lines(val("ntp_servers")))
+    || watchdogTarget(Number(val("wd_enabled")), val("wd_target").trim(), Number(val("wd_interval")), Number(val("wd_timeout")))
     || blockUrls(lines(val("block_urls")))
     || blockAllow(lines(val("block_allow")));
   if (val("mode") !== "dhcp" && val("mode") !== "static") err = err || "mode";
@@ -3004,6 +3053,19 @@ function build() {{
   var refresh = Number(val("block_refresh"));
   if (enabled === 0 && refresh === 86400 && urls.length === 0 && allow.length === 0) delete base.block;
   else base.block = {{enabled: enabled, refresh_secs: refresh, urls: urls, allow: allow}};
+  var wdEnabled = Number(val("wd_enabled"));
+  var wdTarget = val("wd_target").trim();
+  var wdInterval = Number(val("wd_interval"));
+  var wdTimeout = Number(val("wd_timeout"));
+  var wdGrace = Number(val("wd_grace"));
+  if (wdEnabled === 0 && wdTarget === "" && wdInterval === 30 && wdTimeout === 900 && wdGrace === 60) delete base.watchdog;
+  else base.watchdog = {{enabled: wdEnabled, target: wdTarget, interval_secs: wdInterval, timeout_secs: wdTimeout, boot_grace_secs: wdGrace}};
+  return "";
+}}
+function watchdogTarget(enabled, target, interval, timeout) {{
+  if (timeout < interval * 2) return "wd_timeout";
+  if (enabled === 1 && !/^[0-9]{{1,3}}(\.[0-9]{{1,3}}){{3}}$/.test(target)) return "wd_target";
+  if (target !== "" && !/^[0-9]{{1,3}}(\.[0-9]{{1,3}}){{3}}$/.test(target)) return "wd_target";
   return "";
 }}
 function blockUrls(list) {{

@@ -22,7 +22,7 @@ const HEALTHY_MS: u64 = 60_000;
 const BACKOFF_START_MS: u64 = 100;
 const BACKOFF_CAP_MS: u64 = 10_000;
 const PAGE_POOL: u32 = 4096;
-const SLOTS: usize = 9;
+const SLOTS: usize = 10;
 
 const OFF: u8 = 0;
 const RUNNING: u8 = 1;
@@ -131,6 +131,7 @@ pub fn launch(slot: usize) -> Result<(), ()> {
         6 => crate::task::start_hdmi(),
         7 => crate::task::start_block(),
         8 => crate::task::start_ntp(),
+        9 => crate::task::start_watchdog(),
         _ => Err(()),
     }
 }
@@ -818,6 +819,7 @@ fn pages(slot: usize) -> u32 {
         6 => crate::board::hdmi_pages(),
         7 => 544,
         8 => 49,
+        9 => 49,
         _ => 0,
     }
 }
@@ -833,6 +835,7 @@ fn name(slot: usize) -> &'static str {
         6 => "hdmi",
         7 => "block",
         8 => "ntp",
+        9 => "watchdog",
         _ => "task",
     }
 }

@@ -19,6 +19,7 @@ pub struct Config {
     pub board_detect: bool,
     pub ntp: NtpConfig,
     pub block: BlockConfig,
+    pub watchdog: WatchdogConfig,
 }
 
 #[derive(Debug, Clone)]
@@ -55,6 +56,15 @@ pub struct NtpConfig {
     pub servers: Vec<String>,
     pub interval_secs: u64,
     pub serve: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct WatchdogConfig {
+    pub enabled: bool,
+    pub target: String,
+    pub interval_secs: u64,
+    pub timeout_secs: u64,
+    pub boot_grace_secs: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -208,6 +218,7 @@ fn publish(config: &Config) {
     }
     BOARD_DETECT.store(config.board_detect, Ordering::Relaxed);
     NTP_TOKEN.store(ntp_hash(&config.ntp), Ordering::Relaxed);
+    WATCHDOG_TOKEN.store(watchdog_hash(&config.watchdog), Ordering::Relaxed);
     #[cfg(feature = "board-pi4")]
     {
         HDMI_RESET.store(config.display.hdmi_reset, Ordering::Relaxed);
@@ -222,6 +233,7 @@ fn publish(config: &Config) {
 }
 
 static NTP_TOKEN: AtomicU64 = AtomicU64::new(0);
+static WATCHDOG_TOKEN: AtomicU64 = AtomicU64::new(0);
 /// Bumped when the set of enabled block URLs or the master switch changes.
 /// The blocker publishes until it has applied this value. An allow-list
 /// edit does not bump it, and neither does a note.
@@ -323,6 +335,61 @@ pub fn copy_resolvers(out: &mut [[u8; 4]]) -> usize {
         }
     }
     nout
+}
+
+pub struct WatchdogView {
+    pub enabled: bool,
+    pub target: [u8; 4],
+    pub interval_secs: u64,
+    pub timeout_secs: u64,
+    pub boot_grace_secs: u64,
+    pub token: u64,
+}
+
+pub fn watchdog_view() -> WatchdogView {
+    let current = CURRENT.lock();
+    let watchdog = current.as_ref().map(|config| &config.watchdog);
+    let mut view = WatchdogView {
+        enabled: false,
+        target: [0; 4],
+        interval_secs: config::watchdog::INTERVAL_DEFAULT,
+        timeout_secs: config::watchdog::TIMEOUT_DEFAULT,
+        boot_grace_secs: config::watchdog::GRACE_DEFAULT,
+        token: WATCHDOG_TOKEN.load(Ordering::Relaxed),
+    };
+    let Some(watchdog) = watchdog else {
+        return view;
+    };
+    view.enabled = watchdog.enabled;
+    view.interval_secs = watchdog.interval_secs;
+    view.timeout_secs = watchdog.timeout_secs;
+    view.boot_grace_secs = watchdog.boot_grace_secs;
+    view.token = watchdog_hash(watchdog);
+    if let Some(ip) = config::ipv4(&watchdog.target) {
+        view.target = ip;
+    }
+    view
+}
+
+fn watchdog_hash(watchdog: &WatchdogConfig) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    hash ^= u64::from(watchdog.enabled);
+    hash = hash.wrapping_mul(0x100_0000_01b3);
+    for byte in watchdog.target.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    for value in [
+        watchdog.interval_secs,
+        watchdog.timeout_secs,
+        watchdog.boot_grace_secs,
+    ] {
+        for byte in value.to_le_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    hash
 }
 
 fn ntp_hash(ntp: &NtpConfig) -> u64 {
@@ -1390,6 +1457,17 @@ fn default_config() -> Config {
         board_detect: crate::board_rev::DETECT_DEFAULT,
         ntp: default_ntp(),
         block: default_block(),
+        watchdog: default_watchdog(),
+    }
+}
+
+fn default_watchdog() -> WatchdogConfig {
+    WatchdogConfig {
+        enabled: false,
+        target: String::new(),
+        interval_secs: config::watchdog::INTERVAL_DEFAULT,
+        timeout_secs: config::watchdog::TIMEOUT_DEFAULT,
+        boot_grace_secs: config::watchdog::GRACE_DEFAULT,
     }
 }
 
@@ -2153,6 +2231,7 @@ fn config_from_value(value: &Value) -> Result<Config, String> {
         ));
     }
     config::check_block(value).map_err(|err| err.text())?;
+    config::check_watchdog(value).map_err(|err| err.text())?;
     config::check_records(value).map_err(|err| err.text())?;
     let block = match value.get("block") {
         None => default_block(),
@@ -2230,6 +2309,36 @@ fn config_from_value(value: &Value) -> Result<Config, String> {
             }
         }
     };
+    let watchdog = match value.get("watchdog") {
+        None => default_watchdog(),
+        Some(watchdog) => {
+            let enabled = watchdog.get("enabled").and_then(Value::as_u64).unwrap_or(0) != 0;
+            let target = watchdog
+                .get("target")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let interval_secs = watchdog
+                .get("interval_secs")
+                .and_then(Value::as_u64)
+                .unwrap_or(config::watchdog::INTERVAL_DEFAULT);
+            let timeout_secs = watchdog
+                .get("timeout_secs")
+                .and_then(Value::as_u64)
+                .unwrap_or(config::watchdog::TIMEOUT_DEFAULT);
+            let boot_grace_secs = watchdog
+                .get("boot_grace_secs")
+                .and_then(Value::as_u64)
+                .unwrap_or(config::watchdog::GRACE_DEFAULT);
+            WatchdogConfig {
+                enabled,
+                target,
+                interval_secs,
+                timeout_secs,
+                boot_grace_secs,
+            }
+        }
+    };
     let network = if mode == "dhcp" {
         NetworkMode::Dhcp {
             fallback_ip: ip,
@@ -2281,6 +2390,7 @@ fn config_from_value(value: &Value) -> Result<Config, String> {
         board_detect,
         ntp,
         block,
+        watchdog,
     })
 }
 
@@ -2630,6 +2740,39 @@ fn config_value(config: &Config) -> Value {
             Value::Object(vec![(String::from("detect"), Value::Number(0))]),
         ));
     }
+    if !config::watchdog_is_default(
+        config.watchdog.enabled,
+        &config.watchdog.target,
+        config.watchdog.interval_secs,
+        config.watchdog.timeout_secs,
+        config.watchdog.boot_grace_secs,
+    ) {
+        fields.push((
+            String::from("watchdog"),
+            Value::Object(vec![
+                (
+                    String::from("enabled"),
+                    Value::Number(u64::from(config.watchdog.enabled)),
+                ),
+                (
+                    String::from("target"),
+                    Value::String(config.watchdog.target.clone()),
+                ),
+                (
+                    String::from("interval_secs"),
+                    Value::Number(config.watchdog.interval_secs),
+                ),
+                (
+                    String::from("timeout_secs"),
+                    Value::Number(config.watchdog.timeout_secs),
+                ),
+                (
+                    String::from("boot_grace_secs"),
+                    Value::Number(config.watchdog.boot_grace_secs),
+                ),
+            ]),
+        ));
+    }
     Value::Object(fields)
 }
 
@@ -2915,6 +3058,7 @@ mod tests {
     #[test]
     fn contiguous_netmasks_load_and_holey_masks_are_rejected() {
         let text = serialize_config(&default_config()).unwrap();
+        assert!(!text.contains("watchdog"));
         for mask in [
             "255.255.255.0",
             "255.255.0.0",

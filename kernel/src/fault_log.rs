@@ -47,6 +47,7 @@ pub fn task_name(slot: usize) -> &'static str {
         6 => "hdmi",
         7 => "block",
         8 => "ntp",
+        9 => "watchdog",
         _ => "task",
     }
 }
@@ -159,7 +160,7 @@ const HDMI_HEAP: u64 = 16 * 1024;
 
 /// Bytes of code, data, heap, and stack mapped for one supervisor slot.
 /// Zero means that region is absent. Slots are 0 DNS, 1 HTTP, 2 spinner,
-/// 3 log, 4 telnet, 5 VNC, 6 HDMI, 7 block, 8 NTP.
+/// 3 log, 4 telnet, 5 VNC, 6 HDMI, 7 block, 8 NTP, 9 watchdog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SlotSpan {
     pub code: u64,
@@ -186,7 +187,7 @@ pub const fn slot_span(slot: usize) -> SlotSpan {
             heap: 0,
             stack: SPIN_STACK_BYTES,
         },
-        3 | 8 => SlotSpan {
+        3 | 8 | 9 => SlotSpan {
             code: SMALL_CODE,
             data: SMALL_DATA,
             heap: 0,
@@ -231,6 +232,7 @@ const _: () = assert!(slot_span(2).code == PAGE && slot_span(2).stack == SPIN_ST
 const _: () = assert!(slot_span(2).data == 0 && slot_span(2).heap == 0);
 const _: () =
     assert!(slot_span(3).code == SMALL_CODE && slot_span(3).heap == 0 && slot_span(8).heap == 0);
+const _: () = assert!(slot_span(9).code == SMALL_CODE && slot_span(9).heap == 0);
 const _: () = assert!(slot_span(4).heap == TELNET_HEAP_BYTES);
 const _: () = assert!(slot_span(5).heap == VNC_HEAP && slot_span(6).heap == HDMI_HEAP);
 const _: () = assert!(main_stack_bytes(0) == slot_span(0).stack);
@@ -495,7 +497,8 @@ mod tests {
         assert_eq!(task_name(4), "telnet");
         assert_eq!(task_name(8), "ntp");
         assert_eq!(task_name(6), "hdmi");
-        assert_eq!(task_name(9), "task");
+        assert_eq!(task_name(9), "watchdog");
+        assert_eq!(task_name(10), "task");
     }
 
     #[test]
@@ -683,6 +686,8 @@ mod tests {
         assert_eq!(slot_span(3).heap, 0);
         assert_eq!(slot_span(3).code, 128 * 1024);
         assert_eq!(slot_span(8).heap, 0);
+        assert_eq!(slot_span(9).heap, 0);
+        assert_eq!(slot_span(9).code, 128 * 1024);
         assert_eq!(slot_span(4).heap, 256 * 1024);
         assert_eq!(slot_span(5).heap, 1280 * 1024);
         assert_eq!(slot_span(6).heap, 16 * 1024);
@@ -695,12 +700,13 @@ mod tests {
             false
         ));
         assert!(!user_range_ok(8, USER_HEAP_VA, 8, true));
+        assert!(!user_range_ok(9, USER_HEAP_VA, 8, true));
         assert!(!user_range_ok(4, USER_HEAP_VA + slot_span(4).heap, 1, true));
         assert!(!user_range_ok(5, USER_HEAP_VA + slot_span(5).heap, 1, true));
         assert!(!user_range_ok(6, USER_HEAP_VA + slot_span(6).heap, 1, true));
 
         let mut slot = 0;
-        while slot < 9 {
+        while slot < 10 {
             let span = slot_span(slot);
             if span.code > 0 {
                 let last = USER_CODE_VA + span.code - 1;
@@ -799,7 +805,8 @@ mod tests {
         assert!(!user_range_ok(4, USER_HEAP_VA, 8, true));
         let telnet = mapped_byte(4, USER_HEAP_VA, slot_span(4).heap);
         assert!(user_range_ok(4, telnet, 1, true));
-        assert!(!user_range_ok(9, USER_CODE_VA, 1, false));
+        assert!(user_range_ok(9, USER_CODE_VA, 1, false));
+        assert!(!user_range_ok(10, USER_CODE_VA, 1, false));
         assert!(!user_range_ok(0, USER_CODE_VA, 0, false));
         assert!(!user_range_ok(0, u64::MAX, 2, false));
         assert!(!user_range_ok(2, USER_DATA_VA, 1, true));

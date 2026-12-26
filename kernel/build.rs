@@ -68,6 +68,7 @@ fn main() {
     build_log(&out_dir, &manifest_dir);
     build_telnet(&out_dir, &manifest_dir);
     build_ntp(&out_dir, &manifest_dir);
+    build_watchdog(&out_dir, &manifest_dir);
     let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
     let rfb = out_dir.join("librfb.rlib");
     let console = out_dir.join("libdisplay_console.rlib");
@@ -320,6 +321,37 @@ fn build_ntp(out_dir: &Path, manifest_dir: &Path) {
         "ntp",
         &[
             format!("ntp={}", ntp_rlib.display()),
+            format!("panic_rt={}", panic_rt.display()),
+            format!("minfmt={}", minfmt.display()),
+        ],
+        0x1_0002_0000,
+        0x1_0009_1000,
+    );
+}
+
+fn build_watchdog(out_dir: &Path, manifest_dir: &Path) {
+    let dir = manifest_dir.join("../el0/watchdog");
+    println!(
+        "cargo:rerun-if-changed={}",
+        dir.join("src/main.rs").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        manifest_dir.join("../config/src/lib.rs").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        manifest_dir.join("../config/src/watchdog.rs").display()
+    );
+    let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+    let (panic_rt, minfmt) = compile_panic_rt(out_dir, manifest_dir, &rustc);
+    link_el0(
+        out_dir,
+        &rustc,
+        &dir.join("src/main.rs"),
+        &manifest_dir.join("../el0/user-common/link.ld"),
+        "watchdog",
+        &[
             format!("panic_rt={}", panic_rt.display()),
             format!("minfmt={}", minfmt.display()),
         ],

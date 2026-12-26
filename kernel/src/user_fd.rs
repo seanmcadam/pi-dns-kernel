@@ -76,7 +76,7 @@
 //!
 //! Each EL0 task has its own fd table. The scheduler selects it before eret.
 
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -179,6 +179,11 @@ const NTP_CALL: u64 = 85;
 /// is built with `first-boot-setup`. Op 0 returns 1 while setup is active.
 /// Op 1 stores the password. HTTP task only for op 1.
 const SETUP: u64 = 86;
+/// 87 watchdog(op, ...). Slot 9. Op 0 copies the view. Op 1 sends one
+/// ICMPv4 echo. Op 2 polls a matching reply. Op 3 publishes status.
+/// Op 4 parks until `time_ms`. Op 5 copies status for any task. Op 6
+/// queues a normal reboot.
+const WATCHDOG: u64 = 87;
 
 const EFAULT: i64 = -2;
 const EBADF: i64 = -3;
@@ -214,7 +219,7 @@ enum Kind {
     Closing(SocketHandle),
 }
 
-const TASKS: usize = 9;
+const TASKS: usize = 10;
 
 static mut FDS: [[Kind; MAX_FD]; TASKS] = [[Kind::Empty; MAX_FD]; TASKS];
 static mut TASK_SLOT: [usize; 4] = [0; 4];
@@ -353,6 +358,7 @@ pub fn call(num: u64, args: [u64; 6]) -> u64 {
         RANDOM => random_bytes(args[0], args[1]),
         NTP_CALL => ntp_call(args[0], args[1], args[2]),
         SETUP => setup_call(args[0], args[1], args[2], args[3], args[4], args[5]),
+        WATCHDOG => watchdog_call(args[0], args[1], args[2], args[3]),
         _ => -1,
     };
     value as u64
@@ -447,6 +453,187 @@ fn ntp_set(ptr: u64, len: u64) -> i64 {
         crate::timer::millis(),
     );
     0
+}
+
+static WD_ENABLED: AtomicU8 = AtomicU8::new(0);
+static WD_OK: AtomicU8 = AtomicU8::new(0);
+static WD_PAUSED: AtomicU8 = AtomicU8::new(0);
+static WD_LAST: AtomicU64 = AtomicU64::new(0);
+static WD_TARGET: AtomicU32 = AtomicU32::new(0);
+
+fn watchdog_call(op: u64, a1: u64, a2: u64, a3: u64) -> i64 {
+    match op {
+        0 => watchdog_view(a1, a2),
+        1 => watchdog_send(a1, a2),
+        2 => watchdog_poll(a1, a2),
+        3 => watchdog_publish(a1, a2),
+        4 => watchdog_wake(a1),
+        5 => watchdog_status(a1, a2),
+        6 => watchdog_reboot(),
+        _ => {
+            let _ = a3;
+            EINVAL
+        }
+    }
+}
+
+fn watchdog_view(ptr: u64, len: u64) -> i64 {
+    if let Some(rc) = denied(blocklist::gate::Op::Watchdog) {
+        return rc;
+    }
+    if len < config::watchdog::VIEW_LEN as u64
+        || !crate::mmu::user_write_ok(ptr, config::watchdog::VIEW_LEN as u64)
+    {
+        return EFAULT;
+    }
+    let cfg = crate::config_manager::watchdog_view();
+    let view = config::watchdog::View {
+        enabled: cfg.enabled,
+        tryboot: crate::fw::boot_tryboot(),
+        net_ready: crate::net::has_address(),
+        interval_secs: cfg.interval_secs as u32,
+        timeout_secs: cfg.timeout_secs as u32,
+        boot_grace_secs: cfg.boot_grace_secs as u32,
+        token: cfg.token,
+        target: cfg.target,
+        uptime_ms: crate::timer::millis(),
+    };
+    let mut raw = [0u8; config::watchdog::VIEW_LEN];
+    if !config::watchdog::write_view(&mut raw, &view) || !write_user(ptr, &raw) {
+        return EFAULT;
+    }
+    config::watchdog::VIEW_LEN as i64
+}
+
+fn watchdog_send(ident: u64, seq: u64) -> i64 {
+    if let Some(rc) = denied(blocklist::gate::Op::Watchdog) {
+        return rc;
+    }
+    if ident != u64::from(config::watchdog::IDENT) || seq == 0 || seq > u64::from(u16::MAX) {
+        return EINVAL;
+    }
+    let cfg = crate::config_manager::watchdog_view();
+    if !cfg.enabled || cfg.target == [0, 0, 0, 0] {
+        return EINVAL;
+    }
+    if !crate::net::has_address() {
+        return EAGAIN;
+    }
+    if service::submit(service::OP_ICMP_SEND, |body| {
+        body.ip = u32::from_be_bytes(cfg.target);
+        body.port = seq as u16;
+    })
+    .is_none()
+    {
+        return EAGAIN;
+    }
+    0
+}
+
+fn watchdog_poll(ident: u64, seq: u64) -> i64 {
+    if let Some(rc) = denied(blocklist::gate::Op::Watchdog) {
+        return rc;
+    }
+    if ident != u64::from(config::watchdog::IDENT) || seq == 0 || seq > u64::from(u16::MAX) {
+        return EINVAL;
+    }
+    let cfg = crate::config_manager::watchdog_view();
+    if service::submit(service::OP_ICMP_RECV, |body| {
+        body.ip = u32::from_be_bytes(cfg.target);
+        body.port = seq as u16;
+    })
+    .is_none()
+    {
+        return EAGAIN;
+    }
+    0
+}
+
+fn watchdog_publish(ptr: u64, len: u64) -> i64 {
+    if let Some(rc) = denied(blocklist::gate::Op::Watchdog) {
+        return rc;
+    }
+    if len < config::watchdog::STATUS_LEN as u64 || !crate::mmu::user_slice_ok(ptr, len) {
+        return EFAULT;
+    }
+    let mut raw = [0u8; config::watchdog::STATUS_LEN];
+    if !copy_user(ptr, &mut raw) {
+        return EFAULT;
+    }
+    let Some(status) = config::watchdog::read_status(&raw) else {
+        return EINVAL;
+    };
+    WD_ENABLED.store(u8::from(status.enabled), Ordering::Release);
+    WD_OK.store(u8::from(status.ok), Ordering::Release);
+    WD_PAUSED.store(u8::from(status.paused), Ordering::Release);
+    WD_LAST.store(status.last_reply_ms, Ordering::Release);
+    WD_TARGET.store(u32::from_be_bytes(status.target), Ordering::Release);
+    0
+}
+
+fn watchdog_wake(deadline_ms: u64) -> i64 {
+    if let Some(rc) = denied(blocklist::gate::Op::Watchdog) {
+        return rc;
+    }
+    crate::task::note_watchdog_wake(deadline_ms);
+    0
+}
+
+fn watchdog_status(ptr: u64, len: u64) -> i64 {
+    if len < config::watchdog::STATUS_LEN as u64
+        || !crate::mmu::user_write_ok(ptr, config::watchdog::STATUS_LEN as u64)
+    {
+        return EFAULT;
+    }
+    let cfg = crate::config_manager::watchdog_view();
+    let published = WD_ENABLED.load(Ordering::Acquire) != 0 || WD_LAST.load(Ordering::Acquire) != 0;
+    let status = config::watchdog::Status {
+        enabled: if published {
+            WD_ENABLED.load(Ordering::Acquire) != 0
+        } else {
+            cfg.enabled
+        },
+        ok: WD_OK.load(Ordering::Acquire) != 0,
+        paused: WD_PAUSED.load(Ordering::Acquire) != 0,
+        last_reply_ms: WD_LAST.load(Ordering::Acquire),
+        target: if published {
+            WD_TARGET.load(Ordering::Acquire).to_be_bytes()
+        } else {
+            cfg.target
+        },
+    };
+    let mut raw = [0u8; config::watchdog::STATUS_LEN];
+    if !config::watchdog::write_status(&mut raw, &status) || !write_user(ptr, &raw) {
+        return EFAULT;
+    }
+    config::watchdog::STATUS_LEN as i64
+}
+
+fn watchdog_reboot() -> i64 {
+    if let Some(rc) = denied(blocklist::gate::Op::WatchdogReboot) {
+        return rc;
+    }
+    crate::power::request(2)
+}
+
+fn icmp_send_job(id: usize, stack: &mut crate::net::NetworkStack) -> service::Step {
+    let body = service::body(id);
+    let ip = body.ip.to_be_bytes();
+    let seq = body.port;
+    match stack.icmp_send(ip, seq) {
+        Ok(()) => service::Step::Done(0),
+        Err(()) => service::Step::Done(EAGAIN),
+    }
+}
+
+fn icmp_recv_job(id: usize, stack: &mut crate::net::NetworkStack) -> service::Step {
+    let want_ip = service::body(id).ip.to_be_bytes();
+    let want_seq = service::body(id).port;
+    match stack.icmp_recv() {
+        Ok(Some((src, seq))) if src == want_ip && seq == want_seq => service::Step::Done(1),
+        Ok(_) => service::Step::Done(0),
+        Err(()) => service::Step::Done(EAGAIN),
+    }
 }
 
 fn clock_status(ptr: u64, cap: u64) -> i64 {
@@ -901,6 +1088,8 @@ pub fn perform(id: usize, stack: &mut crate::net::NetworkStack) -> service::Step
         service::OP_TCP_SEND => tcp_send_job(id, stack),
         service::OP_TCP_CLOSE => tcp_close_job(id, stack),
         service::OP_TCP_CONNECT => tcp_connect_job(id, stack),
+        service::OP_ICMP_SEND => icmp_send_job(id, stack),
+        service::OP_ICMP_RECV => icmp_recv_job(id, stack),
         _ => service::Step::Done(EBADF),
     }
 }

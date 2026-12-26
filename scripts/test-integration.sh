@@ -17,7 +17,7 @@ set -e
 # The script first builds the release image and checks that
 # `/debug/fault/guard` is not in it, then rebuilds with PI_DNS_LAB=1.
 # The guests boot that lab image. Pi 4 and Pi 5 builds stay release.
-# A range cannot cross the gap: the numbers are 1-31 and 52-80.
+# A range cannot cross the gap: the numbers are 1-31 and 52-81.
 #
 # Three guests are shared. The guest is booted when any of its tests is
 # selected, and a test that was not selected does not count.
@@ -38,9 +38,9 @@ set -e
 # lines below are how that skip works. With no arguments they are all
 # entered, so the suite order and the pass/fail counts stay the same.
 
-ALL_TESTS="1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80"
+ALL_TESTS="1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81"
 # The order the bodies below already run in. A selector keeps this order.
-SUITE_ORDER="1 2 18 3 4 5 55 62 56 6 7 8 15 17 22 23 24 25 52 58 59 65 66 29 9 10 30 53 54 57 12 13 16 14 11 19 75 76 21 20 26 27 28 31 60 61 63 64 67 68 69 70 71 72 73 74 78 77 79 80"
+SUITE_ORDER="1 2 18 3 4 5 55 62 56 6 7 8 15 17 22 23 24 25 52 58 59 65 66 29 9 10 30 53 54 57 12 13 16 14 11 19 75 76 21 20 26 27 28 31 60 61 63 64 67 68 69 70 71 72 73 74 78 77 79 80 81"
 TEST_GROUPS="boot dns http telnet sched dhcp fat config hdmi upstream firmware fault pi4 pi5 smp vnc display crash watchdog ntp block load"
 FIRST_GUEST="1 2 3 4 5 6 7 8 15 17 18 19 22 23 24 25 52 55 56 58 59 62 65 75 76"
 FIRST_NET="2 3 4 5 6 7 8 15 17 18 22 23 24 25 55 56 58 59 62 65"
@@ -110,7 +110,7 @@ group_tests() {
         vnc) echo "31" ;;
         display) echo "30 31" ;;
         crash) echo "60 68" ;;
-        watchdog) echo "61" ;;
+        watchdog) echo "61 81" ;;
         ntp) echo "63" ;;
         block) echo "64 67 69 70 71 72 74 79" ;;
         load) echo "20 58 59 65" ;;
@@ -195,6 +195,7 @@ test_title() {
         78) echo "Unparseable CONFIG.JSN is left in place" ;;
         79) echo "Block task loads lists on a boot with no NIC" ;;
         80) echo "DNS over TCP forwards uncached names and still serves local, blocked, and cached answers" ;;
+        81) echo "Ping watchdog stays off by default, then pings and disables cleanly" ;;
         *) echo "" ; return 1 ;;
     esac
 }
@@ -212,7 +213,7 @@ print_list() {
     echo "  ./scripts/test-integration.sh block"
     echo "  ./scripts/test-integration.sh firmware hdmi"
     echo ""
-    echo "Ranges stay inside 1-31 or 52-80. There is no test 32 through 51."
+    echo "Ranges stay inside 1-31 or 52-81. There is no test 32 through 51."
     echo "The virt image is built either way."
     echo ""
     echo "Shared guests. That boot is kept if any of its tests is selected."
@@ -404,7 +405,7 @@ if grep -q "DNS Server ready" qemu/boot-output.txt && \
    grep -q "MMU and caches enabled" qemu/boot-output.txt && \
    grep -q "Entered at EL1" qemu/boot-output.txt && \
    grep -q "Running at EL1" qemu/boot-output.txt && \
-   grep -q "version 0.5.33" qemu/boot-output.txt && \
+   grep -q "version 0.5.34" qemu/boot-output.txt && \
    grep -q "boot unknown" qemu/boot-output.txt; then
     echo "✓ Kernel booted successfully"
     TESTS_PASSED=$((TESTS_PASSED + 1))
@@ -541,7 +542,7 @@ echo "Test 5: HTTP GET /status"
 if command -v curl &> /dev/null; then
     if timeout 5 curl -s -u admin:admin http://127.0.0.1:${HTTP_HOST_PORT}/status > qemu/http-status.txt 2>&1; then
         RESULT=$(cat qemu/http-status.txt)
-        if echo "$RESULT" | grep -q '"status":"running"' && echo "$RESULT" | grep -q '"version":"0.5.33"' && echo "$RESULT" | grep -q '"http_port":80'; then
+        if echo "$RESULT" | grep -q '"status":"running"' && echo "$RESULT" | grep -q '"version":"0.5.34"' && echo "$RESULT" | grep -q '"http_port":80' && echo "$RESULT" | grep -q '"watchdog_enabled":0'; then
             echo "✓ HTTP request successful, server is running"
             TESTS_PASSED=$((TESTS_PASSED + 1))
         else
@@ -582,6 +583,7 @@ need = (
     "board", "board_revision", "board_source",
     "time_synced", "utc", "last_sync", "ntp_server", "offset_ms", "stratum",
     "heap_used", "heap_peak", "heap_size",
+    "watchdog_enabled", "watchdog_target", "watchdog_ok", "watchdog_last_reply_ms",
     "block_state", "block_stage", "block_percent", "block_domains", "block_queries", "block_used", "block_size", "block_urls",
 )
 counts = ("nic_irqs", "blk_irqs", "rx_packets", "tx_packets", "net_busy_ms", "net_idle_ms")
@@ -656,6 +658,12 @@ for doc in (a, b):
             sys.exit(1)
     if doc["heap_used"] > doc["heap_peak"] or doc["heap_peak"] > doc["heap_size"] or doc["heap_size"] != 2 * 1024 * 1024:
         print("heap water", doc["heap_used"], doc["heap_peak"], doc["heap_size"])
+        sys.exit(1)
+    if doc["watchdog_enabled"] not in (0, 1) or doc["watchdog_ok"] not in (0, 1):
+        print("watchdog flags", doc["watchdog_enabled"], doc["watchdog_ok"])
+        sys.exit(1)
+    if not isinstance(doc["watchdog_target"], str) or not isinstance(doc["watchdog_last_reply_ms"], int) or isinstance(doc["watchdog_last_reply_ms"], bool) or doc["watchdog_last_reply_ms"] < 0:
+        print("watchdog", doc["watchdog_target"], doc["watchdog_last_reply_ms"])
         sys.exit(1)
     if doc["block_state"] not in ("up", "down", "loading") or not isinstance(doc["block_urls"], list):
         print("block", doc["block_state"], doc.get("block_urls"))
@@ -742,7 +750,7 @@ if html.lstrip().startswith("{"):
 if forced.get("status") != "running" or plain.get("status") != "running":
     print("json", forced.get("status"), plain.get("status"))
     sys.exit(1)
-if forced.get("version") != plain.get("version") or "0.5.33" not in html:
+if forced.get("version") != plain.get("version") or "0.5.34" not in html:
     print("version", forced.get("version"), plain.get("version"))
     sys.exit(1)
 if "<pre>" not in dns_page or "&quot;upstreams&quot;: [" not in dns_page:
@@ -3457,12 +3465,12 @@ def uptime():
     return json.loads(page)
 
 status, home, _ = req("GET", "/")
-if status != 200 or b'href="/firmware"' not in home or b"0.5.33" not in home:
+if status != 200 or b'href="/firmware"' not in home or b"0.5.34" not in home:
     fail("home missing firmware link %s" % home[:300])
 status, page, _ = req("GET", "/firmware")
 if status != 200 or b"Firmware update" not in page or b"FWTEST.BIN" not in page:
     fail("firmware page %s %s" % (status, page[:300]))
-if b"tryboot flag: no" not in page or b"confirm('Reboot this machine?')" not in page or b"0.5.33" not in page or b"Promote" not in page or b"Rollback" not in page or b'name="csrf" value="' not in page:
+if b"tryboot flag: no" not in page or b"confirm('Reboot this machine?')" not in page or b"0.5.34" not in page or b"Promote" not in page or b"Rollback" not in page or b'name="csrf" value="' not in page:
     fail("firmware page flags %s" % page[:400])
 mark = b'name="csrf" value="'
 TOKEN = page[page.find(mark) + len(mark):].split(b'"', 1)[0].decode()
@@ -3485,7 +3493,7 @@ doc = uptime()
 for key in ("version", "fw_staged", "fw_bytes", "fw_backup", "fw_tryboot", "fw_tryboot_hw", "fw_tryboot_file", "fw_temp", "fw_sha256", "fw_result", "fw_phase", "fw_progress", "fw_total", "fw_booted", "fw_boot_sha256", "fw_bak"):
     if key not in doc:
         fail("status missing %s" % key)
-if doc["fw_backup"] != 1 or doc["fw_tryboot_hw"] != 0 or doc["fw_tryboot"] != 0 or doc["fw_tryboot_file"] != 0 or doc["fw_staged"] != 0 or doc["version"] != "0.5.33" or doc["fw_booted"] != "unknown":
+if doc["fw_backup"] != 1 or doc["fw_tryboot_hw"] != 0 or doc["fw_tryboot"] != 0 or doc["fw_tryboot_file"] != 0 or doc["fw_staged"] != 0 or doc["version"] != "0.5.34" or doc["fw_booted"] != "unknown":
     fail("initial firmware status %s" % doc)
 if doc.get("fs_mounted") != 1 or doc.get("sd_state") != "virtio" or doc.get("sd_blocks", 0) < 1 or doc.get("sd_error") != "" or doc.get("sd_mode") != "none" or doc.get("sd_clock_hz") != 0:
     fail("sd status %s" % {k: doc.get(k) for k in ("sd_state", "sd_error", "sd_blocks", "fs_mounted", "sd_mode", "sd_clock_hz")})
@@ -3755,12 +3763,12 @@ while time.time() < deadline:
         serial = open(serial_path, "rb").read()
         if b"power: reboot" not in serial or b"power: psci reset" not in serial:
             fail("firmware reboot did not log the reset")
-        if doc.get("fw_booted") != "unknown" or doc.get("fw_result") == "reboot requested" or doc.get("version") != "0.5.33":
+        if doc.get("fw_booted") != "unknown" or doc.get("fw_result") == "reboot requested" or doc.get("version") != "0.5.34":
             fail("boot report %s" % {k: doc.get(k) for k in ("fw_booted", "fw_result", "version")})
         if doc.get("fw_result") != "normal boot":
             fail("stale reboot result %s" % doc.get("fw_result"))
         serial_now = open(serial_path, "rb").read()
-        if b"version 0.5.33" not in serial_now or b"boot unknown" not in serial_now:
+        if b"version 0.5.34" not in serial_now or b"boot unknown" not in serial_now:
             fail("boot log missing version")
         print("reboot", before, doc["uptime"], "banners", old_n, new_n)
         break
@@ -7893,7 +7901,7 @@ for row in buckets:
         sums[i] += value
 if sums[0] != doc["dns_answered"] or sums[1] != doc["dns_blocked"] or sums[2] != doc["dns_failed"]:
     fail("graph %s totals %s %s %s" % (sums, doc["dns_answered"], doc["dns_blocked"], doc["dns_failed"]))
-if doc["rx_bytes"] < 1 or doc["tx_bytes"] < 1 or doc["version"] != "0.5.33":
+if doc["rx_bytes"] < 1 or doc["tx_bytes"] < 1 or doc["version"] != "0.5.34":
     fail("net %s %s %s" % (doc["rx_bytes"], doc["tx_bytes"], doc["version"]))
 page = json.loads(fetch("/status"))
 for key in ("dns_answered", "dns_blocked", "dns_clients"):
@@ -8659,6 +8667,149 @@ else
     echo "✗ TCP DNS query failed"
     cat qemu/tcpdns-serial.txt 2>/dev/null || true
     cat /tmp/qemu-tcpdns.txt 2>/dev/null || true
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
+fi # selector
+
+if want 81; then # selector
+# Test 81: ping watchdog. Default boot leaves it disabled. Enabling it
+# through /config persists, pings the QEMU gateway, and disabling omits
+# the object again. The guest must stay up.
+echo ""
+echo "Test 81: Ping watchdog stays off by default, then pings and disables cleanly"
+WD_HTTP_PORT=18141
+WD_DNS_PORT=18140
+rm -f qemu/wd-disk.img qemu/wd-serial.txt
+dd if=/dev/zero of=qemu/wd-disk.img bs=1M count=8 status=none
+sfdisk --quiet qemu/wd-disk.img <<'EOF'
+label: dos
+start=2048, type=c
+EOF
+mkfs.vfat -F 32 -n PI4DNS --offset 2048 qemu/wd-disk.img >/dev/null
+WD_OFF=$((2048 * 512))
+cat > /tmp/wd-config.json <<'EOF'
+{"version":1,"network":{"mode":"dhcp","ip":"10.0.2.15","netmask":"255.255.255.0","gateway":"10.0.2.2","timeout_ms":3000},"dns":{"cache_size":1024,"cache_reap_interval_secs":300,"upstreams":["8.8.8.8","10.0.2.3"],"blocklist":[],"records":[{"name":"test.local","type":"A","value":"192.168.1.100","ttl":300}]},"http":{"port":80,"username":"admin","password":"admin"},"display":{"vnc":0,"vnc_port":5900,"vnc_password":"","hdmi":0},"ntp":{"servers":["10.0.2.2"],"interval_secs":86400,"serve":0}}
+EOF
+mcopy -i qemu/wd-disk.img@@${WD_OFF} /tmp/wd-config.json ::CONFIG.JSN
+WD_FWD="hostfwd=udp::${WD_DNS_PORT}-:53,hostfwd=tcp::${WD_HTTP_PORT}-:80"
+timeout 120 qemu-system-aarch64 \
+    -M virt,gic-version=2 -cpu cortex-a72 -smp 4 -m 512M \
+    -kernel boot/kernel8.img \
+    -serial file:qemu/wd-serial.txt \
+    -display none -monitor none -nographic \
+    -netdev user,id=net0,${WD_FWD} \
+    -device virtio-net-device,netdev=net0 \
+    -drive file=qemu/wd-disk.img,if=none,format=raw,id=hd0,cache=writethrough \
+    -device virtio-blk-device,drive=hd0 \
+    >/tmp/qemu-wd.txt 2>&1 &
+WD_PID=$!
+WD_RC=0
+python3 - "$WD_HTTP_PORT" <<'PY' || WD_RC=$?
+import json, subprocess, sys, time, urllib.parse, urllib.request
+
+http = sys.argv[1]
+
+def fail(msg):
+    print(msg, file=sys.stderr)
+    sys.exit(1)
+
+auth = urllib.request.HTTPPasswordMgrWithDefaultRealm()
+auth.add_password(None, "http://127.0.0.1:%s" % http, "admin", "admin")
+opener = urllib.request.build_opener(urllib.request.HTTPBasicAuthHandler(auth))
+
+def get(path):
+    return opener.open("http://127.0.0.1:%s%s" % (http, path), timeout=8).read()
+
+deadline = time.time() + 40
+status = None
+while time.time() < deadline:
+    try:
+        status = json.loads(get("/json/status"))
+        break
+    except Exception:
+        time.sleep(1)
+if not status:
+    fail("guest did not serve /json/status")
+if status.get("watchdog_enabled") != 0 or status.get("watchdog_ok") != 0:
+    fail("default watchdog %s" % {k: status.get(k) for k in ("watchdog_enabled", "watchdog_ok", "watchdog_target")})
+debug = get("/debug").decode("utf-8", "replace")
+if "watchdog running" not in debug:
+    fail("slot 9 missing from /debug: %s" % debug[-400:])
+page = get("/config")
+mark = b'name="csrf" value="'
+at = page.find(mark)
+if at < 0:
+    fail("csrf missing")
+csrf = page[at + len(mark):].split(b'"', 1)[0].decode()
+base = json.loads(get("/config/file/config"))
+if "watchdog" in base:
+    fail("default CONFIG.JSN already has watchdog")
+
+def save(doc):
+    body = urllib.parse.urlencode({"csrf": csrf, "json": json.dumps(doc)}).encode()
+    req = urllib.request.Request(
+        "http://127.0.0.1:%s/config" % http,
+        data=body,
+        method="POST",
+    )
+    req.add_header("Content-Type", "application/x-www-form-urlencoded")
+    return opener.open(req, timeout=8).read()
+
+enabled = json.loads(json.dumps(base))
+enabled["watchdog"] = {
+    "enabled": 1,
+    "target": "10.0.2.2",
+    "interval_secs": 5,
+    "timeout_secs": 60,
+    "boot_grace_secs": 30,
+}
+saved = save(enabled)
+if b"Saved" not in saved:
+    fail("enable save %s" % saved[:120])
+disk = json.loads(get("/config/file/config"))
+wd = disk.get("watchdog") or {}
+if wd.get("enabled") != 1 or wd.get("target") != "10.0.2.2" or wd.get("interval_secs") != 5:
+    fail("CONFIG.JSN watchdog %s" % wd)
+ok = False
+deadline = time.time() + 50
+while time.time() < deadline:
+    status = json.loads(get("/json/status"))
+    if status.get("watchdog_enabled") == 1 and status.get("watchdog_target") == "10.0.2.2" and status.get("watchdog_ok") == 1:
+        ok = True
+        break
+    time.sleep(1)
+if not ok:
+    fail("watchdog did not receive a reply %s" % {k: status.get(k) for k in ("watchdog_enabled", "watchdog_target", "watchdog_ok", "watchdog_last_reply_ms", "uptime")})
+disabled = json.loads(get("/config/file/config"))
+disabled.pop("watchdog", None)
+saved = save(disabled)
+if b"Saved" not in saved:
+    fail("disable save %s" % saved[:120])
+disk = json.loads(get("/config/file/config"))
+if "watchdog" in disk:
+    fail("disabled CONFIG.JSN still has watchdog")
+deadline = time.time() + 8
+status = json.loads(get("/json/status"))
+while time.time() < deadline and status.get("watchdog_enabled") != 0:
+    time.sleep(0.5)
+    status = json.loads(get("/json/status"))
+if status.get("watchdog_enabled") != 0:
+    fail("status still enabled %s" % status.get("watchdog_enabled"))
+print("watchdog default, enable, ping, and disable ok")
+PY
+kill $WD_PID 2>/dev/null || true
+wait $WD_PID 2>/dev/null || true
+if [ "$WD_RC" -eq 0 ] \
+    && grep -F -q "[OK] Watchdog user program running" qemu/wd-serial.txt \
+    && ! grep -F -q "watchdog timeout, rebooting" qemu/wd-serial.txt \
+    && ! grep -F -q "!!! KERNEL PANIC !!!" qemu/wd-serial.txt \
+    && ! grep -F -q "=== EXCEPTION ===" qemu/wd-serial.txt; then
+    echo "✓ Ping watchdog stayed off by default, pinged the gateway, and disabled cleanly"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    echo "✗ Ping watchdog test failed"
+    cat qemu/wd-serial.txt 2>/dev/null || true
+    cat /tmp/qemu-wd.txt 2>/dev/null || true
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
 fi # selector
