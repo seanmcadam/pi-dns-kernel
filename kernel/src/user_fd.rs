@@ -245,7 +245,10 @@ fn table() -> &'static mut [Kind; MAX_FD] {
 }
 
 pub fn call(num: u64, args: [u64; 6]) -> u64 {
-    let _fd = FD_LOCK[slot()].lock();
+    // `FD_LOCK` is not a syscall mutex. Socket ops take it inside the
+    // table helpers below. File, config, firmware, log, and display
+    // calls do FAT or mailbox I/O and must not hold it: core 1's
+    // `recycle_all` would otherwise spin until that I/O finished.
     let value = match num {
         TIME_MS => crate::timer::millis() as i64,
         UDP_BIND => udp_bind(args[0]),
@@ -509,7 +512,12 @@ fn config_out(ptr: u64, cap: u64, write: fn(&mut [u8]) -> Option<usize>) -> i64 
     }
 }
 
+fn fd_guard() -> crate::spin::SpinGuard<'static> {
+    FD_LOCK[slot()].lock()
+}
+
 fn udp_bind(port: u64) -> i64 {
+    let _fd = fd_guard();
     let Some(port) = port_ok(port) else {
         return EINVAL;
     };
@@ -533,6 +541,7 @@ fn udp_bind(port: u64) -> i64 {
 }
 
 fn udp_recv(fd: u64, buf: u64, cap: u64, addr: u64, try_once: u64) -> i64 {
+    let _fd = fd_guard();
     let Some(fd) = fd_index(fd) else {
         return EBADF;
     };
@@ -565,6 +574,7 @@ fn udp_recv(fd: u64, buf: u64, cap: u64, addr: u64, try_once: u64) -> i64 {
 }
 
 fn udp_send(fd: u64, buf: u64, len: u64, ip: u64, port: u64) -> i64 {
+    let _fd = fd_guard();
     let Some(fd) = fd_index(fd) else {
         return EBADF;
     };
@@ -599,6 +609,7 @@ fn udp_send(fd: u64, buf: u64, len: u64, ip: u64, port: u64) -> i64 {
 }
 
 fn tcp_connect(ip_be: u64, port: u64) -> i64 {
+    let _fd = fd_guard();
     let Some(port) = port_ok(port) else {
         return EINVAL;
     };
@@ -695,6 +706,7 @@ fn next_local_port() -> u16 {
 }
 
 fn tcp_listen(port: u64) -> i64 {
+    let _fd = fd_guard();
     let Some(port) = port_ok(port) else {
         return EINVAL;
     };
@@ -718,6 +730,7 @@ fn tcp_listen(port: u64) -> i64 {
 }
 
 fn tcp_accept(fd: u64) -> i64 {
+    let _fd = fd_guard();
     let Some(fd) = fd_index(fd) else {
         return EBADF;
     };
@@ -754,6 +767,7 @@ fn tcp_accept(fd: u64) -> i64 {
 }
 
 fn tcp_recv(fd: u64, buf: u64, cap: u64, flags: u64) -> i64 {
+    let _fd = fd_guard();
     let Some(fd) = fd_index(fd) else {
         return EBADF;
     };
@@ -780,6 +794,7 @@ fn tcp_recv(fd: u64, buf: u64, cap: u64, flags: u64) -> i64 {
 }
 
 fn tcp_send(fd: u64, buf: u64, len: u64) -> i64 {
+    let _fd = fd_guard();
     let Some(fd) = fd_index(fd) else {
         return EBADF;
     };
@@ -809,6 +824,7 @@ fn tcp_send(fd: u64, buf: u64, len: u64) -> i64 {
 }
 
 fn tcp_close(fd: u64) -> i64 {
+    let _fd = fd_guard();
     let Some(fd) = fd_index(fd) else {
         return EBADF;
     };
@@ -1322,7 +1338,12 @@ fn close_all(task: usize) {
 
 pub fn recycle_all(stack: &mut crate::net::NetworkStack) {
     for task in 0..TASKS {
-        let _lock = FD_LOCK[task].lock();
+        // Skip a slot whose table is in use. The next `drive` pass retries.
+        // Closing sockets and listen slots stay put, so nothing leaks.
+        let held = FD_LOCK[task].try_lock();
+        if !crate::fd_scope::recycle_runs_slot(held.is_some()) {
+            continue;
+        }
         recycle_task(task, stack);
     }
     trim_tcp_pool(stack);
@@ -1998,9 +2019,8 @@ fn crash_call(args: [u64; 6]) -> i64 {
         1 => crash_copy(args[1], args[2], crate::crash::status),
         2 => crash_copy(args[1], args[2], crate::crash::last_text),
         3 => crash_copy(args[1], args[2], crate::crash::list_text),
-        // Deletes the crash files. `FD` is already held. `clear` takes
-        // `FS` only. A supervisor action would have to run after this
-        // syscall returns, once `FD` is dropped.
+        // Deletes the crash files. This syscall does not hold `FD`.
+        // `clear` takes `FS` only.
         4 => crate::crash::clear(),
         _ => EINVAL,
     }

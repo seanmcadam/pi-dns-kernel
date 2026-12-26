@@ -8,7 +8,9 @@
 //!    IRQ-safe (the holder masks IRQ). The timer IRQ does not take it: it
 //!    only counts the tick and, at EL0, returns to the scheduler.
 //! 2. `FD` — that process's file-descriptor table. One lock per EL0 task.
-//!    Not IRQ-safe. A socket syscall drops it before sleeping.
+//!    Not IRQ-safe. Held only for in-memory table lookups and mutations.
+//!    A socket syscall drops it before sleeping. Slow I/O (FAT, firmware,
+//!    config, display) does not take it.
 //! 3. `CONFIG` — config records. Not IRQ-safe. May take `FS` and then `LOGQ`.
 //! 4. `FS` — the FAT volume. Not IRQ-safe. One lock, any core.
 //! 5. `LOGQ` — the log queue and the recent-log buffer. Not IRQ-safe.
@@ -57,6 +59,20 @@ impl Spin {
             core::hint::spin_loop();
         }
         SpinGuard { lock: self }
+    }
+
+    /// Take the lock if it is free. The network owner uses this so a
+    /// contended `FD` slot cannot stall core 1 for a whole `drive` pass.
+    pub fn try_lock(&self) -> Option<SpinGuard<'_>> {
+        if self
+            .locked
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            Some(SpinGuard { lock: self })
+        } else {
+            None
+        }
     }
 }
 
