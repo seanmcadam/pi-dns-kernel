@@ -297,12 +297,18 @@ fn push_symbol(buf: &mut [u8], n: &mut usize, pc: u64) {
             as u64,
         "fs_digest",
     );
+    consider(spin_lock_pc(), "spin_lock");
     push(buf, n, best);
     let delta = pc.wrapping_sub(best_at);
     if best_at != 0 && delta < 0x10000 {
         push(buf, n, "+");
         push_hex_short(buf, n, delta);
     }
+}
+
+fn spin_lock_pc() -> u64 {
+    let lock: fn(&crate::spin::Spin) -> crate::spin::SpinGuard<'_> = crate::spin::Spin::lock;
+    lock as usize as u64
 }
 
 fn push_hex_short(buf: &mut [u8], n: &mut usize, value: u64) {

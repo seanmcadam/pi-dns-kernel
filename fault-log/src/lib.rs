@@ -53,6 +53,10 @@ mod clock_seq;
 #[path = "../../kernel/src/sdhci_cmd.rs"]
 mod sdhci_cmd;
 
+#[cfg(test)]
+#[path = "../../kernel/src/fd_scope.rs"]
+mod fd_scope;
+
 #[path = "../../kernel/src/hdmi_decision.rs"]
 mod hdmi_decision;
 
