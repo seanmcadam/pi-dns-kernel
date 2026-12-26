@@ -515,7 +515,10 @@ fn read_sector(lba: u64, out: &mut [u8; 512]) -> Result<(), &'static str> {
         let _ = recover_transfer();
         return Err(err);
     }
-    copy_words_in(out);
+    if let Err(err) = copy_words_in(out) {
+        let _ = recover_transfer();
+        return Err(err);
+    }
     if let Err(err) = wait_ready(INT_DATA_DONE, fwupd::sd_xfer::READ_MS) {
         let _ = recover_transfer();
         return Err(err);
@@ -534,7 +537,10 @@ fn write_sector(lba: u64, data: &[u8; 512]) -> Result<(), &'static str> {
         let _ = recover_transfer();
         return Err(err);
     }
-    copy_words_out(data);
+    if let Err(err) = copy_words_out(data) {
+        let _ = recover_transfer();
+        return Err(err);
+    }
     // DAT0 stays low while the card programs flash. SDHC/SDXC may take
     // longer than the 500 ms read budget, especially after a burst of
     // FAT writes. A timeout here used to return without resetting the
@@ -561,7 +567,10 @@ fn read_multi(lba: u64, blocks: &mut [Block]) -> Result<(), &'static str> {
             let _ = recover_transfer();
             return Err(err);
         }
-        copy_words_in(&mut block.contents);
+        if let Err(err) = copy_words_in(&mut block.contents) {
+            let _ = recover_transfer();
+            return Err(err);
+        }
     }
     if let Err(err) = wait_ready(INT_DATA_DONE, fwupd::sd_xfer::READ_MS) {
         let _ = recover_transfer();
@@ -586,7 +595,10 @@ fn write_multi(lba: u64, blocks: &[Block]) -> Result<(), &'static str> {
             let _ = recover_transfer();
             return Err(err);
         }
-        copy_words_out(&block.contents);
+        if let Err(err) = copy_words_out(&block.contents) {
+            let _ = recover_transfer();
+            return Err(err);
+        }
     }
     if let Err(err) = wait_ready(INT_DATA_DONE, fwupd::sd_xfer::WRITE_MS) {
         let _ = recover_transfer();
@@ -596,20 +608,31 @@ fn write_multi(lba: u64, blocks: &[Block]) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn copy_words_in(out: &mut [u8; 512]) {
+fn copy_words_in(out: &mut [u8; 512]) -> Result<(), &'static str> {
+    // A DATA read while Buffer Read Enable is clear can lock the CPU on
+    // the device bus. The stall report then still names wait_interrupt,
+    // which was the last checkpoint.
+    if !fwupd::sd_xfer::buffer_ready(read(PRESENT), true) {
+        return Err("read buffer");
+    }
     for word_index in 0..128 {
         let word = read(DATA);
         let offset = word_index * 4;
         out[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
     }
+    Ok(())
 }
 
-fn copy_words_out(data: &[u8; 512]) {
+fn copy_words_out(data: &[u8; 512]) -> Result<(), &'static str> {
+    if !fwupd::sd_xfer::buffer_ready(read(PRESENT), false) {
+        return Err("write buffer");
+    }
     for word_index in 0..128 {
         let offset = word_index * 4;
         let word = u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
         write(DATA, word);
     }
+    Ok(())
 }
 
 fn note_multi() {
@@ -805,6 +828,10 @@ fn read_switch(arg: u32, out: &mut [u8; fwupd::sdhs::SWITCH_LEN]) -> Result<(), 
     if let Err(err) = wait_data(INT_READ_RDY) {
         let _ = recover_cmd();
         return Err(err);
+    }
+    if !fwupd::sd_xfer::buffer_ready(read(PRESENT), true) {
+        let _ = recover_cmd();
+        return Err("read buffer");
     }
     for word_index in 0..16 {
         let word = read(DATA);

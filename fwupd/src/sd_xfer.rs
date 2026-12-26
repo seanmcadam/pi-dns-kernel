@@ -40,6 +40,22 @@ pub const R1_STATE_PRG: u32 = 7;
 /// How often the Pi 4 wait loop refreshes the stall checkpoint.
 pub const NOTE_EVERY: u32 = 64;
 
+/// SDHCI Present State: Buffer Write Enable.
+pub const PRESENT_WRITE_EN: u32 = 1 << 10;
+/// SDHCI Present State: Buffer Read Enable.
+pub const PRESENT_READ_EN: u32 = 1 << 11;
+
+/// True when the data FIFO may be read or written. Touching `DATA`
+/// while this bit is clear can stall the CPU on the device bus, which
+/// is the hang the Pi 4 stall detector reports as `wait_interrupt`.
+pub fn buffer_ready(present: u32, read: bool) -> bool {
+    if read {
+        present & PRESENT_READ_EN != 0
+    } else {
+        present & PRESENT_WRITE_EN != 0
+    }
+}
+
 /// Convert a millisecond budget to generic-counter ticks. A zero
 /// frequency means the deadline cannot be expressed and the caller
 /// must fall back to a spin cap.
@@ -160,6 +176,18 @@ mod tests {
         // A core that notes while IRQs are masked still refreshes
         // PROG_MS. `irqs=off` only means the timer IRQ stopped.
         assert_eq!(IRQ_SILENT_MS, 1_000);
+    }
+
+    #[test]
+    fn data_fifo_is_touched_only_when_the_buffer_bit_is_set() {
+        assert!(!buffer_ready(0, true));
+        assert!(!buffer_ready(0, false));
+        assert!(buffer_ready(PRESENT_READ_EN, true));
+        assert!(!buffer_ready(PRESENT_READ_EN, false));
+        assert!(buffer_ready(PRESENT_WRITE_EN, false));
+        assert!(!buffer_ready(PRESENT_WRITE_EN, true));
+        assert!(buffer_ready(PRESENT_READ_EN | PRESENT_WRITE_EN, true));
+        assert!(buffer_ready(PRESENT_READ_EN | PRESENT_WRITE_EN, false));
     }
 
     #[test]
