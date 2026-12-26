@@ -62,6 +62,27 @@ type Mgr = VolumeManager<DiskDev, Clock, 4, 4, 1>;
 
 static FS: Mutex<Option<Mgr>> = Mutex::new(None);
 
+/// Take `FS`, noting the Pi 4 stall checkpoint while another core holds
+/// the volume. A syscall waiter has DAIF.I set, so this wait also runs
+/// with IRQs unmasked: otherwise the hang check sees `irqs=off` and a
+/// stale PC from the last EMMC poll.
+fn fs_guard() -> spin::MutexGuard<'static, Option<Mgr>> {
+    loop {
+        if let Some(guard) = FS.try_lock() {
+            return guard;
+        }
+        #[cfg(feature = "board-pi4")]
+        crate::act::note_core(crate::percpu::id());
+        core::hint::spin_loop();
+    }
+}
+
+fn with_fs_irqs<R>(body: impl FnOnce() -> R) -> R {
+    #[cfg(feature = "board-pi4")]
+    crate::act::note_core(crate::percpu::id());
+    crate::interrupts::with_irqs(body)
+}
+
 /// Where the last walk of one file stopped. Opening a file starts the
 /// FAT chain over, so a 1 KiB append at the end of a multi-megabyte list
 /// would otherwise reread every cluster. Touched only while `FS` is held.
@@ -123,6 +144,10 @@ fn forget_chain(name: &str) {
 }
 
 pub fn init() -> Result<(), FsError> {
+    with_fs_irqs(init_locked)
+}
+
+fn init_locked() -> Result<(), FsError> {
     let found = crate::board::probe_disk();
     if !found {
         log::info!("No block device, filesystem not mounted");
@@ -140,7 +165,7 @@ pub fn init() -> Result<(), FsError> {
             if let Err(err) = release(&mut mgr, volume, None, None) {
                 log::warn!("FAT mount close failed: {err}");
             }
-            *FS.lock() = Some(mgr);
+            *fs_guard() = Some(mgr);
             log::info!("FAT32 filesystem mounted");
             crate::disklog::line("sd fat mounted");
             crate::disklog::set_mounted(true);
@@ -240,7 +265,11 @@ pub fn crash_exists(name: &str) -> bool {
 
 /// Remove one `CRASH/CRASHnnn.TXT`. A missing file or directory is success.
 pub fn delete_crash(name: &str) -> Result<(), FsError> {
-    let mut guard = FS.lock();
+    with_fs_irqs(|| delete_crash_locked(name))
+}
+
+fn delete_crash_locked(name: &str) -> Result<(), FsError> {
+    let mut guard = fs_guard();
     let mgr = guard.as_mut().ok_or(FsError::NotInitialized)?;
     let volume = match mgr.open_raw_volume(VolumeIdx(0)) {
         Ok(volume) => volume,
@@ -288,7 +317,16 @@ fn with_crash_file<R>(
     create_dir: bool,
     f: impl FnOnce(&mut Mgr, RawFile) -> Result<R, FsError>,
 ) -> Result<R, FsError> {
-    let mut guard = FS.lock();
+    with_fs_irqs(|| with_crash_file_locked(name, mode, create_dir, f))
+}
+
+fn with_crash_file_locked<R>(
+    name: &str,
+    mode: Mode,
+    create_dir: bool,
+    f: impl FnOnce(&mut Mgr, RawFile) -> Result<R, FsError>,
+) -> Result<R, FsError> {
+    let mut guard = fs_guard();
     let mgr = guard.as_mut().ok_or(FsError::NotInitialized)?;
     let volume = match mgr.open_raw_volume(VolumeIdx(0)) {
         Ok(volume) => volume,
@@ -508,7 +546,7 @@ pub fn write_named(name: &str, data: &[u8], append: bool) -> Result<(), FsError>
 }
 
 pub fn append_log(message: &str) {
-    if FS.lock().is_none() {
+    if fs_guard().is_none() {
         return;
     }
     if crate::task::log_live() {
@@ -668,7 +706,15 @@ fn with_file<R>(
     mode: Mode,
     f: impl FnOnce(&mut Mgr, RawFile) -> Result<R, FsError>,
 ) -> Result<R, FsError> {
-    let mut guard = FS.lock();
+    with_fs_irqs(|| with_file_locked(name, mode, f))
+}
+
+fn with_file_locked<R>(
+    name: &str,
+    mode: Mode,
+    f: impl FnOnce(&mut Mgr, RawFile) -> Result<R, FsError>,
+) -> Result<R, FsError> {
+    let mut guard = fs_guard();
     let mgr = guard.as_mut().ok_or(FsError::NotInitialized)?;
     let volume = match mgr.open_raw_volume(VolumeIdx(0)) {
         Ok(volume) => volume,
@@ -707,7 +753,13 @@ fn with_file<R>(
 fn with_dir<R>(
     f: impl FnOnce(&mut Mgr, embedded_sdmmc::RawDirectory) -> Result<R, FsError>,
 ) -> Result<R, FsError> {
-    let mut guard = FS.lock();
+    with_fs_irqs(|| with_dir_locked(f))
+}
+
+fn with_dir_locked<R>(
+    f: impl FnOnce(&mut Mgr, embedded_sdmmc::RawDirectory) -> Result<R, FsError>,
+) -> Result<R, FsError> {
+    let mut guard = fs_guard();
     let mgr = guard.as_mut().ok_or(FsError::NotInitialized)?;
     let volume = match mgr.open_raw_volume(VolumeIdx(0)) {
         Ok(volume) => volume,

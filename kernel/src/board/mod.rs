@@ -374,6 +374,12 @@ pub fn disk() -> DiskDev {
     <Active as Board>::disk()
 }
 
+/// Pi 4 EMMC wait loop. The stall report names this PC.
+#[cfg(feature = "board-pi4")]
+pub fn emmc_wait_pc() -> u64 {
+    pi4::emmc_wait_pc()
+}
+
 pub fn handle_irq(id: u32) -> IrqHit {
     <Active as Board>::handle_irq(id)
 }

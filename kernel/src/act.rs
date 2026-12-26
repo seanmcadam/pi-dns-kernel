@@ -297,6 +297,7 @@ fn push_symbol(buf: &mut [u8], n: &mut usize, pc: u64) {
             as u64,
         "fs_digest",
     );
+    consider(crate::board::emmc_wait_pc(), "emmc_wait");
     consider(spin_lock_pc(), "spin_lock");
     push(buf, n, best);
     let delta = pc.wrapping_sub(best_at);
