@@ -14,16 +14,26 @@ static AT: AtomicU64 = AtomicU64::new(0);
 /// `0` idle, `1` shutdown pending, `2` reboot pending, `3` shutdown refused,
 /// `4` reboot refused, `5` tryboot pending, `6` tryboot refused.
 /// Action `1` or `2` queues shutdown or reboot. Action `3` queues a tryboot
-/// reboot. Only the HTTP task may call this. `1` means a request is already
-/// waiting.
+/// reboot. The HTTP task may request any of those. The watchdog task may
+/// request only a normal reboot. `1` means a request is already waiting.
 pub fn request(action: u8) -> i64 {
-    if !blocklist::gate::permit(crate::percpu::slot(), blocklist::gate::Op::Power) {
+    let slot = crate::percpu::slot();
+    let http = blocklist::gate::permit(slot, blocklist::gate::Op::Power);
+    let watchdog = blocklist::gate::permit(slot, blocklist::gate::Op::WatchdogReboot);
+    if !http && !watchdog {
         return blocklist::gate::refusal(blocklist::gate::Op::Power);
     }
     if action == 0 {
+        if !http {
+            return blocklist::gate::refusal(blocklist::gate::Op::Power);
+        }
         return status() as i64;
     }
-    if action != 1 && action != 2 && action != 3 {
+    if watchdog && !http {
+        if action != 2 {
+            return blocklist::gate::refusal(blocklist::gate::Op::WatchdogReboot);
+        }
+    } else if action != 1 && action != 2 && action != 3 {
         return -4;
     }
     if CMD

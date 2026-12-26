@@ -26,15 +26,17 @@ pub const HDMI: usize = 6;
 pub const BLOCK: usize = 7;
 /// Supervisor slot of the NTP task.
 pub const NTP: usize = 8;
+/// Supervisor slot of the ping-watchdog task.
+pub const WATCHDOG: usize = 9;
 /// How many supervisor slots there are.
-pub const SLOTS: usize = 9;
+pub const SLOTS: usize = 10;
 
 /// Live-flag for `slot`. `live` is in slot order: DNS, HTTP, spin, log,
-/// telnet, VNC, HDMI, block, NTP. An unknown slot is not live.
+/// telnet, VNC, HDMI, block, NTP, watchdog. An unknown slot is not live.
 /// `BLOCK` reads `live[BLOCK]`, including when `live[HTTP]` is false.
 pub fn slot_is_live(slot: usize, live: [bool; SLOTS]) -> bool {
     match slot {
-        DNS | HTTP | SPIN | LOG | TELNET | VNC | HDMI | BLOCK | NTP => live[slot],
+        DNS | HTTP | SPIN | LOG | TELNET | VNC | HDMI | BLOCK | NTP | WATCHDOG => live[slot],
         _ => false,
     }
 }
@@ -53,7 +55,7 @@ const _: () = assert!(DNS == super::random::DNS_SLOT);
 const _: () = assert!(BLOCK == super::random::BLOCK_SLOT);
 const _: () = assert!(HTTP == super::download::HTTP_SLOT);
 const _: () = assert!(BLOCK == super::download::BLOCK_SLOT_NUM);
-const _: () = assert!(SLOTS == 9);
+const _: () = assert!(SLOTS == 10);
 
 /// One gated operation. The names are the syscall, or one op of a syscall
 /// whose other ops are reads.
@@ -150,6 +152,12 @@ pub enum Op {
     /// Syscall 17. No EL0 task calls it. The DNS task publishes the live
     /// count through syscall 53. Refused for every slot.
     SetCacheEntries,
+    /// Syscall 87 ops 0–4. `watchdog-el0` reads the view, sends and polls
+    /// ICMP, publishes status, and parks. Already `-4`.
+    Watchdog,
+    /// Syscall 58 action 2 from slot 9, or syscall 87 op 6. Watchdog
+    /// timeout reboot. Shutdown and tryboot stay HTTP-only.
+    WatchdogReboot,
 }
 
 /// `true` when `slot` is one of the tasks that call `op` today.
@@ -196,6 +204,7 @@ const fn allow_mask(op: Op) -> u16 {
         | Op::BlockPost => bit(HTTP),
         Op::FileWrite | Op::LogReload | Op::LogEmit | Op::LogPublish => bit(LOG),
         Op::NtpSet | Op::NtpWake => bit(NTP),
+        Op::Watchdog | Op::WatchdogReboot => bit(WATCHDOG),
         Op::HdmiIo => bit(HDMI),
         Op::CacheTake
         | Op::SetCacheStats
@@ -356,6 +365,7 @@ mod tests {
             | Op::BlockPost => &[HTTP],
             Op::FileWrite | Op::LogReload | Op::LogEmit | Op::LogPublish => &[LOG],
             Op::NtpSet | Op::NtpWake => &[NTP],
+            Op::Watchdog | Op::WatchdogReboot => &[WATCHDOG],
             Op::HdmiIo => &[HDMI],
             Op::CacheTake
             | Op::SetCacheStats
@@ -369,7 +379,7 @@ mod tests {
         }
     }
 
-    fn all_ops() -> [Op; 38] {
+    fn all_ops() -> [Op; 40] {
         [
             Op::Fw,
             Op::ConfigWrite,
@@ -409,12 +419,14 @@ mod tests {
             Op::BlockFinish,
             Op::Random,
             Op::SetCacheEntries,
+            Op::Watchdog,
+            Op::WatchdogReboot,
         ]
     }
 
     #[test]
     fn each_op_accepts_only_its_callers() {
-        assert_eq!(all_ops().len(), 38);
+        assert_eq!(all_ops().len(), 40);
         for op in all_ops() {
             let allow = callers(op);
             for slot in 0..SLOTS {
@@ -474,6 +486,12 @@ mod tests {
         assert!(permit(DNS, Op::Random));
         assert!(permit(BLOCK, Op::Random));
         assert!(!permit(HTTP, Op::Random));
+        assert!(permit(WATCHDOG, Op::Watchdog));
+        assert!(permit(WATCHDOG, Op::WatchdogReboot));
+        assert!(!permit(HTTP, Op::Watchdog));
+        assert!(!permit(HTTP, Op::WatchdogReboot));
+        assert!(!permit(WATCHDOG, Op::Power));
+        assert!(permit(HTTP, Op::Power));
     }
 
     #[test]
@@ -579,6 +597,7 @@ mod tests {
         assert!(live.contains("resume(DNS_SLOT, addr_of_mut!(TASK))"));
         assert!(live.contains("resume(HTTP_SLOT, addr_of_mut!(HTTP_TASK))"));
         assert!(live.contains("resume(BLOCK_SLOT, addr_of_mut!(BLOCK_TASK))"));
+        assert!(live.contains("WATCHDOG_SLOT"));
         assert!(!live.contains("resume(BLOCK_SLOT, addr_of_mut!(BLOCK_TASK), false)"));
         assert!(!live.contains("resume(HTTP_SLOT, addr_of_mut!(HTTP_TASK), false)"));
         assert!(live.contains("BLOCK_LIVE"));

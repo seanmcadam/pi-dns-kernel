@@ -23,8 +23,8 @@ The Pi 4 image is the one that runs on the board: PL011, EMMC, GENET, the firmwa
 3. First-fit allocator (2 MiB, frees and coalesces), logger, ARM virtual timer, GIC. DNS block-list halves are allocated from a board hash pool of unused RAM, sized to the list being built. A rebuild keeps the published half until the new half is sealed, then swaps and returns the old half. An allocation that would exceed the pool fails and leaves the published half in place. `.block` stays reserved (32 MiB on Pi 4 and Pi 5, 16 MiB on virt) so the Pi 4 scanout does not move. The pool starts after that scanout on Pi 4 (`0x0680_0000` to the GPU split at `0x3B40_0000`), after `.block` on Pi 5 (`0x0600_0000` to the firmware reserve at `0x3F80_0000`), and after `.block` on virt (`0x4400_0000` to guest RAM end `0x6000_0000`).
 4. Secondary cores. Virt and Pi 5 use PSCI `CPU_ON` (`0xC4000003`). Virt's conduit is HVC. With `-M virt,virtualization=on` that HVC stops at EL2 and the extra cores stay offline. The default virt machine has no EL2, so `-smp 4` brings all four up. Pi 5 uses SMC and affinity `cpu << 8`. Pi 4 does not use PSCI. It writes the spin-table release words at `0xE0`, `0xE8`, and `0xF0` (core n at `0xD8 + 8*n`), cleans the line, and sends an event. If the firmware stub is not parked on those words, the stores hit RAM and the extra cores stay offline.
 5. A short EL0 boot test, then the FAT volume, Pi 4 `HDMISHUT.TXT`, firmware scrub and boot report, and `CONFIG.JSN`. When blocking is on and a URL is enabled, a valid `BLOCK.DB` is published into an allocated half before the block task starts. A missing, truncated, bad, or oversized image is not published. The DNS task is not running during that read.
-6. The NIC. A missing device skips DNS, HTTP, telnet, and NTP. The log task and the block task still start. That is the raspi4b case and the Pi 5 image.
-7. Supervisor slots: log, then the block task (it loads the on-disk lists before any fetch), then DNS, HTTP, telnet, and NTP when the NIC is up, VNC when `display.vnc` is 1, and the EL0 HDMI process when `display.hdmi` is 1 and the board has a controller. DNS reads the published sorted half and does not take the rebuild lock. It fails open when the block task is down or that half is unpublished. If `BLOCK.DB` was published, lookups use it while a source rebuild fills the other half. A complete cache still replaces that image. A boot with no complete cache leaves the saved image in place. After a publish, the kernel writes the new image to `BLKDB.TMP` and renames it to `BLOCK.DB`. The on-disk header is the 32-byte `BLKDB1` layout in `blocklist::compact`. A block-task fault is logged and does not halt the kernel.
+6. The NIC. A missing device skips DNS, HTTP, telnet, NTP, and watchdog. The log task and the block task still start. That is the raspi4b case and the Pi 5 image.
+7. Supervisor slots: log, then the block task (it loads the on-disk lists before any fetch), then DNS, HTTP, telnet, NTP, and watchdog when the NIC is up, VNC when `display.vnc` is 1, and the EL0 HDMI process when `display.hdmi` is 1 and the board has a controller. DNS reads the published sorted half and does not take the rebuild lock. It fails open when the block task is down or that half is unpublished. If `BLOCK.DB` was published, lookups use it while a source rebuild fills the other half. A complete cache still replaces that image. A boot with no complete cache leaves the saved image in place. After a publish, the kernel writes the new image to `BLKDB.TMP` and renames it to `BLOCK.DB`. The on-disk header is the 32-byte `BLKDB1` layout in `blocklist::compact`. A block-task fault is logged and does not halt the kernel.
 8. The poll loop drives the NIC, the user tasks, the power command, and the firmware pump. On Pi 4 a stall checkpoint halts, and does not reboot, if the network owner stays inside one poll.
 
 Each core has its own stack, its own virtual timer, and its own GIC CPU interface. `TPIDR_EL1` holds that core's current thread. The published tick count is core 0's 100 Hz counter. The other cores preempt and do not add to it. Uptime is `CNTVCT` since boot, because QEMU does not clear the counter on reset.
@@ -42,7 +42,7 @@ TTBR0 holds only the user window, in its own page tables:
 - heap `0x1_000A_0000`, 1536 KiB
 - stack `0x1_0022_0000`, 64 KiB
 
-Those four sizes are the largest window. DNS, HTTP, and the block task (slots 0, 1, and 7) map all of it. Log, telnet, VNC, HDMI, and NTP map 128 KiB of code and 4 KiB of data; their heaps are 0, 256 KiB, 1280 KiB, 16 KiB, and 0. The spinner maps one code page and one stack page. `fault_log::slot_span` is that table. `map_user_window`, `map_user_sized`, and `map_user_stub` install those lengths and refuse a caller that passes different ones. `user_slice_ok` and `user_write_ok` accept a range only when it sits in the calling slot's span and misses that slot's guard pages. A socket copy-out checks the job's slot instead: the network core installs that task's TTBR0 while its percpu slot may still be whoever ran last. A pointer in the unmapped tail returns `-2` and is not read. Each slot still has its own TTBR0, so one task cannot name another's pages.
+Those four sizes are the largest window. DNS, HTTP, and the block task (slots 0, 1, and 7) map all of it. Log, telnet, VNC, HDMI, NTP, and watchdog map 128 KiB of code and 4 KiB of data; their heaps are 0, 256 KiB, 1280 KiB, 16 KiB, 0, and 0. The spinner maps one code page and one stack page. `fault_log::slot_span` is that table. `map_user_window`, `map_user_sized`, and `map_user_stub` install those lengths and refuse a caller that passes different ones. `user_slice_ok` and `user_write_ok` accept a range only when it sits in the calling slot's span and misses that slot's guard pages. A socket copy-out checks the job's slot instead: the network core installs that task's TTBR0 while its percpu slot may still be whoever ran last. A pointer in the unmapped tail returns `-2` and is not read. Each slot still has its own TTBR0, so one task cannot name another's pages.
 
 User pages are non-global. Threads of one process share that process's TTBR0 root and ASID. A switch between those threads does not flush the TLB. A map change uses `tlbi vmalle1is` and `dsb ish`. EL0 cannot walk TTBR1, so a user access to kernel memory faults and kills that task. PAN is enabled when the CPU implements it.
 
@@ -59,8 +59,9 @@ Supervised slots:
 | 6 | HDMI | 7 | `display.hdmi` is 1 and the board has HDMI |
 | 7 | block | 8 | always, before DNS |
 | 8 | NTP | 9 | with a NIC |
+| 9 | watchdog | 10 | with a NIC |
 
-The boot self-test runs on slot 0 with ASID 1, then DNS reuses that id. The kernel keeps the NIC, the smoltcp sockets, storage, and the config. A task yields when a socket would block. A timer IRQ at EL0 returns to the poll loop after two 10 ms ticks. The supervisor restarts dns, http, log, telnet, block, ntp, and an armed spinner. The delay starts at 100 ms and doubles up to 10 seconds, and it resets after 60 healthy seconds. Five deaths in 60 seconds leave that service down. Config is not touched. `GET /debug` shows each service, free user pages, held ASIDs, and open fds.
+The boot self-test runs on slot 0 with ASID 1, then DNS reuses that id. The kernel keeps the NIC, the smoltcp sockets, storage, and the config. A task yields when a socket would block. A timer IRQ at EL0 returns to the poll loop after two 10 ms ticks. The supervisor restarts dns, http, log, telnet, block, ntp, watchdog, and an armed spinner. The delay starts at 100 ms and doubles up to 10 seconds, and it resets after 60 healthy seconds. Five deaths in 60 seconds leave that service down. Config is not touched. `GET /debug` shows each service, free user pages, held ASIDs, and open fds.
 
 Syscall numbers are in `x8`, arguments in `x0`–`x5`, and the result in `x0`. A pointer outside the calling task's mapped span returns `-2` and is not touched. A store into user code is the same. `-1` is an unknown number, `-3` a bad fd, `-4` a bad argument, `-5` I/O, `-6` too many fds or threads, `-7` text that does not fit, and `-11` means try again. Packet and config buffers are at most 4096 bytes. Each task has 24 fds.
 
@@ -121,6 +122,7 @@ Syscall numbers are in `x8`, arguments in `x0`–`x5`, and the result in `x0`. A
 | 84 | `random`. DNS and block tasks. 1..=32 bytes. Any other task gets `-4` and the generator is not read |
 | 85 | `ntp`. Op 0 copies the view. Op 1 installs one sample, NTP task only. Op 2 holds that task until `time_ms` reaches the deadline |
 | 86 | `setup`. First-boot password setup. Op 0 returns 1 while setup is active. Op 1 stores the password. HTTP task only for op 1. Absent (`-1`) unless the kernel is built with `first-boot-setup` |
+| 87 | `watchdog`. Op 0 copies the view. Ops 1–4 and 6 are the watchdog task. Op 5 copies status |
 
 ### Who may change the machine
 
@@ -148,6 +150,7 @@ Power, boot arm, crash arm, crash clear, VNC control, and the HDMI mailbox alrea
 | 33 `file_write` | log | -4 | `log-el0` appends `LOG.TXT` |
 | 45 `log_reload`, 30 `log_emit`, 39 `log_publish` | log | -4 | `log-el0` |
 | 85 op 1 clock sample, op 2 wake | NTP | -4 | `ntp-el0` |
+| 87 ops 0–4 and 6, and syscall 58 action 2 from slot 9 | watchdog | -4 | `watchdog-el0`. HTTP keeps syscall 58 for shutdown, reboot, and tryboot |
 | 55 ops 0–3 HDMI mailbox and framebuffer | HDMI | -3 | `hdmi-el0`. Ops 4–7 are reads |
 | 54 op 1 cache take, 53 cache stats, 57 top-N, 65 load, 60 upstream health, 83 op 1 query book | DNS | -4 | `dns-el0` |
 | 80 ops 0, 1, 2, 6, 8, 9, 13, 14, 17, 20, 21 | block | -4 | `block-el0` rebuild, list files, and the download slot |
@@ -336,6 +339,7 @@ Every JSON document has `version` 1. It is accepted only when it is well formed,
 - `dns`: `cache_size`, `cache_reap_interval_secs`, `upstreams` (1..=8), `blocklist` (0..=32), `records` (0..=64). Optional `probe_interval_secs`.
 - `http`: `port`, `username`, `password`.
 - `display`: `vnc`, `vnc_port`, `vnc_password` (at most 8 bytes), `hdmi`. Optional `hdmi_reset` (omitted from the file when 0), `hdmi_skip_phy_powerdown`, `hdmi_warm_reboot_mode`, `hdmi_reboot_notify`, `hdmi_warm_rebringup`, `hdmi_hpd_wait_ms`, `hdmi_warm_fw_reprobe`, `hdmi_warm_native`.
+- `watchdog`: optional. `enabled` 0 or 1, `target` IPv4, `interval_secs` 5..=300, `timeout_secs` 60..=86400 and at least twice the interval, `boot_grace_secs` 30..=600. Missing means disabled. The saved file omits the object while those defaults hold.
 
 `LOG.JSN` is `version`, `max_bytes` (4096..=65536), and `archives` (0..=16). The default is 4096 bytes and 3 archives.
 

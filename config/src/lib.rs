@@ -22,6 +22,7 @@ use alloc::vec::Vec;
 
 pub mod first_boot;
 pub mod main_load;
+pub mod watchdog;
 
 pub const SCHEMA_VERSION: u64 = 1;
 pub const UPLOAD_MAX: usize = 4096;
@@ -146,6 +147,10 @@ pub const NTP_INTERVAL_MIN: u64 = 30;
 pub const NTP_INTERVAL_MAX: u64 = 86_400;
 pub const NTP_INTERVAL_DEFAULT: u64 = 3_600;
 pub const NTP_DEFAULT_SERVERS: &[&str] = &["0.pool.ntp.org", "1.pool.ntp.org", "2.pool.ntp.org"];
+/// Ping watchdog. Missing `watchdog` means disabled, interval 30 s, timeout
+/// 900 s, and a 60 s boot grace. The object is omitted from `CONFIG.JSN`
+/// while those defaults hold and the watchdog stays off.
+pub const WATCHDOG_TARGET_MAX: usize = 15;
 /// Downloaded block lists. Missing `block` means off, no URLs, a 24 hour
 /// refresh, and an empty allow list. `dns.blocklist` is still the small
 /// exact-name list and is unrelated.
@@ -829,6 +834,46 @@ const BOARD_FIELDS: &[Field] = &[Field {
     kind: FieldKind::U64 { min: 0, max: 1 },
 }];
 
+const WATCHDOG_FIELDS: &[Field] = &[
+    Field {
+        name: "enabled",
+        required: true,
+        kind: FieldKind::U64 { min: 0, max: 1 },
+    },
+    Field {
+        name: "target",
+        required: true,
+        kind: FieldKind::Str {
+            min: 0,
+            max: WATCHDOG_TARGET_MAX,
+        },
+    },
+    Field {
+        name: "interval_secs",
+        required: true,
+        kind: FieldKind::U64 {
+            min: watchdog::INTERVAL_MIN,
+            max: watchdog::INTERVAL_MAX,
+        },
+    },
+    Field {
+        name: "timeout_secs",
+        required: true,
+        kind: FieldKind::U64 {
+            min: watchdog::TIMEOUT_MIN,
+            max: watchdog::TIMEOUT_MAX,
+        },
+    },
+    Field {
+        name: "boot_grace_secs",
+        required: true,
+        kind: FieldKind::U64 {
+            min: watchdog::GRACE_MIN,
+            max: watchdog::GRACE_MAX,
+        },
+    },
+];
+
 const MAIN_FIELDS: &[Field] = &[
     Field {
         name: "version",
@@ -872,6 +917,11 @@ const MAIN_FIELDS: &[Field] = &[
         name: "board",
         required: false,
         kind: FieldKind::Object(BOARD_FIELDS),
+    },
+    Field {
+        name: "watchdog",
+        required: false,
+        kind: FieldKind::Object(WATCHDOG_FIELDS),
     },
 ];
 
@@ -1309,6 +1359,7 @@ pub fn accept_main(text: &str) -> Result<String, Error> {
     check(&value, main_fields())?;
     check_ntp(&value)?;
     check_block(&value)?;
+    check_watchdog(&value)?;
     check_records(&value)?;
     check_network(&value)?;
     format_document(&value)
@@ -1951,6 +2002,55 @@ pub fn parse_ntp_server(text: &str) -> Option<NtpHost> {
     })
 }
 
+/// `watchdog.target` is a strict IPv4 literal when the watchdog is on.
+/// An empty target is allowed only while `enabled` is 0. `timeout_secs`
+/// must be at least twice `interval_secs`.
+pub fn check_watchdog(value: &Value) -> Result<(), Error> {
+    let Some(watchdog) = value.get("watchdog") else {
+        return Ok(());
+    };
+    let enabled = watchdog.get("enabled").and_then(Value::as_u64).unwrap_or(0) != 0;
+    let target = watchdog.get("target").and_then(Value::as_str).unwrap_or("");
+    if enabled {
+        if ipv4(target).is_none() {
+            return Err(Error::new("watchdog.target", "expected ipv4 address"));
+        }
+    } else if !target.is_empty() && ipv4(target).is_none() {
+        return Err(Error::new("watchdog.target", "expected ipv4 address"));
+    }
+    let interval = watchdog
+        .get("interval_secs")
+        .and_then(Value::as_u64)
+        .unwrap_or(watchdog::INTERVAL_DEFAULT);
+    let timeout = watchdog
+        .get("timeout_secs")
+        .and_then(Value::as_u64)
+        .unwrap_or(watchdog::TIMEOUT_DEFAULT);
+    if !watchdog::timeout_covers_interval(timeout, interval) {
+        return Err(Error::new(
+            "watchdog.timeout_secs",
+            "timeout_secs must be at least twice interval_secs",
+        ));
+    }
+    Ok(())
+}
+
+/// True when the optional `watchdog` object is absent or still at the
+/// disabled defaults, so a save can omit the key.
+pub fn watchdog_is_default(
+    enabled: bool,
+    target: &str,
+    interval: u64,
+    timeout: u64,
+    grace: u64,
+) -> bool {
+    !enabled
+        && target.is_empty()
+        && interval == watchdog::INTERVAL_DEFAULT
+        && timeout == watchdog::TIMEOUT_DEFAULT
+        && grace == watchdog::GRACE_DEFAULT
+}
+
 pub fn check_ntp(value: &Value) -> Result<(), Error> {
     let Some(ntp) = value.get("ntp") else {
         return Ok(());
@@ -2405,6 +2505,49 @@ mod tests {
             ..wait
         };
         assert_eq!(net_watch(dhcp), "idle");
+    }
+
+    #[test]
+    fn watchdog_section_defaults_bounds_and_target() {
+        let sample = sample_config("");
+        check(&parse(&sample).unwrap(), main_fields()).unwrap();
+        check_watchdog(&parse(&sample).unwrap()).unwrap();
+        let with = |body: &str| {
+            let mut text = sample.clone();
+            text.pop();
+            text.push_str(",\"watchdog\":");
+            text.push_str(body);
+            text.push('}');
+            text
+        };
+        let ok = with(
+            r#"{"enabled":1,"target":"10.0.2.2","interval_secs":30,"timeout_secs":900,"boot_grace_secs":60}"#,
+        );
+        check(&parse(&ok).unwrap(), main_fields()).unwrap();
+        check_watchdog(&parse(&ok).unwrap()).unwrap();
+        let disabled_empty = with(
+            r#"{"enabled":0,"target":"","interval_secs":30,"timeout_secs":900,"boot_grace_secs":60}"#,
+        );
+        check_watchdog(&parse(&disabled_empty).unwrap()).unwrap();
+        let bad_target = with(
+            r#"{"enabled":1,"target":"","interval_secs":30,"timeout_secs":900,"boot_grace_secs":60}"#,
+        );
+        assert!(check_watchdog(&parse(&bad_target).unwrap()).is_err());
+        let host = with(
+            r#"{"enabled":1,"target":"gateway.local","interval_secs":30,"timeout_secs":900,"boot_grace_secs":60}"#,
+        );
+        assert!(check_watchdog(&parse(&host).unwrap()).is_err());
+        let short = with(
+            r#"{"enabled":1,"target":"10.0.2.2","interval_secs":30,"timeout_secs":50,"boot_grace_secs":60}"#,
+        );
+        assert!(check(&parse(&short).unwrap(), main_fields()).is_err());
+        let tight = with(
+            r#"{"enabled":1,"target":"10.0.2.2","interval_secs":40,"timeout_secs":60,"boot_grace_secs":60}"#,
+        );
+        assert!(check_watchdog(&parse(&tight).unwrap()).is_err());
+        assert!(watchdog_is_default(false, "", 30, 900, 60));
+        assert!(!watchdog_is_default(true, "10.0.2.2", 30, 900, 60));
+        assert!(!watchdog_is_default(false, "", 60, 900, 60));
     }
 
     #[test]

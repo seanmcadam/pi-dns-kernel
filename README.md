@@ -155,6 +155,7 @@ The user program puts the number in `x8`, arguments in `x0`–`x5`, and reads th
 | 84 | `random(ptr, cap)` | DNS and block tasks. `n` bytes, `cap` is 1..=32. Any other task gets `-4` and the generator is not read |
 | 85 | `ntp(op, ptr, len)` | op 0 copies the NTP view. Op 1 installs one sample, NTP task only. Op 2 is `ntp(2, deadline_ms)` and holds that task until `time_ms` reaches the deadline |
 | 86 | `setup(op, ...)` | first-boot password setup. Op 0 returns 1 while setup is active. Op 1 stores the password. HTTP task only for op 1. A build without `first-boot-setup` returns `-1` |
+| 87 | `watchdog(op, ...)` | op 0 copies the view, watchdog task only. Ops 1–4 send, poll, publish, and park. Op 5 copies status. Op 6 queues a normal reboot |
 | other | | `-1` |
 
 Errors: `-1` unknown number, `-2` bad pointer, `-3` bad fd, `-4` bad argument, `-5` I/O, `-6` too many fds or threads, `-7` the config text does not fit, `-11` try again. Packet and config buffers are at most 4096 bytes. Each task has 24 fds. `tcp_recv`'s fourth argument is `1` to return `-11` instead of sleeping. Telnet listens on guest port 23. `run-local.sh` forwards host port 2323 (`TELNET_HOST_PORT`).
@@ -162,6 +163,8 @@ Errors: `-1` unknown number, `-2` bad pointer, `-3` bad fd, `-4` bad argument, `
 `POST /block` edits `BLOCK.JSN` when `op` is `add`, `enable`, `note`, `remove`, or `settings`. `op=fetch` does not write that file. With no `url` it downloads every enabled list. With `url` it downloads that list. Both need the csrf field, the same token as the other block forms. `GET /block` does not download. The page has one Download now button for every enabled and disabled row, named by that row's URL, and one button that downloads every list that is on. A missing or disabled list is refused. A second click while a download is queued or running does not start another fetch. `/status` adds `block_fetch` and a `fetch` field on each `block_urls` row (`idle`, `queued`, or `running`).
 
 `ntp-el0` is slot 8. It uses UDP 12300 and UDP 123, not the DNS sockets. The kernel keeps the clock.
+
+`watchdog-el0` is slot 9. It pings `watchdog.target` and reboots when replies stay missing past `timeout_secs`. Disabled unless `CONFIG.JSN` enables it.
 
 ### Pi 4 image
 - Linked at `0xFFFF000000080000`. The firmware loads the raw image at physical `0x80000`.

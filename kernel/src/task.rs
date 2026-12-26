@@ -1,4 +1,4 @@
-//! Nine EL0 slots. The boot self-test runs on slot 0, then DNS reuses it.
+//! Ten EL0 slots. The boot self-test runs on slot 0, then DNS reuses it.
 //!
 //! Each task has its own user pages, TTBR0 root, ASID, kernel stack, and fd
 //! table. They share the virtual window at `0x1_0000_0000`. Switching tasks
@@ -13,7 +13,7 @@
 //! count, and it now does so across a preemption.
 //!
 //! Syscall number in x8, arguments in x0-x5, result in x0. `syscall` handles
-//! 0 through 42, 44 through 86, and 43 in a lab build. An unknown number
+//! 0 through 42, 44 through 87, and 43 in a lab build. An unknown number
 //! returns -1. A log pointer outside the user window returns -2. Neither
 //! path faults.
 
@@ -30,6 +30,7 @@ const LOG_BIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/log.bin"));
 const TELNET_BIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/telnet.bin"));
 const VNC_BIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vnc.bin"));
 const NTP_BIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ntp.bin"));
+const WATCHDOG_BIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/watchdog.bin"));
 include!(concat!(env!("OUT_DIR"), "/dns_meta.rs"));
 include!(concat!(env!("OUT_DIR"), "/block_meta.rs"));
 include!(concat!(env!("OUT_DIR"), "/http_meta.rs"));
@@ -37,6 +38,7 @@ include!(concat!(env!("OUT_DIR"), "/log_meta.rs"));
 include!(concat!(env!("OUT_DIR"), "/telnet_meta.rs"));
 include!(concat!(env!("OUT_DIR"), "/vnc_meta.rs"));
 include!(concat!(env!("OUT_DIR"), "/ntp_meta.rs"));
+include!(concat!(env!("OUT_DIR"), "/watchdog_meta.rs"));
 
 const RESUME: u64 = 0;
 const YIELD: u64 = 1;
@@ -169,6 +171,7 @@ pub fn is_kstack_guard_va(va: u64) -> bool {
             || task_guard(addr_of!(HDMI_TASK), page)
             || task_guard(addr_of!(BLOCK_TASK), page)
             || task_guard(addr_of!(NTP_TASK), page)
+            || task_guard(addr_of!(WATCHDOG_TASK), page)
         {
             return true;
         }
@@ -229,6 +232,7 @@ static mut VNC_LIVE: bool = false;
 static mut HDMI_LIVE: bool = false;
 static mut BLOCK_LIVE: bool = false;
 static mut NTP_LIVE: bool = false;
+static mut WATCHDOG_LIVE: bool = false;
 
 pub const DNS_SLOT: usize = 0;
 pub const HTTP_SLOT: usize = 1;
@@ -239,7 +243,8 @@ pub const VNC_SLOT: usize = 5;
 pub const HDMI_SLOT: usize = 6;
 pub const BLOCK_SLOT: usize = 7;
 pub const NTP_SLOT: usize = 8;
-const TASK_SLOTS: usize = 9;
+pub const WATCHDOG_SLOT: usize = 9;
+const TASK_SLOTS: usize = 10;
 
 // `blocklist::gate` is the allow list for syscalls that change the card,
 // the clock, power, or another task. These numbers are that list's slots.
@@ -252,6 +257,7 @@ const _: () = assert!(VNC_SLOT == blocklist::gate::VNC);
 const _: () = assert!(HDMI_SLOT == blocklist::gate::HDMI);
 const _: () = assert!(BLOCK_SLOT == blocklist::gate::BLOCK);
 const _: () = assert!(NTP_SLOT == blocklist::gate::NTP);
+const _: () = assert!(WATCHDOG_SLOT == blocklist::gate::WATCHDOG);
 const _: () = assert!(TASK_SLOTS == blocklist::gate::SLOTS);
 
 const LOG_CODE_BYTES: usize = crate::fault_log::slot_span(LOG_SLOT).code as usize;
@@ -268,6 +274,9 @@ const VNC_STACK_BYTES: usize = crate::fault_log::slot_span(VNC_SLOT).stack as us
 const NTP_CODE_BYTES: usize = crate::fault_log::slot_span(NTP_SLOT).code as usize;
 const NTP_DATA_BYTES: usize = crate::fault_log::slot_span(NTP_SLOT).data as usize;
 const NTP_STACK_BYTES: usize = crate::fault_log::slot_span(NTP_SLOT).stack as usize;
+const WATCHDOG_CODE_BYTES: usize = crate::fault_log::slot_span(WATCHDOG_SLOT).code as usize;
+const WATCHDOG_DATA_BYTES: usize = crate::fault_log::slot_span(WATCHDOG_SLOT).data as usize;
+const WATCHDOG_STACK_BYTES: usize = crate::fault_log::slot_span(WATCHDOG_SLOT).stack as usize;
 
 const _: () = assert!(
     crate::board::HDMI_CODE_BYTES as u64 == crate::fault_log::slot_span(HDMI_SLOT).code
@@ -643,6 +652,20 @@ fn syscall() -> u64 {
             ctx.x[0] = crate::user_fd::call(num, args);
             RESUME
         }
+        87 => {
+            let args = [ctx.x[0], ctx.x[1], ctx.x[2], ctx.x[3], ctx.x[4], ctx.x[5]];
+            ctx.x[0] = crate::user_fd::call(num, args);
+            if let Some(id) = crate::net::service::take_posted() {
+                return match crate::net::service::wait(id) {
+                    crate::net::service::Wait::Ready(result) => {
+                        ctx.x[0] = result;
+                        RESUME
+                    }
+                    crate::net::service::Wait::Sleep => BLOCK,
+                };
+            }
+            RESUME
+        }
         79 => {
             let args = [ctx.x[0], ctx.x[1], ctx.x[2], ctx.x[3], ctx.x[4], ctx.x[5]];
             ctx.x[0] = crate::user_fd::call(num, args);
@@ -934,6 +957,21 @@ static mut NTP_MEM: NtpMem = NtpMem {
     code: [0; NTP_CODE_BYTES],
     data: [0; NTP_DATA_BYTES],
     stack: [0; NTP_STACK_BYTES],
+};
+
+static mut WATCHDOG_TASK: Task = blank_task();
+
+#[repr(C, align(4096))]
+struct WatchdogMem {
+    code: [u8; WATCHDOG_CODE_BYTES],
+    data: [u8; WATCHDOG_DATA_BYTES],
+    stack: [u8; WATCHDOG_STACK_BYTES],
+}
+
+static mut WATCHDOG_MEM: WatchdogMem = WatchdogMem {
+    code: [0; WATCHDOG_CODE_BYTES],
+    data: [0; WATCHDOG_DATA_BYTES],
+    stack: [0; WATCHDOG_STACK_BYTES],
 };
 
 static mut SPIN_MEM: SpinMem = SpinMem {
@@ -1323,6 +1361,107 @@ pub fn poll_ntp() {
     }
 }
 
+pub fn start_watchdog() -> Result<(), ()> {
+    if WATCHDOG_BIN.len() > WATCHDOG_CODE_BYTES {
+        put("EL0 watchdog: program does not fit\r\n");
+        return Err(());
+    }
+    unsafe {
+        let code = addr_of_mut!(WATCHDOG_MEM.code) as *mut u8;
+        core::ptr::write_bytes(code, 0, WATCHDOG_CODE_BYTES);
+        core::ptr::write_bytes(
+            addr_of_mut!(WATCHDOG_MEM.data).cast::<u8>(),
+            0,
+            WATCHDOG_DATA_BYTES,
+        );
+        core::ptr::write_bytes(
+            addr_of_mut!(WATCHDOG_MEM.stack).cast::<u8>(),
+            0,
+            WATCHDOG_STACK_BYTES,
+        );
+        core::ptr::copy_nonoverlapping(WATCHDOG_BIN.as_ptr(), code, WATCHDOG_BIN.len());
+        if WATCHDOG_DATA_LEN > 0
+            && WATCHDOG_DATA_OFF + WATCHDOG_DATA_LEN <= WATCHDOG_BIN.len()
+            && WATCHDOG_DATA_PLACE + WATCHDOG_DATA_LEN <= WATCHDOG_DATA_BYTES
+        {
+            core::ptr::copy_nonoverlapping(
+                WATCHDOG_BIN.as_ptr().add(WATCHDOG_DATA_OFF),
+                addr_of_mut!(WATCHDOG_MEM.data).cast(),
+                WATCHDOG_DATA_LEN,
+            );
+        }
+        crate::mmu::map_user_sized(
+            WATCHDOG_SLOT,
+            addr_of!(WATCHDOG_MEM.code) as u64,
+            WATCHDOG_CODE_BYTES as u64,
+            addr_of!(WATCHDOG_MEM.data) as u64,
+            WATCHDOG_DATA_BYTES as u64,
+            addr_of!(WATCHDOG_MEM.stack) as u64,
+            WATCHDOG_STACK_BYTES as u64,
+            0,
+            0,
+        );
+        maintain_code(code, WATCHDOG_CODE_BYTES);
+        let ctx = addr_of_mut!(WATCHDOG_TASK.ctx);
+        core::ptr::write_bytes(ctx, 0, 1);
+        (*ctx).elr = crate::mmu::USER_CODE_VA;
+        (*ctx).spsr = 0;
+        (*ctx).sp_el0 = crate::mmu::USER_STACK_VA + WATCHDOG_STACK_BYTES as u64;
+        crate::user_fd::set_task(WATCHDOG_SLOT);
+        let ksp = addr_of!(WATCHDOG_TASK.kstack) as u64 + KSTACK_BYTES as u64;
+        crate::percpu::set_slot(WATCHDOG_SLOT);
+        crate::percpu::set_thread_index(0);
+        WATCHDOG_LIVE = true;
+        run_until_yield(WATCHDOG_SLOT, ctx, ksp)
+    }
+}
+
+static WATCHDOG_PARKED: AtomicBool = AtomicBool::new(false);
+static WATCHDOG_NEXT: AtomicU64 = AtomicU64::new(0);
+
+/// The watchdog task yields after asking to run again at `ms`.
+pub fn note_watchdog_wake(ms: u64) {
+    WATCHDOG_NEXT.store(ms, Ordering::Release);
+}
+
+fn clear_watchdog_park() {
+    WATCHDOG_PARKED.store(false, Ordering::Release);
+    WATCHDOG_NEXT.store(0, Ordering::Release);
+}
+
+pub fn poll_watchdog() {
+    if !slot_live(WATCHDOG_SLOT) {
+        return;
+    }
+    if main_blocked(WATCHDOG_SLOT) {
+        return;
+    }
+    if WATCHDOG_PARKED.load(Ordering::Acquire)
+        && crate::timer::millis() < WATCHDOG_NEXT.load(Ordering::Acquire)
+    {
+        return;
+    }
+    WATCHDOG_PARKED.store(false, Ordering::Release);
+    crate::user_fd::set_task(WATCHDOG_SLOT);
+    crate::mmu::use_user_slot(WATCHDOG_SLOT, crate::supervisor::asid(WATCHDOG_SLOT));
+    unsafe {
+        crate::percpu::set_slot(WATCHDOG_SLOT);
+        crate::percpu::set_thread_index(0);
+        let ctx = addr_of_mut!(WATCHDOG_TASK.ctx);
+        let ksp = addr_of!(WATCHDOG_TASK.kstack) as u64 + KSTACK_BYTES as u64;
+        let action = enter(ctx, ksp);
+        if action == YIELD {
+            WATCHDOG_PARKED.store(true, Ordering::Release);
+            return;
+        }
+        if action == BLOCK || still_scheduled(action) {
+            return;
+        }
+        clear_watchdog_park();
+        crate::supervisor::died(WATCHDOG_SLOT);
+    }
+}
+
 pub fn start_vnc() -> Result<(), ()> {
     if VNC_BIN.len() > VNC_CODE_BYTES {
         put("EL0 vnc: program does not fit\r\n");
@@ -1614,6 +1753,7 @@ fn live_flags() -> [bool; TASK_SLOTS] {
             HDMI_LIVE,
             BLOCK_LIVE,
             NTP_LIVE,
+            WATCHDOG_LIVE,
         ]
     }
 }
@@ -1782,6 +1922,10 @@ pub fn clear_live(slot: usize) {
             NTP_SLOT => {
                 NTP_LIVE = false;
                 clear_ntp_park();
+            }
+            WATCHDOG_SLOT => {
+                WATCHDOG_LIVE = false;
+                clear_watchdog_park();
             }
             _ => {}
         }
@@ -2080,6 +2224,7 @@ fn code_bytes(slot: usize) -> usize {
         HDMI_SLOT => crate::board::hdmi_code_bytes(),
         SPIN_SLOT => crate::fault_log::slot_span(SPIN_SLOT).code as usize,
         NTP_SLOT => NTP_CODE_BYTES,
+        WATCHDOG_SLOT => WATCHDOG_CODE_BYTES,
         _ => crate::mmu::USER_CODE_BYTES as usize,
     }
 }
@@ -2096,6 +2241,7 @@ fn code_ptr(slot: usize) -> *mut u8 {
             HDMI_SLOT => crate::board::hdmi_code_ptr(),
             BLOCK_SLOT => addr_of_mut!(BLOCK_MEM.code).cast(),
             NTP_SLOT => addr_of_mut!(NTP_MEM.code).cast(),
+            WATCHDOG_SLOT => addr_of_mut!(WATCHDOG_MEM.code).cast(),
             _ => addr_of_mut!(USER_MEM.code).cast(),
         }
     }
@@ -2294,6 +2440,7 @@ fn main_ctx(slot: usize) -> *mut TaskContext {
             HDMI_SLOT => addr_of_mut!(HDMI_TASK.ctx),
             BLOCK_SLOT => addr_of_mut!(BLOCK_TASK.ctx),
             NTP_SLOT => addr_of_mut!(NTP_TASK.ctx),
+            WATCHDOG_SLOT => addr_of_mut!(WATCHDOG_TASK.ctx),
             _ => addr_of_mut!(TASK.ctx),
         }
     }

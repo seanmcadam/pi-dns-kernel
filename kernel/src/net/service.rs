@@ -51,6 +51,8 @@ pub const OP_TCP_CLOSE: u8 = 6;
 pub const OP_UDP_BIND: u8 = 7;
 pub const OP_TCP_LISTEN: u8 = 8;
 pub const OP_TCP_CONNECT: u8 = 9;
+pub const OP_ICMP_SEND: u8 = 10;
+pub const OP_ICMP_RECV: u8 = 11;
 
 pub enum Step {
     Pending,

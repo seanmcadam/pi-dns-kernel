@@ -103,6 +103,11 @@ pub const NTP: u64 = 85;
 /// setup is active. Op 1 is `setup(1, token, token_len, pass, pass_len, err)`.
 /// HTTP task only for op 1. A build without `first-boot-setup` returns `-1`.
 pub const SETUP: u64 = 86;
+/// 87 watchdog(op, ...). Slot 9. Op 0 copies the 36-byte view. Op 1 sends
+/// one ICMPv4 echo (`ident`, `seq`). Op 2 polls a matching reply. Op 3
+/// publishes the 16-byte status. Op 4 parks until `time_ms`. Op 5 copies
+/// status for any task. Op 6 queues a normal reboot.
+pub const WATCHDOG: u64 = 87;
 
 /// Job ring full. `TCP_CLOSE` restores the previous descriptor kind.
 pub const EAGAIN: i64 = -11;

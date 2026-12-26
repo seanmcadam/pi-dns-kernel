@@ -1172,6 +1172,12 @@ pub fn boot_report() {
     }
 }
 
+/// True when this boot loaded through tryboot. The ping watchdog pauses
+/// while that is set so an unpromoted image is not rolled back by a timeout.
+pub fn boot_tryboot() -> bool {
+    BOOT_TRY.load(Ordering::Relaxed)
+}
+
 pub fn booted_name() -> &'static str {
     match BOOTED.load(Ordering::Relaxed) {
         BOOT_IMG => "kernel8.img",
