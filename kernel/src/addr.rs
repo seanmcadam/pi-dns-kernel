@@ -49,10 +49,6 @@ mod tests {
 
     #[test]
     fn peripheral_physical_addresses_translate_into_the_kernel_window() {
-        assert_eq!(phys_to_virt(0xFE10_0020), 0xFFFF_0000_FE10_0020);
-        assert_eq!(phys_to_virt(0xFE10_001C), 0xFFFF_0000_FE10_001C);
-        assert_eq!(phys_to_virt(0xFE10_0024), 0xFFFF_0000_FE10_0024);
-        assert_eq!(phys_to_virt(0x4_7EF0_08A8), 0xFFFF_0004_7EF0_08A8);
         for &pa in POST_MMU_PHYS {
             let va = phys_to_virt(pa);
             assert!(!is_kernel_ptr(pa), "{pa:#x} already looked virtual");

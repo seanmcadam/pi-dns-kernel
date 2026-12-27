@@ -36,7 +36,7 @@ static TICK_PC: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// The idle loop calls this every pass. A core that stops calling it, and
 /// is not sitting in `wfi`, is the hang the timer is watching for.
 #[inline(always)]
-pub fn note_progress(_now: u64) {
+pub fn note_progress() {
     note_core(0);
 }
 

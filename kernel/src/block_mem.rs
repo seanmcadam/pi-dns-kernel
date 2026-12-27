@@ -19,11 +19,11 @@ extern "C" {
 
 static TABLE: LiveTable = LiveTable::empty();
 
-pub fn start() -> *mut u8 {
+fn start() -> *mut u8 {
     unsafe { &__block_start as *const u8 as *mut u8 }
 }
 
-pub fn end() -> *mut u8 {
+fn end() -> *mut u8 {
     unsafe { &__block_end as *const u8 as *mut u8 }
 }
 
@@ -31,11 +31,11 @@ pub fn size() -> usize {
     (end() as usize).saturating_sub(start() as usize)
 }
 
-pub fn pool_start() -> *mut u8 {
+fn pool_start() -> *mut u8 {
     unsafe { &__hash_pool_start as *const u8 as *mut u8 }
 }
 
-pub fn pool_end() -> *mut u8 {
+fn pool_end() -> *mut u8 {
     unsafe { &__hash_pool_end as *const u8 as *mut u8 }
 }
 

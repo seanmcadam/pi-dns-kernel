@@ -415,7 +415,7 @@ fn wait_ms(ms: u64) {
 
 fn touch() {
     crate::boot::keepalive();
-    crate::act::note_progress(crate::timer::millis());
+    crate::act::note_progress();
 }
 
 fn read_ok(pa: u64) -> Option<u32> {

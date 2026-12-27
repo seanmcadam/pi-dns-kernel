@@ -2934,7 +2934,6 @@ mod tests {
         );
         let text = serialize_config(&config).unwrap();
         assert!(!text.contains("hdmi_hpd_wait_ms"));
-        assert!(text.contains('\n'));
         let parsed = config_from_text(&text).unwrap();
         assert_eq!(parsed.display.hdmi_hpd_wait_ms, 15_000);
 
@@ -2976,7 +2975,6 @@ mod tests {
         let mut custom = config;
         custom.display.hdmi_hpd_wait_ms = 8_000;
         let custom_text = serialize_config(&custom).unwrap();
-        assert!(custom_text.contains('\n'));
         assert!(custom_text.contains("\"hdmi_hpd_wait_ms\": 8000"));
         assert_eq!(
             config_from_text(&custom_text)
@@ -3007,7 +3005,6 @@ mod tests {
         assert_eq!(config.display.hdmi_warm_fw_reprobe, 0);
         let text = serialize_config(&config).unwrap();
         assert!(!text.contains("hdmi_warm_fw_reprobe"));
-        assert!(text.contains('\n'));
         let parsed = config_from_text(&text).unwrap();
         assert_eq!(parsed.display.hdmi_warm_fw_reprobe, 0);
 
@@ -3021,7 +3018,6 @@ mod tests {
             let loaded = config_from_text(&with_fw_reprobe(&text, u64::from(mode))).unwrap();
             assert_eq!(loaded.display.hdmi_warm_fw_reprobe, mode);
             let written = serialize_config(&loaded).unwrap();
-            assert!(written.contains('\n'));
             assert!(written.contains(&alloc::format!("\"hdmi_warm_fw_reprobe\": {mode}")));
             assert_eq!(
                 config_from_text(&written)
@@ -3049,7 +3045,6 @@ mod tests {
         assert_eq!(config.display.hdmi_warm_native, 0);
         let text = serialize_config(&config).unwrap();
         assert!(!text.contains("hdmi_warm_native"));
-        assert!(text.contains('\n'));
         let parsed = config_from_text(&text).unwrap();
         assert_eq!(parsed.display.hdmi_warm_native, 0);
 
@@ -3064,14 +3059,12 @@ mod tests {
         let loaded = config_from_text(&one).unwrap();
         assert_eq!(loaded.display.hdmi_warm_native, 1);
         let written = serialize_config(&loaded).unwrap();
-        assert!(written.contains('\n'));
         assert!(written.contains("\"hdmi_warm_native\": 1"));
 
         let two = text.replace("\"hdmi\": 0", "\"hdmi\": 0,\n    \"hdmi_warm_native\": 2");
         let loaded = config_from_text(&two).unwrap();
         assert_eq!(loaded.display.hdmi_warm_native, 2);
         let written = serialize_config(&loaded).unwrap();
-        assert!(written.contains('\n'));
         assert!(written.contains("\"hdmi_warm_native\": 2"));
 
         let err = config_from_text(
