@@ -1,5 +1,5 @@
-//! Pure decision logic for HDMI warm reboot detection.
-//! No dependencies - shared between kernel and fault-log tests.
+//! Pure decision logic for HDMI warm reboot detection and post-boot
+//! HPD recovery. No dependencies - shared between kernel and fault-log tests.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BootDecision {
@@ -576,6 +576,191 @@ pub fn hpd_on_sample(
     (track, view)
 }
 
+/// `/status` `hdmi_state` word when no console was programmed.
+pub const HDMI_STATE_NONE: u32 = 0;
+/// `/status` `hdmi_state` word when the console is scanning.
+pub const HDMI_STATE_UP: u32 = 1;
+
+/// Main-loop cadence for post-boot hot-plug samples. Slow enough that
+/// DNS, HTTP, EMMC, and the watchdog keep their turns.
+pub const POST_HPD_POLL_MS: u64 = 1_000;
+/// First delay after a failed post-boot bring-up.
+pub const POST_BACKOFF_MIN_MS: u64 = 2_000;
+/// Cap on that delay so a bad cable cannot tight-loop the mailbox.
+pub const POST_BACKOFF_MAX_MS: u64 = 30_000;
+
+/// Where the post-boot watcher is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PostPhase {
+    /// Not watching. Boot HDMI is still running, or recovery is off.
+    Idle,
+    /// Sampling hot-plug until it stays high.
+    Watch,
+    /// A native apply ran. The late scaler sample decides success.
+    InFlight,
+    /// The console came up after boot.
+    Up,
+}
+
+/// Post-boot HPD recovery. No MMIO.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PostBoot {
+    pub phase: PostPhase,
+    pub consecutive: u8,
+    pub last_sample_ms: u64,
+    pub sampled: bool,
+    pub retry_at_ms: u64,
+    pub backoff_ms: u64,
+    pub recoveries: u32,
+    pub hdmi_state: u32,
+}
+
+impl PostBoot {
+    pub const fn idle() -> Self {
+        Self {
+            phase: PostPhase::Idle,
+            consecutive: 0,
+            last_sample_ms: 0,
+            sampled: false,
+            retry_at_ms: 0,
+            backoff_ms: 0,
+            recoveries: 0,
+            hdmi_state: HDMI_STATE_NONE,
+        }
+    }
+
+    const fn watching() -> Self {
+        Self {
+            phase: PostPhase::Watch,
+            consecutive: 0,
+            last_sample_ms: 0,
+            sampled: false,
+            retry_at_ms: 0,
+            backoff_ms: 0,
+            recoveries: 0,
+            hdmi_state: HDMI_STATE_NONE,
+        }
+    }
+}
+
+/// What the main loop should do after one post-boot step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PostAction {
+    None,
+    /// Hot-plug is stable and the retry delay has passed. Run native bring-up.
+    Attempt,
+}
+
+/// Arm only on Pi 4, after boot HDMI is finished, when the console is
+/// still `none` and `display.hdmi_warm_native` is not 0. A warm HPD wait
+/// or a pending late scan is not finished yet.
+pub fn post_boot_should_arm(
+    pi4: bool,
+    hdmi_state: u32,
+    warm_native: u8,
+    boot_hdmi_busy: bool,
+) -> bool {
+    pi4 && !boot_hdmi_busy && hdmi_state == HDMI_STATE_NONE && warm_native != 0
+}
+
+/// Start watching when [`post_boot_should_arm`] is true.
+pub fn post_boot_arm(
+    pi4: bool,
+    hdmi_state: u32,
+    warm_native: u8,
+    boot_hdmi_busy: bool,
+) -> Option<PostBoot> {
+    if post_boot_should_arm(pi4, hdmi_state, warm_native, boot_hdmi_busy) {
+        Some(PostBoot::watching())
+    } else {
+        None
+    }
+}
+
+/// `true` when the next post-boot `HDMI_HOTPLUG` sample is due.
+pub fn post_sample_due(sampled: bool, last_ms: u64, now_ms: u64) -> bool {
+    if !sampled {
+        true
+    } else {
+        now_ms.saturating_sub(last_ms) >= POST_HPD_POLL_MS
+    }
+}
+
+/// Next retry delay. The first failure waits [`POST_BACKOFF_MIN_MS`].
+pub fn post_next_backoff(current_ms: u64) -> u64 {
+    if current_ms == 0 {
+        POST_BACKOFF_MIN_MS
+    } else {
+        current_ms.saturating_mul(2).min(POST_BACKOFF_MAX_MS)
+    }
+}
+
+/// One main-loop step. `connected` is ignored unless a sample is due.
+/// Key 2 is the only value that can modeset, so a stable high with
+/// `warm_native != 2` does not attempt. `late_pending` is the 500 ms
+/// scaler sample after a key-2 apply.
+pub fn post_boot_step(
+    mut state: PostBoot,
+    now_ms: u64,
+    connected: bool,
+    hdmi_state: u32,
+    late_pending: bool,
+    warm_native: u8,
+) -> (PostBoot, PostAction) {
+    state.hdmi_state = hdmi_state;
+    match state.phase {
+        PostPhase::Idle | PostPhase::Up => (state, PostAction::None),
+        PostPhase::InFlight => {
+            if late_pending {
+                return (state, PostAction::None);
+            }
+            if hdmi_state == HDMI_STATE_UP {
+                state.phase = PostPhase::Up;
+                state.recoveries = state.recoveries.saturating_add(1);
+                state.consecutive = 0;
+                return (state, PostAction::None);
+            }
+            fail_post_boot(state, now_ms)
+        }
+        PostPhase::Watch => {
+            if hdmi_state == HDMI_STATE_UP {
+                state.phase = PostPhase::Up;
+                return (state, PostAction::None);
+            }
+            if hdmi_state != HDMI_STATE_NONE {
+                state.phase = PostPhase::Idle;
+                return (state, PostAction::None);
+            }
+            if !post_sample_due(state.sampled, state.last_sample_ms, now_ms) {
+                return (state, PostAction::None);
+            }
+            state.sampled = true;
+            state.last_sample_ms = now_ms;
+            if connected {
+                state.consecutive = state.consecutive.saturating_add(1);
+            } else {
+                state.consecutive = 0;
+            }
+            let stable = state.consecutive >= HPD_STABLE_SAMPLES;
+            if stable && warm_native == 2 && now_ms >= state.retry_at_ms {
+                state.phase = PostPhase::InFlight;
+                state.consecutive = 0;
+                return (state, PostAction::Attempt);
+            }
+            (state, PostAction::None)
+        }
+    }
+}
+
+fn fail_post_boot(mut state: PostBoot, now_ms: u64) -> (PostBoot, PostAction) {
+    state.backoff_ms = post_next_backoff(state.backoff_ms);
+    state.retry_at_ms = now_ms.saturating_add(state.backoff_ms);
+    state.consecutive = 0;
+    state.phase = PostPhase::Watch;
+    state.hdmi_state = HDMI_STATE_NONE;
+    (state, PostAction::None)
+}
+
 #[cfg(test)]
 mod handover_tests {
     use super::*;
@@ -1087,5 +1272,226 @@ mod handover_tests {
             u8::from(rose),
             u8::from(stable)
         )
+    }
+}
+
+#[cfg(test)]
+mod post_boot_tests {
+    use super::*;
+
+    fn step(
+        state: PostBoot,
+        now_ms: u64,
+        connected: bool,
+        hdmi_state: u32,
+        late_pending: bool,
+        warm_native: u8,
+    ) -> (PostBoot, PostAction) {
+        post_boot_step(
+            state,
+            now_ms,
+            connected,
+            hdmi_state,
+            late_pending,
+            warm_native,
+        )
+    }
+
+    fn watch() -> PostBoot {
+        post_boot_arm(true, HDMI_STATE_NONE, 2, false).expect("armed")
+    }
+
+    fn highs(mut state: PostBoot, start_ms: u64) -> (PostBoot, PostAction) {
+        let mut action = PostAction::None;
+        for i in 0..HPD_STABLE_SAMPLES {
+            let now = start_ms + u64::from(i) * POST_HPD_POLL_MS;
+            let (next, step_action) = step(state, now, true, HDMI_STATE_NONE, false, 2);
+            state = next;
+            action = step_action;
+            if i + 1 < HPD_STABLE_SAMPLES {
+                assert_eq!(step_action, PostAction::None);
+                assert_eq!(state.phase, PostPhase::Watch);
+            }
+        }
+        (state, action)
+    }
+
+    #[test]
+    fn arms_only_on_pi4_none_with_native_after_boot_hdmi() {
+        assert!(post_boot_should_arm(true, HDMI_STATE_NONE, 1, false));
+        assert!(post_boot_should_arm(true, HDMI_STATE_NONE, 2, false));
+        assert!(!post_boot_should_arm(false, HDMI_STATE_NONE, 2, false));
+        assert!(!post_boot_should_arm(true, HDMI_STATE_UP, 2, false));
+        assert!(!post_boot_should_arm(true, HDMI_STATE_NONE, 0, false));
+        assert!(!post_boot_should_arm(true, HDMI_STATE_NONE, 2, true));
+        assert_eq!(
+            post_boot_arm(true, HDMI_STATE_NONE, 2, false)
+                .unwrap()
+                .phase,
+            PostPhase::Watch
+        );
+        assert!(post_boot_arm(false, HDMI_STATE_NONE, 2, false).is_none());
+        assert!(post_boot_arm(true, HDMI_STATE_UP, 2, false).is_none());
+        assert!(post_boot_arm(true, HDMI_STATE_NONE, 0, false).is_none());
+        assert!(post_boot_arm(true, HDMI_STATE_NONE, 2, true).is_none());
+    }
+
+    #[test]
+    fn idle_and_up_do_nothing() {
+        let (idle, action) = step(PostBoot::idle(), 0, true, HDMI_STATE_NONE, false, 2);
+        assert_eq!(action, PostAction::None);
+        assert_eq!(idle.phase, PostPhase::Idle);
+        let mut up = watch();
+        up.phase = PostPhase::Up;
+        up.hdmi_state = HDMI_STATE_UP;
+        up.recoveries = 1;
+        let (next, action) = step(up, 5_000, true, HDMI_STATE_UP, false, 2);
+        assert_eq!(action, PostAction::None);
+        assert_eq!(next.phase, PostPhase::Up);
+        assert_eq!(next.recoveries, 1);
+    }
+
+    #[test]
+    fn samples_wait_the_slow_cadence() {
+        assert_eq!(POST_HPD_POLL_MS, 1_000);
+        assert!(post_sample_due(false, 0, 0));
+        assert!(!post_sample_due(true, 0, 999));
+        assert!(post_sample_due(true, 0, 1_000));
+        let (state, action) = step(watch(), 0, true, HDMI_STATE_NONE, false, 2);
+        assert_eq!(action, PostAction::None);
+        assert_eq!(state.consecutive, 1);
+        let (state, action) = step(state, 999, true, HDMI_STATE_NONE, false, 2);
+        assert_eq!(action, PostAction::None);
+        assert_eq!(state.consecutive, 1);
+        let (state, action) = step(state, 1_000, true, HDMI_STATE_NONE, false, 2);
+        assert_eq!(action, PostAction::None);
+        assert_eq!(state.consecutive, 2);
+    }
+
+    #[test]
+    fn three_highs_attempt_native_bring_up() {
+        let (state, action) = highs(watch(), 0);
+        assert_eq!(action, PostAction::Attempt);
+        assert_eq!(state.phase, PostPhase::InFlight);
+        assert_eq!(state.recoveries, 0);
+        assert_eq!(state.hdmi_state, HDMI_STATE_NONE);
+    }
+
+    #[test]
+    fn a_low_resets_the_run_of_highs() {
+        let (state, _) = step(watch(), 0, true, HDMI_STATE_NONE, false, 2);
+        let (state, _) = step(state, 1_000, true, HDMI_STATE_NONE, false, 2);
+        let (state, action) = step(state, 2_000, false, HDMI_STATE_NONE, false, 2);
+        assert_eq!(action, PostAction::None);
+        assert_eq!(state.consecutive, 0);
+        assert_eq!(state.phase, PostPhase::Watch);
+        let (state, action) = highs(state, 3_000);
+        assert_eq!(action, PostAction::Attempt);
+        assert_eq!(state.phase, PostPhase::InFlight);
+    }
+
+    #[test]
+    fn key_1_never_attempts_a_modeset() {
+        let mut state = post_boot_arm(true, HDMI_STATE_NONE, 1, false).unwrap();
+        for i in 0..6 {
+            let now = (i as u64) * POST_HPD_POLL_MS;
+            let (next, action) = step(state, now, true, HDMI_STATE_NONE, false, 1);
+            state = next;
+            assert_eq!(action, PostAction::None);
+            assert_eq!(state.phase, PostPhase::Watch);
+        }
+        assert!(state.consecutive >= HPD_STABLE_SAMPLES);
+        assert_eq!(state.recoveries, 0);
+    }
+
+    #[test]
+    fn failed_bring_up_backs_off_and_does_not_retry_immediately() {
+        let (state, action) = highs(watch(), 0);
+        assert_eq!(action, PostAction::Attempt);
+        let (state, action) = step(state, 2_000, true, HDMI_STATE_NONE, true, 2);
+        assert_eq!(action, PostAction::None);
+        assert_eq!(state.phase, PostPhase::InFlight);
+        let (state, action) = step(state, 2_500, true, HDMI_STATE_NONE, false, 2);
+        assert_eq!(action, PostAction::None);
+        assert_eq!(state.phase, PostPhase::Watch);
+        assert_eq!(state.backoff_ms, POST_BACKOFF_MIN_MS);
+        assert_eq!(state.retry_at_ms, 2_500 + POST_BACKOFF_MIN_MS);
+        assert_eq!(state.recoveries, 0);
+        let (state, action) = step(state, 3_500, true, HDMI_STATE_NONE, false, 2);
+        assert_eq!(action, PostAction::None);
+        assert_eq!(state.consecutive, 1);
+        assert_eq!(state.phase, PostPhase::Watch);
+        let (state, action) = step(state, 4_500, false, HDMI_STATE_NONE, false, 2);
+        assert_eq!(action, PostAction::None);
+        assert_eq!(state.consecutive, 0);
+        let (state, action) = highs(state, 5_500);
+        assert_eq!(action, PostAction::Attempt);
+        assert_eq!(state.phase, PostPhase::InFlight);
+    }
+
+    #[test]
+    fn backoff_doubles_up_to_the_cap() {
+        assert_eq!(post_next_backoff(0), POST_BACKOFF_MIN_MS);
+        assert_eq!(post_next_backoff(POST_BACKOFF_MIN_MS), 4_000);
+        assert_eq!(post_next_backoff(16_000), POST_BACKOFF_MAX_MS);
+        assert_eq!(post_next_backoff(POST_BACKOFF_MAX_MS), POST_BACKOFF_MAX_MS);
+        let mut state = watch();
+        let mut now = 0u64;
+        let mut expect = POST_BACKOFF_MIN_MS;
+        for _ in 0..6 {
+            let (next, action) = highs(state, now);
+            assert_eq!(action, PostAction::Attempt);
+            now += u64::from(HPD_STABLE_SAMPLES) * POST_HPD_POLL_MS;
+            let (next, action) = step(next, now, true, HDMI_STATE_NONE, false, 2);
+            assert_eq!(action, PostAction::None);
+            assert_eq!(next.backoff_ms, expect);
+            assert_eq!(next.retry_at_ms, now + expect);
+            state = next;
+            now = state.retry_at_ms;
+            expect = post_next_backoff(expect);
+        }
+        assert_eq!(state.backoff_ms, POST_BACKOFF_MAX_MS);
+    }
+
+    #[test]
+    fn late_scan_up_increments_recoveries_and_stops() {
+        let (state, action) = highs(watch(), 0);
+        assert_eq!(action, PostAction::Attempt);
+        let (state, action) = step(state, 2_000, true, HDMI_STATE_NONE, true, 2);
+        assert_eq!(action, PostAction::None);
+        assert_eq!(state.phase, PostPhase::InFlight);
+        let (state, action) = step(state, 2_500, true, HDMI_STATE_UP, false, 2);
+        assert_eq!(action, PostAction::None);
+        assert_eq!(state.phase, PostPhase::Up);
+        assert_eq!(state.hdmi_state, HDMI_STATE_UP);
+        assert_eq!(state.recoveries, 1);
+        let (state, action) = step(state, 10_000, true, HDMI_STATE_UP, false, 2);
+        assert_eq!(action, PostAction::None);
+        assert_eq!(state.recoveries, 1);
+        assert_eq!(state.phase, PostPhase::Up);
+    }
+
+    #[test]
+    fn in_flight_ignores_hot_plug_until_the_late_scan() {
+        let (state, _) = highs(watch(), 0);
+        let sampled = state.sampled;
+        let last = state.last_sample_ms;
+        let (state, action) = step(state, 50_000, false, HDMI_STATE_NONE, true, 2);
+        assert_eq!(action, PostAction::None);
+        assert_eq!(state.phase, PostPhase::InFlight);
+        assert_eq!(state.sampled, sampled);
+        assert_eq!(state.last_sample_ms, last);
+        assert_eq!(state.recoveries, 0);
+    }
+
+    #[test]
+    fn watch_stops_if_the_console_comes_up_another_way() {
+        let (state, action) = step(watch(), 0, false, HDMI_STATE_UP, false, 2);
+        assert_eq!(action, PostAction::None);
+        assert_eq!(state.phase, PostPhase::Up);
+        assert_eq!(state.recoveries, 0);
+        let (state, action) = step(watch(), 0, false, 2, false, 2);
+        assert_eq!(action, PostAction::None);
+        assert_eq!(state.phase, PostPhase::Idle);
     }
 }

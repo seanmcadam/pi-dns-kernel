@@ -264,7 +264,8 @@ static mut HEADER: [u8; HEADER_CAP] = [0; HEADER_CAP];
 static mut HEADER_LEN: usize = 0;
 
 /// state, width, height, recoveries. Width and height are the mode last
-/// programmed, including a fallback. Recoveries count power-cycle attempts.
+/// programmed, including a fallback. Recoveries count successful post-boot
+/// HDMI bring-ups after `hdmi_state` stayed `none`.
 pub fn console_status() -> (u32, u32, u32, u32) {
     (
         HDMI_STATE.load(Ordering::Relaxed),
@@ -1684,17 +1685,90 @@ static SCAN_EARLY: spin::Mutex<ScanEarly> = spin::Mutex::new(ScanEarly {
 /// unless a sample is due. Programming and the framebuffer query run
 /// once, when the wait stops. A key-2 scan that already started the HVS
 /// fills its late `/debug` lines here once 500 ms have passed, without spinning.
+/// After boot HDMI finishes with no console, [`poll_post_boot_hdmi`] keeps
+/// watching hot-plug.
 pub fn poll_warm_hdmi() {
     poll_native_scan();
-    if !crate::hdmi_hw::warm_hpd_armed() {
+    if crate::hdmi_hw::warm_hpd_armed() {
+        crate::boot::keepalive();
+        crate::act::note_progress(crate::timer::millis());
+        let Some(done) = crate::hdmi_hw::poll_warm_hpd(crate::timer::millis()) else {
+            return;
+        };
+        finish_deferred_warm(done);
+        return;
+    }
+    poll_post_boot_hdmi();
+}
+
+static POST_BOOT: spin::Mutex<crate::hdmi_hw::PostBoot> =
+    spin::Mutex::new(crate::hdmi_hw::PostBoot::idle());
+
+/// After boot HDMI left `hdmi_state` at `none`, sample hot-plug about
+/// once a second. A stable high runs the existing key-2 apply. Failures
+/// back off so a bad cable does not retry every sample.
+fn poll_post_boot_hdmi() {
+    let now = crate::timer::millis();
+    let native = crate::config_manager::hdmi_warm_native();
+    let hdmi_state = HDMI_STATE.load(Ordering::Relaxed);
+    let late_pending = SCAN_AT.load(Ordering::Acquire) != 0;
+    let mut state = *POST_BOOT.lock();
+    if state.phase == crate::hdmi_hw::PostPhase::Idle {
+        let Some(armed) = crate::hdmi_hw::post_boot_arm(true, hdmi_state, native, late_pending)
+        else {
+            return;
+        };
+        state = armed;
+    }
+    if matches!(
+        state.phase,
+        crate::hdmi_hw::PostPhase::Up | crate::hdmi_hw::PostPhase::Idle
+    ) {
+        *POST_BOOT.lock() = state;
+        return;
+    }
+    let due = state.phase == crate::hdmi_hw::PostPhase::Watch
+        && crate::hdmi_hw::post_sample_due(state.sampled, state.last_sample_ms, now);
+    let connected = if due {
+        crate::hdmi_hw::hpd_connected()
+    } else {
+        false
+    };
+    let before = state.phase;
+    let recoveries_before = state.recoveries;
+    let backoff_before = state.backoff_ms;
+    let (next, action) =
+        crate::hdmi_hw::post_boot_step(state, now, connected, hdmi_state, late_pending, native);
+    *POST_BOOT.lock() = next;
+    if next.recoveries > recoveries_before {
+        HDMI_RECOVERIES.store(next.recoveries, Ordering::Relaxed);
+        record_regs(false);
+        save_line("hdmi post recover ok");
+        return;
+    }
+    if before == crate::hdmi_hw::PostPhase::InFlight
+        && next.phase == crate::hdmi_hw::PostPhase::Watch
+        && next.backoff_ms != backoff_before
+    {
+        log_post_fail(next.backoff_ms);
+    }
+    if action != crate::hdmi_hw::PostAction::Attempt {
         return;
     }
     crate::boot::keepalive();
     crate::act::note_progress(crate::timer::millis());
-    let Some(done) = crate::hdmi_hw::poll_warm_hpd(crate::timer::millis()) else {
-        return;
-    };
-    finish_deferred_warm(done);
+    log_native_hdmi();
+    let ok = try_native_apply();
+    if ok {
+        switch_to_nc();
+    }
+}
+
+fn log_post_fail(backoff_ms: u64) {
+    let mut line = Line::new();
+    line.push("hdmi post recover fail backoff=");
+    line.dec(backoff_ms);
+    save_line(line.text());
 }
 
 fn finish_deferred_warm(done: crate::hdmi_hw::WarmHpdDone) {
