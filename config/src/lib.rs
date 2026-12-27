@@ -3871,4 +3871,23 @@ mod tests {
         assert!(accept_main(&bad_gw).is_err());
         accept_main(&static_sample()).unwrap();
     }
+
+    #[test]
+    fn config_page_disables_static_fields_in_dhcp() {
+        let page = include_str!("../../el0/http/src/server.rs");
+        assert!(page.contains("input:disabled"));
+        assert!(page.contains("syncStaticNet"));
+        assert!(page.contains("el.disabled = dhcp"));
+        assert!(page.contains("el.required = !dhcp"));
+        assert!(page.contains(r#"val("mode") === "static""#));
+        assert!(page.contains("netField"));
+        assert!(page.contains(r#"addEventListener("change", syncStaticNet)"#));
+        assert!(page.contains("syncFromJson"));
+        assert!(!page.contains(
+            r#"if (val("mode") !== "dhcp" && val("mode") !== "static") err = err || "mode";
+  if (err) return err;
+  base.network.mode = val("mode");
+  base.network.ip = val("ip").trim();"#
+        ));
+    }
 }

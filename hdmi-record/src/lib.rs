@@ -217,11 +217,11 @@ pub fn classify_record(buf: &[u8]) -> (RecordClassification, Option<ShutdownReco
         return (RecordClassification::BadMagic, None);
     }
 
-    // Length is at least 48 and magic is SHUT, so decode returns the record.
-    (
-        RecordClassification::Valid,
-        Some(ShutdownRecord::decode(buf).expect("magic and length already checked")),
-    )
+    // Valid magic, decode the full record
+    match ShutdownRecord::decode(buf) {
+        Some(rec) => (RecordClassification::Valid, Some(rec)),
+        None => (RecordClassification::BadMagic, None), // Shouldn't happen if magic is correct
+    }
 }
 
 /// Check if HOTPLUG register shows connected display.
