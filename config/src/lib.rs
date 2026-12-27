@@ -32,6 +32,9 @@ pub const UPLOAD_MAX: usize = 4096;
 pub const DEFAULT_LOG_JSON: &str =
     "{\n  \"version\": 1,\n  \"max_bytes\": 4096,\n  \"archives\": 3\n}\n";
 
+/// Compact development `CONFIG.JSN` used by first-boot setup and tests.
+pub(crate) const DEFAULT_MAIN_JSON: &str = r#"{"version":1,"network":{"mode":"dhcp","ip":"10.0.2.15","netmask":"255.255.255.0","gateway":"10.0.2.2","timeout_ms":3000},"dns":{"cache_size":1024,"cache_reap_interval_secs":5,"upstreams":["8.8.8.8"],"blocklist":[],"records":[]},"http":{"port":80,"username":"admin","password":"admin"},"display":{"vnc":0,"vnc_port":5900,"vnc_password":"","hdmi":0}}"#;
+
 /// Active log file size, in bytes.
 pub const LOG_MIN_BYTES: u64 = 4096;
 pub const LOG_MAX_BYTES: u64 = 65_536;
@@ -2691,8 +2694,9 @@ mod tests {
     }
 
     fn sample_config(probe: &str) -> String {
-        alloc::format!(
-            r#"{{"version":1,"network":{{"mode":"dhcp","ip":"10.0.2.15","netmask":"255.255.255.0","gateway":"10.0.2.2","timeout_ms":3000}},"dns":{{"cache_size":1024,"cache_reap_interval_secs":5,{probe}"upstreams":["8.8.8.8"],"blocklist":[],"records":[]}},"http":{{"port":80,"username":"admin","password":"admin"}},"display":{{"vnc":0,"vnc_port":5900,"vnc_password":"","hdmi":0}}}}"#
+        DEFAULT_MAIN_JSON.replace(
+            r#""cache_reap_interval_secs":5,"#,
+            &alloc::format!(r#""cache_reap_interval_secs":5,{probe}"#),
         )
     }
 
@@ -2758,7 +2762,7 @@ mod tests {
 
     #[test]
     fn hdmi_reboot_notify_is_optional_and_boolean() {
-        // Missing key is allowed (defaults to true)
+        // Missing key is allowed.
         let missing = parse(&sample_config("")).unwrap();
         check(&missing, main_fields()).unwrap();
 

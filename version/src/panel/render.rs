@@ -1,6 +1,6 @@
 //! Thin renderers. HTML, JSON, and the framebuffer graph all walk [`layout`].
 
-use super::layout::{push, push_dec, stack_heights, Graph, Model, JSON_KEYS};
+use super::layout::{push, push_dec, push_ip, stack_heights, Graph, Model, JSON_KEYS};
 use super::ring::BUCKETS;
 use super::snapshot::Snapshot;
 
@@ -268,18 +268,6 @@ fn hex(nibble: u8) -> u8 {
     } else {
         b'a' + nibble - 10
     }
-}
-
-fn push_ip(out: &mut [u8], mut n: usize, ip: [u8; 4]) -> usize {
-    let mut i = 0;
-    while i < 4 {
-        if i > 0 {
-            n = push(out, n, b".");
-        }
-        n = push_dec(out, n, u64::from(ip[i]));
-        i += 1;
-    }
-    n
 }
 
 #[cfg(test)]

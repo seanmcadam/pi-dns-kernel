@@ -9,8 +9,6 @@
 //! (`vc5_hdmi_hdmi1_fields`) and `vc4_regs.h`. Citations name the Linux
 //! function that performs the write.
 
-use crate::hdmi_native_plan::Block::*;
-
 /// Firmware clock id `RPI_FIRMWARE_M2MC_CLK_ID` in
 /// `include/soc/bcm2835/raspberrypi-firmware.h`. `bcm2711-rpi.dtsi` passes
 /// `<&firmware_clocks 13>` as the HDMI "hdmi" clock. On BCM2711 that clock
@@ -288,7 +286,7 @@ impl Plan {
     /// offsets and the `SCALER_DISPLIST0` value both change. `false` when
     /// the nine words would run past the HVS5 list SRAM.
     pub fn retarget_dlist(&mut self, base: u16) -> bool {
-        let words = self.count(Dlist);
+        let words = self.count(Block::Dlist);
         let end = u32::from(base).saturating_add(words as u32);
         if words == 0 || end > crate::hdmi_native_apply::DLIST_WORDS || base < DLIST_WORD_BASE {
             return false;
@@ -297,10 +295,10 @@ impl Plan {
         let mut i = 0;
         while i < self.len {
             let write = &mut self.writes[i];
-            if write.block == Dlist {
+            if write.block == Block::Dlist {
                 let delta = write.offset.wrapping_sub(old);
                 write.offset = base.wrapping_add(delta);
-            } else if write.block == Hvs
+            } else if write.block == Block::Hvs
                 && write.offset == displist(HVS_CHANNEL)
                 && write.op == Op::Write
             {
@@ -329,63 +327,63 @@ impl Plan {
         // pixelvalve-4, and `bcm2711_pv4_data.hvs_output` is 5, so the
         // channel is selected in `SCALER_DISPDITHER`, not here.
         self.push(
-            Clock,
+            Block::Clock,
             CLOCK_CORE,
             core_hz(pixel_hz),
             0xffff_ffff,
             Op::Write,
             "vc4_hvs.c vc4_hvs_bind / vc4_kms.c core clock",
         ) && self.push(
-            Hvs,
+            Block::Hvs,
             0x0000,
             dispctrl_value(),
             dispctrl_mask(),
             Op::Rmw,
             "vc4_hvs.c vc4_hvs_hw_init SCALER_DISPCTRL",
         ) && self.push(
-            Hvs,
+            Block::Hvs,
             0x000c,
             0,
             1 << 31,
             Op::Rmw,
             "vc4_hvs.c vc4_hvs_hw_init SCALER_DISPECTRL DSP2 mux",
         ) && self.push(
-            Hvs,
+            Block::Hvs,
             0x0018,
             3 << 30,
             3 << 30,
             Op::Rmw,
             "vc4_hvs.c vc4_hvs_hw_init SCALER_DISPEOLN DSP4 mux",
         ) && self.push(
-            Hvs,
+            Block::Hvs,
             0x0014,
             0,
             3 << 30,
             Op::Rmw,
             "vc4_kms.c vc5_hvs_pv_muxing_commit SCALER_DISPDITHER DSP5 ch0",
         ) && self.push(
-            Hvs,
+            Block::Hvs,
             0x006c,
             dispbase2(),
             0xffff_ffff,
             Op::Write,
             "vc4_hvs.c vc4_hvs_cob_init SCALER_DISPBASE2",
         ) && self.push(
-            Hvs,
+            Block::Hvs,
             0x005c,
             dispbase1(),
             0xffff_ffff,
             Op::Write,
             "vc4_hvs.c vc4_hvs_cob_init SCALER_DISPBASE1",
         ) && self.push(
-            Hvs,
+            Block::Hvs,
             0x004c,
             dispbase0(),
             0xffff_ffff,
             Op::Write,
             "vc4_hvs.c vc4_hvs_cob_init SCALER_DISPBASE0",
         ) && self.push(
-            Hdmi,
+            Block::Hdmi,
             HDMI_SCRAMBLER,
             scram,
             SCRAMBLER_ENABLE,
@@ -448,7 +446,7 @@ fn dlist_and_background(b: &mut Builder, timing: Timing, fb: u32) -> Option<()> 
     let mut i = 0u16;
     while (i as usize) < words.len() {
         b.push(
-            Dlist,
+            Block::Dlist,
             DLIST_WORD_BASE + i,
             words[i as usize],
             0xffff_ffff,
@@ -459,7 +457,7 @@ fn dlist_and_background(b: &mut Builder, timing: Timing, fb: u32) -> Option<()> 
     }
     // Gen 5 always ORs FILL, ignoring needs_bg_fill.
     b.push(
-        Hvs,
+        Block::Hvs,
         dispbkgnd(HVS_CHANNEL),
         1 << 24,
         1 << 24,
@@ -470,7 +468,7 @@ fn dlist_and_background(b: &mut Builder, timing: Timing, fb: u32) -> Option<()> 
 
 fn hvs_channel(b: &mut Builder, timing: Timing) -> Option<()> {
     b.push(
-        Hvs,
+        Block::Hvs,
         displist(HVS_CHANNEL),
         u32::from(DLIST_WORD_BASE),
         0xffff_ffff,
@@ -479,7 +477,7 @@ fn hvs_channel(b: &mut Builder, timing: Timing) -> Option<()> {
     )?;
     let ctrl = dispctrl(HVS_CHANNEL);
     b.push(
-        Hvs,
+        Block::Hvs,
         ctrl,
         0,
         0xffff_ffff,
@@ -487,7 +485,7 @@ fn hvs_channel(b: &mut Builder, timing: Timing) -> Option<()> {
         "vc4_hvs.c vc4_hvs_init_channel",
     )?;
     b.push(
-        Hvs,
+        Block::Hvs,
         ctrl,
         1 << 30,
         0xffff_ffff,
@@ -495,7 +493,7 @@ fn hvs_channel(b: &mut Builder, timing: Timing) -> Option<()> {
         "vc4_hvs.c vc4_hvs_init_channel SCALER_DISPCTRLX_RESET",
     )?;
     b.push(
-        Hvs,
+        Block::Hvs,
         ctrl,
         0,
         0xffff_ffff,
@@ -504,7 +502,7 @@ fn hvs_channel(b: &mut Builder, timing: Timing) -> Option<()> {
     )?;
     let programmed = (1 << 31) | (u32::from(timing.h_active) << 16) | u32::from(timing.v_active);
     b.push(
-        Hvs,
+        Block::Hvs,
         ctrl,
         programmed,
         0xffff_ffff,
@@ -515,7 +513,7 @@ fn hvs_channel(b: &mut Builder, timing: Timing) -> Option<()> {
     let clear = (1 << 31) | (1 << 30) | (1 << 29);
     let set = if timing.interlace { 1 << 30 } else { 0 };
     b.push(
-        Hvs,
+        Block::Hvs,
         dispbkgnd(HVS_CHANNEL),
         set,
         clear,
@@ -527,7 +525,7 @@ fn hvs_channel(b: &mut Builder, timing: Timing) -> Option<()> {
 fn resume_and_clocks(b: &mut Builder, tmds: u64) -> Option<()> {
     // vc5_hdmi_reset, called from vc4_hdmi_runtime_resume.
     b.push(
-        Hd,
+        Block::Hd,
         0x0000,
         0,
         0xffff_ffff,
@@ -535,7 +533,7 @@ fn resume_and_clocks(b: &mut Builder, tmds: u64) -> Option<()> {
         "vc4_hdmi.c vc5_hdmi_reset HDMI_DVP_CTL",
     )?;
     b.push(
-        Dvp,
+        Block::Dvp,
         0x00bc,
         1 << 1,
         1 << 1,
@@ -543,7 +541,7 @@ fn resume_and_clocks(b: &mut Builder, tmds: u64) -> Option<()> {
         "vc4_hdmi.c vc5_hdmi_reset VC4_DVP_HT_CLOCK_STOP_PIXEL",
     )?;
     b.push(
-        Hdmi,
+        Block::Hdmi,
         0x00bc,
         1 << 16,
         0xffff_ffff,
@@ -555,7 +553,7 @@ fn resume_and_clocks(b: &mut Builder, tmds: u64) -> Option<()> {
     let hsm = u32::try_from(hsm_rate(tmds)).ok()?;
     let bvb = u32::try_from(bvb_rate(tmds)).ok()?;
     b.push(
-        Clock,
+        Block::Clock,
         CLOCK_M2MC,
         hsm,
         0xffff_ffff,
@@ -563,7 +561,7 @@ fn resume_and_clocks(b: &mut Builder, tmds: u64) -> Option<()> {
         "vc4_hdmi.c clk_set_min_rate(hsm); clk-raspberrypi.c M2MC minimize",
     )?;
     b.push(
-        Clock,
+        Block::Clock,
         CLOCK_PIXEL_BVB,
         bvb,
         0xffff_ffff,
@@ -574,7 +572,7 @@ fn resume_and_clocks(b: &mut Builder, tmds: u64) -> Option<()> {
 
 fn hdmi_core(b: &mut Builder, timing: Timing, hdmi: bool, limited: bool) -> Option<()> {
     b.push(
-        Hdmi,
+        Block::Hdmi,
         0x00e0,
         (1 << 15) | (1 << 5),
         (1 << 15) | (1 << 5),
@@ -584,7 +582,7 @@ fn hdmi_core(b: &mut Builder, timing: Timing, hdmi: bool, limited: bool) -> Opti
     timings(b, timing)?;
     csc(b, limited)?;
     b.push(
-        Hdmi,
+        Block::Hdmi,
         0x0074,
         1,
         0xffff_ffff,
@@ -600,7 +598,7 @@ fn hdmi_core(b: &mut Builder, timing: Timing, hdmi: bool, limited: bool) -> Opti
         vid |= 1 << 27;
     }
     b.push(
-        Hd,
+        Block::Hd,
         0x0048,
         vid,
         sync_low | (1 << 31) | (1 << 30) | (1 << 29) | (1 << 23) | (1 << 16),
@@ -608,7 +606,7 @@ fn hdmi_core(b: &mut Builder, timing: Timing, hdmi: bool, limited: bool) -> Opti
         "vc4_hdmi.c vc4_hdmi_encoder_post_crtc_enable HDMI_VID_CTL",
     )?;
     b.push(
-        Hd,
+        Block::Hd,
         0x0048,
         0,
         1 << 18,
@@ -617,7 +615,7 @@ fn hdmi_core(b: &mut Builder, timing: Timing, hdmi: bool, limited: bool) -> Opti
     )?;
     if hdmi {
         b.push(
-            Hdmi,
+            Block::Hdmi,
             0x00e0,
             1,
             1,
@@ -628,7 +626,7 @@ fn hdmi_core(b: &mut Builder, timing: Timing, hdmi: bool, limited: bool) -> Opti
         // drm_hdmi_state_helper.c always emits both. HDR and the HDMI
         // vendor frame are not emitted for a plain 1080p mode.
         b.push(
-            Hdmi,
+            Block::Hdmi,
             0x00bc,
             (1 << 2) | (1 << 3),
             (1 << 2) | (1 << 3),
@@ -637,7 +635,7 @@ fn hdmi_core(b: &mut Builder, timing: Timing, hdmi: bool, limited: bool) -> Opti
         )?;
     } else {
         b.push(
-            Hdmi,
+            Block::Hdmi,
             0x00e0,
             0,
             1,
@@ -647,7 +645,7 @@ fn hdmi_core(b: &mut Builder, timing: Timing, hdmi: bool, limited: bool) -> Opti
     }
     // No audio: idle the MAI instead of programming the packet, CRP, or map.
     b.push(
-        Hd,
+        Block::Hd,
         0x0030,
         1,
         0xffff_ffff,
@@ -655,7 +653,7 @@ fn hdmi_core(b: &mut Builder, timing: Timing, hdmi: bool, limited: bool) -> Opti
         "vc4_hdmi.c vc4_hdmi_audio_reset MAI reset",
     )?;
     b.push(
-        Hd,
+        Block::Hd,
         0x0030,
         1 << 1,
         0xffff_ffff,
@@ -663,7 +661,7 @@ fn hdmi_core(b: &mut Builder, timing: Timing, hdmi: bool, limited: bool) -> Opti
         "vc4_hdmi.c vc4_hdmi_audio_reset MAI error",
     )?;
     b.push(
-        Hd,
+        Block::Hd,
         0x0030,
         1 << 9,
         0xffff_ffff,
@@ -673,7 +671,7 @@ fn hdmi_core(b: &mut Builder, timing: Timing, hdmi: bool, limited: bool) -> Opti
     // recenter_fifo: two (clear RECENTER, set RECENTER) pairs.
     // The master bit is what pre_crtc_enable stored.
     b.push(
-        Hdmi,
+        Block::Hdmi,
         0x0074,
         1,
         0xffff_ffff,
@@ -681,7 +679,7 @@ fn hdmi_core(b: &mut Builder, timing: Timing, hdmi: bool, limited: bool) -> Opti
         "vc4_hdmi.c vc4_hdmi_recenter_fifo",
     )?;
     b.push(
-        Hdmi,
+        Block::Hdmi,
         0x0074,
         1 | (1 << 6),
         0xffff_ffff,
@@ -689,7 +687,7 @@ fn hdmi_core(b: &mut Builder, timing: Timing, hdmi: bool, limited: bool) -> Opti
         "vc4_hdmi.c vc4_hdmi_recenter_fifo RECENTER",
     )?;
     b.push(
-        Hdmi,
+        Block::Hdmi,
         0x0074,
         1,
         0xffff_ffff,
@@ -697,7 +695,7 @@ fn hdmi_core(b: &mut Builder, timing: Timing, hdmi: bool, limited: bool) -> Opti
         "vc4_hdmi.c vc4_hdmi_recenter_fifo",
     )?;
     b.push(
-        Hdmi,
+        Block::Hdmi,
         0x0074,
         1 | (1 << 6),
         0xffff_ffff,
@@ -719,7 +717,7 @@ fn timings(b: &mut Builder, timing: Timing) -> Option<()> {
         horza |= 1 << 14;
     }
     b.push(
-        Hdmi,
+        Block::Hdmi,
         0x00e4,
         horza,
         0xffff_ffff,
@@ -727,7 +725,7 @@ fn timings(b: &mut Builder, timing: Timing) -> Option<()> {
         "vc4_hdmi.c vc5_hdmi_set_timings HDMI_HORZA",
     )?;
     b.push(
-        Hdmi,
+        Block::Hdmi,
         0x00e8,
         (hbp << 16) | hsp,
         0xffff_ffff,
@@ -738,7 +736,7 @@ fn timings(b: &mut Builder, timing: Timing) -> Option<()> {
         | (u32::from(timing.v_front) << 16)
         | u32::from(timing.v_active);
     b.push(
-        Hdmi,
+        Block::Hdmi,
         0x00ec,
         verta,
         0xffff_ffff,
@@ -746,7 +744,7 @@ fn timings(b: &mut Builder, timing: Timing) -> Option<()> {
         "vc4_hdmi.c vc5_hdmi_set_timings HDMI_VERTA0",
     )?;
     b.push(
-        Hdmi,
+        Block::Hdmi,
         0x00f4,
         verta,
         0xffff_ffff,
@@ -755,7 +753,7 @@ fn timings(b: &mut Builder, timing: Timing) -> Option<()> {
     )?;
     let vbp = u32::from(timing.v_back);
     b.push(
-        Hdmi,
+        Block::Hdmi,
         0x00f0,
         vbp,
         0xffff_ffff,
@@ -766,7 +764,7 @@ fn timings(b: &mut Builder, timing: Timing) -> Option<()> {
     let vspo = timing.h_total() >> 1;
     let odd_bp = vbp + u32::from(timing.interlace);
     b.push(
-        Hdmi,
+        Block::Hdmi,
         0x00f8,
         (vspo << 16) | odd_bp,
         0xffff_ffff,
@@ -775,7 +773,7 @@ fn timings(b: &mut Builder, timing: Timing) -> Option<()> {
     )?;
     // 8 bpc: color depth 0, init pack phase 2.
     b.push(
-        Hdmi,
+        Block::Hdmi,
         0x0170,
         2 << 8,
         (0x7 << 8) | 0xf,
@@ -783,7 +781,7 @@ fn timings(b: &mut Builder, timing: Timing) -> Option<()> {
         "vc4_hdmi.c vc5_hdmi_set_timings HDMI_DEEP_COLOR_CONFIG_1",
     )?;
     b.push(
-        Hdmi,
+        Block::Hdmi,
         0x017c,
         1 << 4,
         0xffff,
@@ -791,7 +789,7 @@ fn timings(b: &mut Builder, timing: Timing) -> Option<()> {
         "vc4_hdmi.c vc5_hdmi_set_timings HDMI_GCP_WORD_1 clear AVMUTE",
     )?;
     b.push(
-        Hdmi,
+        Block::Hdmi,
         0x0178,
         1 << 31,
         1 << 31,
@@ -799,7 +797,7 @@ fn timings(b: &mut Builder, timing: Timing) -> Option<()> {
         "vc4_hdmi.c vc5_hdmi_set_timings HDMI_GCP_CONFIG",
     )?;
     b.push(
-        Hdmi,
+        Block::Hdmi,
         0x0100,
         0,
         0xf,
@@ -809,7 +807,7 @@ fn timings(b: &mut Builder, timing: Timing) -> Option<()> {
     // HDMI1 CLOCK_STOP is VC5_DVP_REG at 0x0bc, not an HDMI-block register.
     // The write is a full 0, which clears the pixel-stop bit from reset.
     b.push(
-        Dvp,
+        Block::Dvp,
         0x00bc,
         0,
         0xffff_ffff,
@@ -833,17 +831,24 @@ fn csc(b: &mut Builder, limited: bool) -> Option<()> {
         (0x0000_2000, 0, 0x2000_0000, 0, 0, 0x0000_2000)
     };
     let cite = "vc4_hdmi.c vc5_hdmi_csc_setup";
-    b.push(Csc, 0x004, c12, 0xffff_ffff, Op::Write, cite)?;
-    b.push(Csc, 0x008, c14, 0xffff_ffff, Op::Write, cite)?;
-    b.push(Csc, 0x00c, c22, 0xffff_ffff, Op::Write, cite)?;
-    b.push(Csc, 0x010, c24, 0xffff_ffff, Op::Write, cite)?;
-    b.push(Csc, 0x014, c32, 0xffff_ffff, Op::Write, cite)?;
-    b.push(Csc, 0x018, c34, 0xffff_ffff, Op::Write, cite)?;
-    b.push(Dvp, 0x00ec, 0, 0xffff_ffff, Op::Write, cite)?;
-    b.push(Dvp, 0x00f0, 0x0035_4021, 0xffff_ffff, Op::Write, cite)?;
-    b.push(Csc, 0x02c, 0, 0xffff_ffff, Op::Write, cite)?;
+    b.push(Block::Csc, 0x004, c12, 0xffff_ffff, Op::Write, cite)?;
+    b.push(Block::Csc, 0x008, c14, 0xffff_ffff, Op::Write, cite)?;
+    b.push(Block::Csc, 0x00c, c22, 0xffff_ffff, Op::Write, cite)?;
+    b.push(Block::Csc, 0x010, c24, 0xffff_ffff, Op::Write, cite)?;
+    b.push(Block::Csc, 0x014, c32, 0xffff_ffff, Op::Write, cite)?;
+    b.push(Block::Csc, 0x018, c34, 0xffff_ffff, Op::Write, cite)?;
+    b.push(Block::Dvp, 0x00ec, 0, 0xffff_ffff, Op::Write, cite)?;
+    b.push(
+        Block::Dvp,
+        0x00f0,
+        0x0035_4021,
+        0xffff_ffff,
+        Op::Write,
+        cite,
+    )?;
+    b.push(Block::Csc, 0x02c, 0, 0xffff_ffff, Op::Write, cite)?;
     // ENABLE is bit 2. MODE_CUSTOM is 3 in bits 1:0.
-    b.push(Csc, 0x000, 0x7, 0xffff_ffff, Op::Write, cite)
+    b.push(Block::Csc, 0x000, 0x7, 0xffff_ffff, Op::Write, cite)
 }
 
 fn pixelvalve(b: &mut Builder, timing: Timing) -> Option<()> {
@@ -853,7 +858,7 @@ fn pixelvalve(b: &mut Builder, timing: Timing) -> Option<()> {
     let hfp = u32::from(timing.h_front) / ppc;
     let hact = u32::from(timing.h_active) / ppc;
     b.push(
-        Pv,
+        Block::Pv,
         0x00,
         0,
         1,
@@ -861,7 +866,7 @@ fn pixelvalve(b: &mut Builder, timing: Timing) -> Option<()> {
         "vc4_crtc.c vc4_crtc_pixelvalve_reset clear EN",
     )?;
     b.push(
-        Pv,
+        Block::Pv,
         0x00,
         1 << 1,
         1 << 1,
@@ -869,7 +874,7 @@ fn pixelvalve(b: &mut Builder, timing: Timing) -> Option<()> {
         "vc4_crtc.c vc4_crtc_pixelvalve_reset FIFO_CLR",
     )?;
     b.push(
-        Pv,
+        Block::Pv,
         0x0c,
         (hbp << 16) | hsync,
         0xffff_ffff,
@@ -877,7 +882,7 @@ fn pixelvalve(b: &mut Builder, timing: Timing) -> Option<()> {
         "vc4_crtc.c vc4_crtc_config_pv PV_HORZA",
     )?;
     b.push(
-        Pv,
+        Block::Pv,
         0x10,
         (hfp << 16) | hact,
         0xffff_ffff,
@@ -892,7 +897,7 @@ fn pixelvalve(b: &mut Builder, timing: Timing) -> Option<()> {
         let field_delay = timing.h_total() / (2 * ppc);
         let vbp_odd = vbp + 1;
         b.push(
-            Pv,
+            Block::Pv,
             0x1c,
             (vbp << 16) | vsync,
             0xffff_ffff,
@@ -900,7 +905,7 @@ fn pixelvalve(b: &mut Builder, timing: Timing) -> Option<()> {
             "vc4_crtc.c vc4_crtc_config_pv PV_VERTA_EVEN",
         )?;
         b.push(
-            Pv,
+            Block::Pv,
             0x20,
             (vfp << 16) | vact,
             0xffff_ffff,
@@ -909,7 +914,7 @@ fn pixelvalve(b: &mut Builder, timing: Timing) -> Option<()> {
         )?;
         let vcontrol = (1 << 1) | (1 << 4) | (field_delay << 6);
         b.push(
-            Pv,
+            Block::Pv,
             0x04,
             vcontrol,
             0xffff_ffff,
@@ -917,7 +922,7 @@ fn pixelvalve(b: &mut Builder, timing: Timing) -> Option<()> {
             "vc4_crtc.c vc4_crtc_config_pv PV_V_CONTROL interlace",
         )?;
         b.push(
-            Pv,
+            Block::Pv,
             0x08,
             0,
             0xffff_ffff,
@@ -925,7 +930,7 @@ fn pixelvalve(b: &mut Builder, timing: Timing) -> Option<()> {
             "vc4_crtc.c vc4_crtc_config_pv PV_VSYNCD_EVEN",
         )?;
         b.push(
-            Pv,
+            Block::Pv,
             0x14,
             (vbp_odd << 16) | vsync,
             0xffff_ffff,
@@ -934,7 +939,7 @@ fn pixelvalve(b: &mut Builder, timing: Timing) -> Option<()> {
         )?;
     } else {
         b.push(
-            Pv,
+            Block::Pv,
             0x04,
             1 << 1,
             0xffff_ffff,
@@ -942,7 +947,7 @@ fn pixelvalve(b: &mut Builder, timing: Timing) -> Option<()> {
             "vc4_crtc.c vc4_crtc_config_pv PV_V_CONTROL",
         )?;
         b.push(
-            Pv,
+            Block::Pv,
             0x08,
             0,
             0xffff_ffff,
@@ -950,7 +955,7 @@ fn pixelvalve(b: &mut Builder, timing: Timing) -> Option<()> {
             "vc4_crtc.c vc4_crtc_config_pv PV_VSYNCD_EVEN",
         )?;
         b.push(
-            Pv,
+            Block::Pv,
             0x14,
             (vbp << 16) | vsync,
             0xffff_ffff,
@@ -959,7 +964,7 @@ fn pixelvalve(b: &mut Builder, timing: Timing) -> Option<()> {
         )?;
     }
     b.push(
-        Pv,
+        Block::Pv,
         0x18,
         (vfp << 16) | vact,
         0xffff_ffff,
@@ -968,7 +973,7 @@ fn pixelvalve(b: &mut Builder, timing: Timing) -> Option<()> {
     )?;
     // NO_SWAP is 8, shifted by PV_MUX_CFG_RGB_PIXEL_MUX_MODE_SHIFT (2).
     b.push(
-        Pv,
+        Block::Pv,
         0x34,
         8 << 2,
         0xffff_ffff,
@@ -979,7 +984,7 @@ fn pixelvalve(b: &mut Builder, timing: Timing) -> Option<()> {
     // generic fifo_depth - 3*6. Format 24, clock select 0, pixel rep 0.
     let control = (1 << 1) | (32 << 15) | (1 << 14) | (1 << 13) | (1 << 12);
     b.push(
-        Pv,
+        Block::Pv,
         0x00,
         control,
         0xffff_ffff,
@@ -987,7 +992,7 @@ fn pixelvalve(b: &mut Builder, timing: Timing) -> Option<()> {
         "vc4_crtc.c vc4_crtc_config_pv PV_CONTROL",
     )?;
     b.push(
-        Pv,
+        Block::Pv,
         0x00,
         1,
         1,
@@ -995,7 +1000,7 @@ fn pixelvalve(b: &mut Builder, timing: Timing) -> Option<()> {
         "vc4_crtc.c vc4_crtc_atomic_enable PV_CONTROL_EN",
     )?;
     b.push(
-        Pv,
+        Block::Pv,
         0x04,
         1,
         1,
@@ -1080,7 +1085,7 @@ fn phy_lanes(b: &mut Builder, tmds: u64, lanes: [u8; 4]) -> Option<()> {
     }
     let vco = vco_freq(tmds)?;
     b.push(
-        Phy,
+        Block::Phy,
         0x000,
         0x0f,
         0xffff_ffff,
@@ -1088,7 +1093,7 @@ fn phy_lanes(b: &mut Builder, tmds: u64, lanes: [u8; 4]) -> Option<()> {
         "vc4_hdmi_phy.c vc5_hdmi_reset_phy",
     )?;
     b.push(
-        Phy,
+        Block::Phy,
         0x004,
         1 << 10,
         0xffff_ffff,
@@ -1096,7 +1101,7 @@ fn phy_lanes(b: &mut Builder, tmds: u64, lanes: [u8; 4]) -> Option<()> {
         "vc4_hdmi_phy.c vc5_hdmi_reset_phy",
     )?;
     b.push(
-        Phy,
+        Block::Phy,
         0x004,
         1 << 4,
         0xffff_ffff,
@@ -1104,7 +1109,7 @@ fn phy_lanes(b: &mut Builder, tmds: u64, lanes: [u8; 4]) -> Option<()> {
         "vc4_hdmi_phy.c vc5_hdmi_phy_init RNDGEN_PWRDN",
     )?;
     b.push(
-        Phy,
+        Block::Phy,
         0x000,
         0,
         0x0f,
@@ -1112,7 +1117,7 @@ fn phy_lanes(b: &mut Builder, tmds: u64, lanes: [u8; 4]) -> Option<()> {
         "vc4_hdmi_phy.c vc5_hdmi_phy_init release TX reset",
     )?;
     b.push(
-        Rm,
+        Block::Rm,
         0x000,
         (1 << 19) | (1 << 17) | (1 << 4),
         (1 << 19) | (1 << 17) | (1 << 4),
@@ -1120,7 +1125,7 @@ fn phy_lanes(b: &mut Builder, tmds: u64, lanes: [u8; 4]) -> Option<()> {
         "vc4_hdmi_phy.c vc5_hdmi_phy_init HDMI_RM_CONTROL",
     )?;
     b.push(
-        Phy,
+        Block::Phy,
         0x050,
         0,
         0x0fff_ffff,
@@ -1128,7 +1133,7 @@ fn phy_lanes(b: &mut Builder, tmds: u64, lanes: [u8; 4]) -> Option<()> {
         "vc4_hdmi_phy.c vc5_hdmi_phy_init PLL cal config 1",
     )?;
     b.push(
-        Phy,
+        Block::Phy,
         0x054,
         0,
         0x0fff_ffff,
@@ -1136,7 +1141,7 @@ fn phy_lanes(b: &mut Builder, tmds: u64, lanes: [u8; 4]) -> Option<()> {
         "vc4_hdmi_phy.c vc5_hdmi_phy_init PLL cal config 2",
     )?;
     b.push(
-        Rm,
+        Block::Rm,
         0x018,
         rm_offset(vco.freq) | (1 << 31),
         0xffff_ffff,
@@ -1144,7 +1149,7 @@ fn phy_lanes(b: &mut Builder, tmds: u64, lanes: [u8; 4]) -> Option<()> {
         "vc4_hdmi_phy.c vc5_hdmi_phy_init HDMI_RM_OFFSET",
     )?;
     b.push(
-        Phy,
+        Block::Phy,
         0x028,
         u32::from(vco.div) << 8,
         0xffff_ffff,
@@ -1152,7 +1157,7 @@ fn phy_lanes(b: &mut Builder, tmds: u64, lanes: [u8; 4]) -> Option<()> {
         "vc4_hdmi_phy.c vc5_hdmi_phy_init HDMI_TX_PHY_CLK_DIV",
     )?;
     b.push(
-        Phy,
+        Block::Phy,
         0x05c,
         0x0e14_e147,
         0xffff_ffff,
@@ -1160,7 +1165,7 @@ fn phy_lanes(b: &mut Builder, tmds: u64, lanes: [u8; 4]) -> Option<()> {
         "vc4_hdmi_phy.c vc5_hdmi_phy_init PLL cal config 4",
     )?;
     b.push(
-        Phy,
+        Block::Phy,
         0x01c,
         (1 << 5) | (1 << 6) | (1 << 13) | (u32::from(vco.sel) << 9),
         0xffff_ffff,
@@ -1169,7 +1174,7 @@ fn phy_lanes(b: &mut Builder, tmds: u64, lanes: [u8; 4]) -> Option<()> {
     )?;
     let pll1 = (1 << 13) | (3 << 11) | (1 << 14) | (0x8a << 16);
     b.push(
-        Phy,
+        Block::Phy,
         0x020,
         pll1,
         pll1,
@@ -1177,7 +1182,7 @@ fn phy_lanes(b: &mut Builder, tmds: u64, lanes: [u8; 4]) -> Option<()> {
         "vc4_hdmi_phy.c vc5_hdmi_phy_init PLL_CTL_1",
     )?;
     b.push(
-        Rm,
+        Block::Rm,
         0x01c,
         2 << 24,
         2 << 24,
@@ -1185,7 +1190,7 @@ fn phy_lanes(b: &mut Builder, tmds: u64, lanes: [u8; 4]) -> Option<()> {
         "vc4_hdmi_phy.c vc5_hdmi_phy_init HDMI_RM_FORMAT",
     )?;
     b.push(
-        Phy,
+        Block::Phy,
         0x034,
         1,
         1,
@@ -1194,7 +1199,7 @@ fn phy_lanes(b: &mut Builder, tmds: u64, lanes: [u8; 4]) -> Option<()> {
     )?;
     let word = if tmds >= 340_000_000 { 3 } else { 0 };
     b.push(
-        Phy,
+        Block::Phy,
         0x044,
         word,
         0xffff_ffff,
@@ -1202,7 +1207,7 @@ fn phy_lanes(b: &mut Builder, tmds: u64, lanes: [u8; 4]) -> Option<()> {
         "vc4_hdmi_phy.c vc5_hdmi_phy_init TMDS_CLK_WORD_SEL",
     )?;
     b.push(
-        Phy,
+        Block::Phy,
         0x014,
         u32::from(cp_current(vco.freq)) | (1 << 8) | (1 << 10) | (3 << 6) | (4 << 17) | (6 << 12),
         0xffff_ffff,
@@ -1214,7 +1219,7 @@ fn phy_lanes(b: &mut Builder, tmds: u64, lanes: [u8; 4]) -> Option<()> {
     let c2 = lane_settings(tmds, lanes[2]);
     let ck = lane_settings(tmds, lanes[3]);
     b.push(
-        Phy,
+        Block::Phy,
         0x008,
         ctl0(c0, c1, c2, ck),
         0xffff_ffff,
@@ -1223,7 +1228,7 @@ fn phy_lanes(b: &mut Builder, tmds: u64, lanes: [u8; 4]) -> Option<()> {
     )?;
     let ctl1 = ctl1_set(c0, c1, c2, ck);
     b.push(
-        Phy,
+        Block::Phy,
         0x00c,
         ctl1,
         ctl1,
@@ -1231,7 +1236,7 @@ fn phy_lanes(b: &mut Builder, tmds: u64, lanes: [u8; 4]) -> Option<()> {
         "vc4_hdmi_phy.c vc5_hdmi_phy_init PHY_CTL_1",
     )?;
     b.push(
-        Phy,
+        Block::Phy,
         0x010,
         ctl2(c0, c1, c2, ck, vco_gain(vco.freq)),
         0xffff_ffff,
@@ -1239,7 +1244,7 @@ fn phy_lanes(b: &mut Builder, tmds: u64, lanes: [u8; 4]) -> Option<()> {
         "vc4_hdmi_phy.c vc5_hdmi_phy_init PHY_CTL_2",
     )?;
     b.push(
-        Phy,
+        Block::Phy,
         0x04c,
         u32::from(lanes[0])
             | (u32::from(lanes[1]) << 4)
@@ -1250,7 +1255,7 @@ fn phy_lanes(b: &mut Builder, tmds: u64, lanes: [u8; 4]) -> Option<()> {
         "vc4_hdmi_phy.c vc5_hdmi_phy_init CHANNEL_SWAP",
     )?;
     b.push(
-        Phy,
+        Block::Phy,
         0x000,
         0,
         (1 << 5) | (1 << 4),
@@ -1258,7 +1263,7 @@ fn phy_lanes(b: &mut Builder, tmds: u64, lanes: [u8; 4]) -> Option<()> {
         "vc4_hdmi_phy.c vc5_hdmi_phy_init hold PLL reset",
     )?;
     b.push(
-        Phy,
+        Block::Phy,
         0x000,
         (1 << 5) | (1 << 4),
         (1 << 5) | (1 << 4),
@@ -1442,7 +1447,7 @@ impl Builder {
     fn new() -> Self {
         Self {
             writes: [Write {
-                block: Clock,
+                block: Block::Clock,
                 op: Op::Write,
                 offset: 0,
                 value: 0,
@@ -1556,37 +1561,37 @@ mod tests {
         // clk_summary: fw-clk-m2mc 149985000 and fw-clk-pixel-bvb 75000000
         // on fef05700.hdmi. The 15 kHz gap is tmds/100*101, not firmware rounding.
         let plan = built();
-        assert_eq!(plan.folded(Clock, CLOCK_M2MC), Some(149_985_000));
-        assert_eq!(plan.folded(Clock, CLOCK_PIXEL_BVB), Some(75_000_000));
+        assert_eq!(plan.folded(Block::Clock, CLOCK_M2MC), Some(149_985_000));
+        assert_eq!(plan.folded(Block::Clock, CLOCK_PIXEL_BVB), Some(75_000_000));
         assert!(plan
             .writes()
             .iter()
-            .all(|w| w.block != Clock || w.offset != 9));
+            .all(|w| w.block != Block::Clock || w.offset != 9));
     }
 
     #[test]
     fn timing_and_pixelvalve_match_the_capture() {
         // hdmi1_regs and crtc4_regs from the Linux capture, 1920x1080@60.
         let plan = built();
-        assert_eq!(plan.folded(Hdmi, 0x00e4), Some(0x0058_c780));
-        assert_eq!(plan.folded(Hdmi, 0x00e8), Some(0x0094_002c));
-        assert_eq!(plan.folded(Hdmi, 0x00ec), Some(0x0504_0438));
-        assert_eq!(plan.folded(Hdmi, 0x00f4), Some(0x0504_0438));
-        assert_eq!(plan.folded(Hdmi, 0x00f0), Some(0x0000_0024));
-        assert_eq!(plan.folded(Hdmi, 0x00f8), Some(0x044c_0024));
-        assert_eq!(plan.folded(Hdmi, 0x0170), Some(0x0000_0200));
-        assert_eq!(plan.folded(Hdmi, 0x017c), Some(0x0000_0010));
-        assert_eq!(plan.folded(Hdmi, 0x0100), Some(0));
-        assert_eq!(plan.folded(Pv, 0x0c), Some(0x004a_0016));
-        assert_eq!(plan.folded(Pv, 0x10), Some(0x002c_03c0));
-        assert_eq!(plan.folded(Pv, 0x14), Some(0x0024_0005));
-        assert_eq!(plan.folded(Pv, 0x18), Some(0x0004_0438));
-        assert_eq!(plan.folded(Pv, 0x04), Some(0x0000_0003));
-        assert_eq!(plan.folded(Pv, 0x08), Some(0));
-        assert_eq!(plan.folded(Pv, 0x34), Some(0x20));
+        assert_eq!(plan.folded(Block::Hdmi, 0x00e4), Some(0x0058_c780));
+        assert_eq!(plan.folded(Block::Hdmi, 0x00e8), Some(0x0094_002c));
+        assert_eq!(plan.folded(Block::Hdmi, 0x00ec), Some(0x0504_0438));
+        assert_eq!(plan.folded(Block::Hdmi, 0x00f4), Some(0x0504_0438));
+        assert_eq!(plan.folded(Block::Hdmi, 0x00f0), Some(0x0000_0024));
+        assert_eq!(plan.folded(Block::Hdmi, 0x00f8), Some(0x044c_0024));
+        assert_eq!(plan.folded(Block::Hdmi, 0x0170), Some(0x0000_0200));
+        assert_eq!(plan.folded(Block::Hdmi, 0x017c), Some(0x0000_0010));
+        assert_eq!(plan.folded(Block::Hdmi, 0x0100), Some(0));
+        assert_eq!(plan.folded(Block::Pv, 0x0c), Some(0x004a_0016));
+        assert_eq!(plan.folded(Block::Pv, 0x10), Some(0x002c_03c0));
+        assert_eq!(plan.folded(Block::Pv, 0x14), Some(0x0024_0005));
+        assert_eq!(plan.folded(Block::Pv, 0x18), Some(0x0004_0438));
+        assert_eq!(plan.folded(Block::Pv, 0x04), Some(0x0000_0003));
+        assert_eq!(plan.folded(Block::Pv, 0x08), Some(0));
+        assert_eq!(plan.folded(Block::Pv, 0x34), Some(0x20));
         // FIFO_CLR (bit 1) is in the programming write and has cleared by
         // the time crtc4_regs is read (capture PV_CONTROL = 0x00107001).
-        let pv = plan.folded(Pv, 0x00).unwrap();
+        let pv = plan.folded(Block::Pv, 0x00).unwrap();
         assert_eq!(pv & !0x2, 0x0010_7001);
         assert_eq!(pv & 0x2, 0x2);
     }
@@ -1594,54 +1599,57 @@ mod tests {
     #[test]
     fn phy_matches_the_capture_where_linux_owns_the_bits() {
         let plan = built();
-        assert_eq!(plan.folded(Phy, 0x028), Some(0x0000_0300));
-        assert_eq!(plan.folded(Phy, 0x01c), Some(0x0000_2060));
-        assert_eq!(plan.folded(Phy, 0x020), Some(0x008a_7800));
-        assert_eq!(plan.folded(Phy, 0x05c), Some(0x0e14_e147));
-        assert_eq!(plan.folded(Phy, 0x014), Some(0x0008_65d8));
-        assert_eq!(plan.folded(Phy, 0x008), Some(0x0c09_0909));
-        assert_eq!(plan.folded(Phy, 0x010), Some(0x0005_3000));
-        assert_eq!(plan.folded(Phy, 0x04c), Some(0x0000_2301));
-        assert_eq!(plan.folded(Phy, 0x044), Some(0));
-        assert_eq!(plan.folded(Phy, 0x034), Some(1));
-        assert_eq!(plan.folded(Rm, 0x018), Some(0x8a50_0000));
-        assert_eq!(plan.folded(Phy, 0x000), Some(0x30));
-        assert_eq!(plan.folded(Phy, 0x004), Some(0x10));
+        assert_eq!(plan.folded(Block::Phy, 0x028), Some(0x0000_0300));
+        assert_eq!(plan.folded(Block::Phy, 0x01c), Some(0x0000_2060));
+        assert_eq!(plan.folded(Block::Phy, 0x020), Some(0x008a_7800));
+        assert_eq!(plan.folded(Block::Phy, 0x05c), Some(0x0e14_e147));
+        assert_eq!(plan.folded(Block::Phy, 0x014), Some(0x0008_65d8));
+        assert_eq!(plan.folded(Block::Phy, 0x008), Some(0x0c09_0909));
+        assert_eq!(plan.folded(Block::Phy, 0x010), Some(0x0005_3000));
+        assert_eq!(plan.folded(Block::Phy, 0x04c), Some(0x0000_2301));
+        assert_eq!(plan.folded(Block::Phy, 0x044), Some(0));
+        assert_eq!(plan.folded(Block::Phy, 0x034), Some(1));
+        assert_eq!(plan.folded(Block::Rm, 0x018), Some(0x8a50_0000));
+        assert_eq!(plan.folded(Block::Phy, 0x000), Some(0x30));
+        assert_eq!(plan.folded(Block::Phy, 0x004), Some(0x10));
         // OR-only. The capture has extra prior bits; every bit Linux sets is present.
         // CTL_1 capture 0x000d4a5a, RM_CONTROL 0x000a0910, RM_FORMAT 0x02002710,
         // cal config 1 0x30000000 (upper nibble is outside the cleared mask).
         assert_eq!(
-            plan.folded(Phy, 0x00c).unwrap() & 0x000d_4a5a,
-            plan.folded(Phy, 0x00c).unwrap()
+            plan.folded(Block::Phy, 0x00c).unwrap() & 0x000d_4a5a,
+            plan.folded(Block::Phy, 0x00c).unwrap()
         );
         assert_eq!(
-            0x000d_4a5a & plan.folded(Phy, 0x00c).unwrap(),
-            plan.folded(Phy, 0x00c).unwrap()
+            0x000d_4a5a & plan.folded(Block::Phy, 0x00c).unwrap(),
+            plan.folded(Block::Phy, 0x00c).unwrap()
         );
         assert_eq!(
-            0x000a_0910 & plan.folded(Rm, 0x000).unwrap(),
-            plan.folded(Rm, 0x000).unwrap()
+            0x000a_0910 & plan.folded(Block::Rm, 0x000).unwrap(),
+            plan.folded(Block::Rm, 0x000).unwrap()
         );
         assert_eq!(
-            0x0200_2710 & plan.folded(Rm, 0x01c).unwrap(),
-            plan.folded(Rm, 0x01c).unwrap()
+            0x0200_2710 & plan.folded(Block::Rm, 0x01c).unwrap(),
+            plan.folded(Block::Rm, 0x01c).unwrap()
         );
-        assert_eq!(plan.folded(Phy, 0x050), Some(0));
-        assert_eq!(plan.folded(Phy, 0x054), Some(0));
+        assert_eq!(plan.folded(Block::Phy, 0x050), Some(0));
+        assert_eq!(plan.folded(Block::Phy, 0x054), Some(0));
     }
 
     #[test]
     fn hvs_and_xrgb_dlist_match_the_capture_format() {
         let plan = built();
-        assert_eq!(plan.folded(Hvs, 0x40), Some(0x8780_0438));
-        assert_eq!(plan.folded(Hvs, 0x44), Some(0x0100_0000));
-        assert_eq!(plan.folded(Hvs, 0x20), Some(u32::from(DLIST_WORD_BASE)));
+        assert_eq!(plan.folded(Block::Hvs, 0x40), Some(0x8780_0438));
+        assert_eq!(plan.folded(Block::Hvs, 0x44), Some(0x0100_0000));
+        assert_eq!(
+            plan.folded(Block::Hvs, 0x20),
+            Some(u32::from(DLIST_WORD_BASE))
+        );
         // Capture DISPLIST0 is 0x48 (word 72). The plan uses word 54.
         // See DLIST_WORD_BASE.
         let words: Vec<u32> = plan
             .writes()
             .iter()
-            .filter(|w| w.block == Dlist)
+            .filter(|w| w.block == Block::Dlist)
             .map(|w| w.value)
             .collect();
         assert_eq!(words.len(), 9);
@@ -1673,35 +1681,38 @@ mod tests {
     #[test]
     fn csc_scheduler_and_packets_for_limited_hdmi() {
         let plan = built();
-        assert_eq!(plan.folded(Csc, 0x004), Some(0x0000_1b80));
-        assert_eq!(plan.folded(Csc, 0x008), Some(0x0400_0000));
-        assert_eq!(plan.folded(Csc, 0x00c), Some(0x1b80_0000));
-        assert_eq!(plan.folded(Csc, 0x010), Some(0x0400_0000));
-        assert_eq!(plan.folded(Csc, 0x014), Some(0));
-        assert_eq!(plan.folded(Csc, 0x018), Some(0x0400_1b80));
-        assert_eq!(plan.folded(Csc, 0x000), Some(0x7));
-        assert_eq!(plan.folded(Dvp, 0x00f0), Some(0x0035_4021));
-        assert_eq!(plan.folded(Dvp, 0x00ec), Some(0));
+        assert_eq!(plan.folded(Block::Csc, 0x004), Some(0x0000_1b80));
+        assert_eq!(plan.folded(Block::Csc, 0x008), Some(0x0400_0000));
+        assert_eq!(plan.folded(Block::Csc, 0x00c), Some(0x1b80_0000));
+        assert_eq!(plan.folded(Block::Csc, 0x010), Some(0x0400_0000));
+        assert_eq!(plan.folded(Block::Csc, 0x014), Some(0));
+        assert_eq!(plan.folded(Block::Csc, 0x018), Some(0x0400_1b80));
+        assert_eq!(plan.folded(Block::Csc, 0x000), Some(0x7));
+        assert_eq!(plan.folded(Block::Dvp, 0x00f0), Some(0x0035_4021));
+        assert_eq!(plan.folded(Block::Dvp, 0x00ec), Some(0));
         // Capture scheduler 0x000cb00b has MODE_HDMI and MANUAL_FORMAT.
         // Bit 5 (IGNORE_VSYNC_PREDICTS) is written and is not in that readback.
         // Bit 1 is HDMI_ACTIVE, which the hardware sets.
-        let sched = plan.folded(Hdmi, 0x00e0).unwrap();
+        let sched = plan.folded(Block::Hdmi, 0x00e0).unwrap();
         assert_eq!(sched & ((1 << 15) | 1), (1 << 15) | 1);
         assert_ne!(0x000c_b00b & (1 << 5), 1 << 5);
         assert_eq!(sched & (1 << 5), 1 << 5);
         // Capture RAM_PACKET_CONFIG is 0x0001000c: enable plus AVI and SPD.
-        assert_eq!(plan.folded(Hdmi, 0x00bc), Some(0x0001_000c));
+        assert_eq!(plan.folded(Block::Hdmi, 0x00bc), Some(0x0001_000c));
         // VID_CTL capture is 0xc0000000. Bits 29, 23, and 16 are in the
         // programming write (frame-counter reset, clear-RGB, blank insert)
         // and are not set in the steady-state readback.
-        let vid = plan.folded(Hd, 0x0048).unwrap();
+        let vid = plan.folded(Block::Hd, 0x0048).unwrap();
         assert_eq!(vid & 0xc000_0000, 0xc000_0000);
         assert_eq!(vid & ((1 << 28) | (1 << 27)), 0);
         // FIFO capture 0x4041 is master | RECENTER | RECENTER_DONE.
         // DONE (bit 14) is status. The last write is master | RECENTER.
-        assert_eq!(plan.folded(Hdmi, 0x0074), Some(0x41));
+        assert_eq!(plan.folded(Block::Hdmi, 0x0074), Some(0x41));
         // GCP enable. Capture 0x80000003 keeps two low bits Linux does not set.
-        assert_eq!(plan.folded(Hdmi, 0x0178).unwrap() & (1 << 31), 1 << 31);
+        assert_eq!(
+            plan.folded(Block::Hdmi, 0x0178).unwrap() & (1 << 31),
+            1 << 31
+        );
     }
 
     #[test]
@@ -1710,9 +1721,9 @@ mod tests {
         input.hdmi = false;
         input.limited_range = false;
         let plan = plan(&input).unwrap();
-        assert_eq!(plan.folded(Hdmi, 0x00e0).unwrap() & 1, 0);
-        assert_eq!(plan.folded(Hdmi, 0x00bc), Some(1 << 16));
-        assert_eq!(plan.folded(Csc, 0x004), Some(0x2000));
+        assert_eq!(plan.folded(Block::Hdmi, 0x00e0).unwrap() & 1, 0);
+        assert_eq!(plan.folded(Block::Hdmi, 0x00bc), Some(1 << 16));
+        assert_eq!(plan.folded(Block::Csc, 0x004), Some(0x2000));
     }
 
     #[test]
@@ -1730,13 +1741,13 @@ mod tests {
         let logged = super::plan(&unallocated).unwrap();
         assert_eq!(logged.len(), 89);
         assert_eq!(logged.crc32(), 0x9137_32d4);
-        assert!(plan.count(Phy) > 0);
-        assert!(plan.count(Rm) > 0);
-        assert!(plan.count(Hdmi) > 0);
-        assert!(plan.count(Pv) > 0);
-        assert!(plan.count(Hvs) > 0);
-        assert_eq!(plan.count(Dlist), 9);
-        assert_eq!(plan.count(Clock), 2);
+        assert!(plan.count(Block::Phy) > 0);
+        assert!(plan.count(Block::Rm) > 0);
+        assert!(plan.count(Block::Hdmi) > 0);
+        assert!(plan.count(Block::Pv) > 0);
+        assert!(plan.count(Block::Hvs) > 0);
+        assert_eq!(plan.count(Block::Dlist), 9);
+        assert_eq!(plan.count(Block::Clock), 2);
     }
 
     #[test]
@@ -1768,19 +1779,19 @@ mod tests {
         let before = scan.crc32();
         assert!(scan.extend_scanout(148_500_000));
         assert_ne!(scan.crc32(), before);
-        assert_eq!(scan.folded(Clock, CLOCK_CORE), Some(200_000_000));
-        assert_eq!(scan.folded(Hvs, 0x0000), Some(0xaa0c_000e));
-        assert_eq!(scan.folded(Hvs, 0x000c), Some(0));
-        assert_eq!(scan.folded(Hvs, 0x0018), Some(0xc000_0000));
-        assert_eq!(scan.folded(Hvs, 0x0014), Some(0));
-        assert_eq!(scan.folded(Hvs, 0x006c), Some(0x3000_0000));
-        assert_eq!(scan.folded(Hvs, 0x005c), Some(0x6010_3010));
-        assert_eq!(scan.folded(Hvs, 0x004c), Some(0xad80_6020));
-        assert_eq!(scan.folded(Hdmi, HDMI_SCRAMBLER), Some(0));
+        assert_eq!(scan.folded(Block::Clock, CLOCK_CORE), Some(200_000_000));
+        assert_eq!(scan.folded(Block::Hvs, 0x0000), Some(0xaa0c_000e));
+        assert_eq!(scan.folded(Block::Hvs, 0x000c), Some(0));
+        assert_eq!(scan.folded(Block::Hvs, 0x0018), Some(0xc000_0000));
+        assert_eq!(scan.folded(Block::Hvs, 0x0014), Some(0));
+        assert_eq!(scan.folded(Block::Hvs, 0x006c), Some(0x3000_0000));
+        assert_eq!(scan.folded(Block::Hvs, 0x005c), Some(0x6010_3010));
+        assert_eq!(scan.folded(Block::Hvs, 0x004c), Some(0xad80_6020));
+        assert_eq!(scan.folded(Block::Hdmi, HDMI_SCRAMBLER), Some(0));
         let end = scan
             .writes()
             .iter()
-            .filter(|w| w.block == Dlist)
+            .filter(|w| w.block == Block::Dlist)
             .map(|w| w.value)
             .last();
         assert_eq!(end, Some(0x8000_0000));
@@ -1788,8 +1799,8 @@ mod tests {
 
         let mut fast = plan(&hdmi_1080p()).unwrap();
         assert!(fast.extend_scanout(400_000_000));
-        assert_eq!(fast.folded(Hdmi, HDMI_SCRAMBLER), Some(1));
-        assert_eq!(fast.folded(Clock, CLOCK_CORE), Some(400_000_000));
+        assert_eq!(fast.folded(Block::Hdmi, HDMI_SCRAMBLER), Some(1));
+        assert_eq!(fast.folded(Block::Clock, CLOCK_CORE), Some(400_000_000));
 
         // Prior bits outside the mask survive, which is the Linux read-modify.
         let prior = 0xffff_ffffu32;

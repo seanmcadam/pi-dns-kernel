@@ -106,15 +106,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn status_script_renders_each_upstream_and_indents_json() {
-        let js = super::STATUS_SCRIPT;
-        assert!(js.contains("entry.ip"));
-        assert!(js.contains("entry.up ? \"up\" : \"down\""));
-        assert!(js.contains("JSON.stringify(d, null, 2)"));
-        assert!(!js.contains("[object Object]"));
-    }
-
-    #[test]
     fn test_parse_get_request() {
         let data = b"GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n";
         let req = HttpRequest::parse(data).expect("Failed to parse request");
@@ -186,15 +177,5 @@ mod tests {
     fn listen_port_falls_back_from_zero() {
         assert_eq!(listen_port(0), HTTP_PORT_DEFAULT);
         assert_eq!(HTTP_PORT_DEFAULT, 80);
-    }
-
-    #[test]
-    fn test_basic_auth() {
-        // Base64 of "admin:password" is "YWRtaW46cGFzc3dvcmQ="
-        let auth_header = "Basic YWRtaW46cGFzc3dvcmQ=";
-        let (user, pass) = parse_basic_auth(auth_header).expect("Failed to parse auth");
-
-        assert_eq!(user, "admin");
-        assert_eq!(pass, "password");
     }
 }

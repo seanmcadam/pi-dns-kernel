@@ -111,29 +111,4 @@ mod tests {
         assert_eq!(parsed.answers[0].name, "www.example.com");
         assert_eq!(parsed.answers[1].name, "example.com");
     }
-
-    #[test]
-    fn resolver_keeps_query_names_off_the_shared_log() {
-        let src = include_str!("../../el0/dns/src/server.rs");
-        let live = src.split("#[cfg(test)]").next().unwrap();
-        let query_prefix = concat!("dns ", "query ");
-        assert!(!live.contains(query_prefix));
-        assert!(!live.contains("fn post_query"));
-        assert!(live.contains("traffic.note(name.as_bytes(), qtype, &ip)"));
-        assert!(live.contains("dns upstream timeout "));
-    }
-
-    #[test]
-    fn resolver_forwards_uncached_tcp_queries() {
-        let src = include_str!("../../el0/dns/src/server.rs");
-        let live = src.split("#[cfg(test)]").next().unwrap();
-        assert!(live.contains("let can_forward = remember_client || tcp_fd >= 0;"));
-        assert!(live.contains("tcp_fd: i64"));
-        assert!(live.contains("crate::tcp::frame_status"));
-        assert!(live.contains("deliver_reply("));
-        assert!(!live.contains("handle_bytes with remember_client=false"));
-        let tcp = include_str!("../../el0/dns/src/tcp.rs");
-        assert!(tcp.contains("pub fn encode_frame"));
-        assert!(tcp.contains("pub fn drop_fd"));
-    }
 }

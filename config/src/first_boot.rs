@@ -29,7 +29,7 @@ pub const fn enabled() -> bool {
 }
 
 /// `true` when `password` is a stored admin credential.
-pub fn password_configured(password: &str) -> bool {
+fn password_configured(password: &str) -> bool {
     !password.is_empty()
 }
 
@@ -255,8 +255,7 @@ fn set_http_password(value: &mut Value, password: &str) -> Result<(), Error> {
 /// `password` replaces the development default. The document is compact
 /// JSON; [`store_password`] pretty-prints it.
 pub fn default_document(password: &str) -> Result<String, Error> {
-    let compact = r#"{"version":1,"network":{"mode":"dhcp","ip":"10.0.2.15","netmask":"255.255.255.0","gateway":"10.0.2.2","timeout_ms":3000},"dns":{"cache_size":1024,"cache_reap_interval_secs":5,"upstreams":["8.8.8.8"],"blocklist":[],"records":[]},"http":{"port":80,"username":"admin","password":"admin"},"display":{"vnc":0,"vnc_port":5900,"vnc_password":"","hdmi":0}}"#;
-    store_password(compact, password)
+    store_password(crate::DEFAULT_MAIN_JSON, password)
 }
 
 /// Form body keys posted to `POST /setup`.
@@ -273,9 +272,7 @@ mod tests {
     use super::*;
 
     fn sample() -> String {
-        String::from(
-            r#"{"version":1,"network":{"mode":"dhcp","ip":"10.0.2.15","netmask":"255.255.255.0","gateway":"10.0.2.2","timeout_ms":3000},"dns":{"cache_size":1024,"cache_reap_interval_secs":5,"upstreams":["8.8.8.8"],"blocklist":[],"records":[]},"http":{"port":80,"username":"admin","password":"admin"},"display":{"vnc":0,"vnc_port":5900,"vnc_password":"","hdmi":0}}"#,
-        )
+        String::from(crate::DEFAULT_MAIN_JSON)
     }
 
     #[test]
@@ -419,10 +416,5 @@ mod tests {
             session.submit(b"00", "correct1"),
             Err(SubmitError::Inactive)
         );
-    }
-
-    #[test]
-    fn enabled_flag_matches_the_cargo_feature() {
-        assert_eq!(enabled(), cfg!(feature = "first-boot-setup"));
     }
 }

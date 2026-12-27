@@ -206,7 +206,7 @@ pub(crate) fn push_dec(out: &mut [u8], n: usize, mut value: u64) -> usize {
     push(out, n, &tmp[i..])
 }
 
-fn push_ip(out: &mut [u8], mut n: usize, ip: [u8; 4]) -> usize {
+pub(crate) fn push_ip(out: &mut [u8], mut n: usize, ip: [u8; 4]) -> usize {
     let mut i = 0;
     while i < 4 {
         if i > 0 {

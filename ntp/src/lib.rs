@@ -90,7 +90,7 @@ fn write_clock_at(out: &mut [u8], clock_ms: i64) {
     out[..8].copy_from_slice(&buf);
 }
 
-pub fn write_clock_ms(out: &mut [u8; 8], clock_ms: i64) {
+fn write_clock_ms(out: &mut [u8; 8], clock_ms: i64) {
     if clock_ms <= 0 {
         *out = [0; 8];
         return;
