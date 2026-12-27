@@ -18,7 +18,6 @@ pub enum Family {
 pub struct Identity {
     pub model: &'static str,
     pub family: Family,
-    pub revision: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,11 +50,7 @@ pub fn decode_revision(word: u32) -> Option<Identity> {
         0x17 => ("pi5", Family::Pi5),
         _ => ("unknown", Family::Other),
     };
-    Some(Identity {
-        model,
-        family,
-        revision: word,
-    })
+    Some(Identity { model, family })
 }
 
 pub fn decode_compatible(blob: &[u8]) -> Option<Identity> {
@@ -72,7 +67,6 @@ pub fn decode_compatible(blob: &[u8]) -> Option<Identity> {
             return Some(Identity {
                 model,
                 family: *family,
-                revision: 0,
             });
         }
     }

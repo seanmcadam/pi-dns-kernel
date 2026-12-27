@@ -1691,7 +1691,7 @@ pub fn poll_warm_hdmi() {
     poll_native_scan();
     if crate::hdmi_hw::warm_hpd_armed() {
         crate::boot::keepalive();
-        crate::act::note_progress(crate::timer::millis());
+        crate::act::note_progress();
         let Some(done) = crate::hdmi_hw::poll_warm_hpd(crate::timer::millis()) else {
             return;
         };
@@ -1756,7 +1756,7 @@ fn poll_post_boot_hdmi() {
         return;
     }
     crate::boot::keepalive();
-    crate::act::note_progress(crate::timer::millis());
+    crate::act::note_progress();
     log_native_hdmi();
     let ok = try_native_apply();
     if ok {
@@ -1773,7 +1773,7 @@ fn log_post_fail(backoff_ms: u64) {
 
 fn finish_deferred_warm(done: crate::hdmi_hw::WarmHpdDone) {
     crate::boot::keepalive();
-    crate::act::note_progress(crate::timer::millis());
+    crate::act::note_progress();
     if done.fw_mode != 0 {
         finish_fw_reprobe(done);
         return;
@@ -1800,7 +1800,7 @@ fn finish_deferred_warm(done: crate::hdmi_hw::WarmHpdDone) {
         true
     } else if done.rebringup {
         crate::boot::keepalive();
-        crate::act::note_progress(crate::timer::millis());
+        crate::act::note_progress();
         crate::hdmi_hw::recover_warm_both()
     } else if done.legacy_reset {
         crate::hdmi_hw::complete_deferred_legacy(done.timed_out);
@@ -1894,7 +1894,7 @@ fn finish_fw_reprobe(done: crate::hdmi_hw::WarmHpdDone) {
 /// the console fallback and then the last-resort size.
 fn install_firmware_fb(mode: u8) -> bool {
     crate::boot::keepalive();
-    crate::act::note_progress(crate::timer::millis());
+    crate::act::note_progress();
     let (edid_n, edid_id) = crate::hdmi_hw::hot_display_ids();
     let mut edid_rc = [None; 2];
     let mut edid = [[0u8; 8]; 2];

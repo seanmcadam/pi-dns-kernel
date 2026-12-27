@@ -387,7 +387,7 @@ pub extern "C" fn kernel_main(entry_el: u64) -> ! {
         #[cfg(feature = "board-pi4")]
         {
             let now = timer::millis();
-            act::note_progress(now);
+            act::note_progress();
             // The owner sets this while it is inside smoltcp. Two seconds
             // without a return means the poll did not come back. Freeze the
             // panel and stop.

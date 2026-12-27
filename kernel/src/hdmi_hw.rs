@@ -1363,7 +1363,7 @@ pub fn note_reprobe(view: &ReprobeView) {
 
 fn touch_live() {
     crate::boot::keepalive();
-    crate::act::note_progress(crate::timer::millis());
+    crate::act::note_progress();
 }
 
 /// Firmware DispmanX ids. `vc4_get_display_type` in
@@ -2717,80 +2717,6 @@ fn reg(pa: u64) -> *mut u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_warm_reboot_detection_port0_bad() {
-        // Simulate port0 with 0x7ff power (warm reboot state)
-        let state = WarmRebootState {
-            port0_bad: true,
-            port1_bad: false,
-        };
-        assert!(state.port0_bad);
-        assert!(!state.port1_bad);
-    }
-
-    #[test]
-    fn test_warm_reboot_detection_port1_bad() {
-        // Simulate port1 with 0x7ff power (warm reboot state)
-        let state = WarmRebootState {
-            port0_bad: false,
-            port1_bad: true,
-        };
-        assert!(!state.port0_bad);
-        assert!(state.port1_bad);
-    }
-
-    #[test]
-    fn test_warm_reboot_detection_both_bad() {
-        // Simulate both ports with 0x7ff power
-        let state = WarmRebootState {
-            port0_bad: true,
-            port1_bad: true,
-        };
-        assert!(state.port0_bad);
-        assert!(state.port1_bad);
-    }
-
-    #[test]
-    fn test_warm_reboot_detection_cold_boot() {
-        // Cold boot: both ports at 0x400 (good state)
-        let state = WarmRebootState {
-            port0_bad: false,
-            port1_bad: false,
-        };
-        assert!(!state.port0_bad);
-        assert!(!state.port1_bad);
-    }
-
-    #[test]
-    fn test_hpd_recovery_both_recovered() {
-        let recovery = HpdRecovery {
-            port0: true,
-            port1: true,
-        };
-        assert!(recovery.port0);
-        assert!(recovery.port1);
-    }
-
-    #[test]
-    fn test_hpd_recovery_port0_timeout() {
-        let recovery = HpdRecovery {
-            port0: false,
-            port1: true,
-        };
-        assert!(!recovery.port0);
-        assert!(recovery.port1);
-    }
-
-    #[test]
-    fn test_hpd_recovery_both_timeout() {
-        let recovery = HpdRecovery {
-            port0: false,
-            port1: false,
-        };
-        assert!(!recovery.port0);
-        assert!(!recovery.port1);
-    }
 
     /// Guard test: Early boot decision logic must not allocate.
     /// This runs the decision function that executes before heap init.

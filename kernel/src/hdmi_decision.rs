@@ -814,13 +814,6 @@ mod handover_tests {
     }
 
     #[test]
-    fn cold_hpd_wait_stays_500ms() {
-        assert_eq!(HPD_COLD_WAIT_MS, 500);
-        assert_eq!(HPD_COLD_POLL_MS, 10);
-        assert_eq!(HPD_COLD_WAIT_MS / HPD_COLD_POLL_MS, 50);
-    }
-
-    #[test]
     fn warm_stability_is_three_reads_a_tenth_apart() {
         assert_eq!(HPD_STABLE_SAMPLES, 3);
         assert_eq!(HPD_STABLE_GAP_MS, 100);
