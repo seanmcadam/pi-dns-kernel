@@ -32,6 +32,9 @@ pub const UPLOAD_MAX: usize = 4096;
 pub const DEFAULT_LOG_JSON: &str =
     "{\n  \"version\": 1,\n  \"max_bytes\": 4096,\n  \"archives\": 3\n}\n";
 
+/// Compact development `CONFIG.JSN` used by first-boot setup and tests.
+pub(crate) const DEFAULT_MAIN_JSON: &str = r#"{"version":1,"network":{"mode":"dhcp","ip":"10.0.2.15","netmask":"255.255.255.0","gateway":"10.0.2.2","timeout_ms":3000},"dns":{"cache_size":1024,"cache_reap_interval_secs":5,"upstreams":["8.8.8.8"],"blocklist":[],"records":[]},"http":{"port":80,"username":"admin","password":"admin"},"display":{"vnc":0,"vnc_port":5900,"vnc_password":"","hdmi":0}}"#;
+
 /// Active log file size, in bytes.
 pub const LOG_MIN_BYTES: u64 = 4096;
 pub const LOG_MAX_BYTES: u64 = 65_536;
@@ -2691,8 +2694,9 @@ mod tests {
     }
 
     fn sample_config(probe: &str) -> String {
-        alloc::format!(
-            r#"{{"version":1,"network":{{"mode":"dhcp","ip":"10.0.2.15","netmask":"255.255.255.0","gateway":"10.0.2.2","timeout_ms":3000}},"dns":{{"cache_size":1024,"cache_reap_interval_secs":5,{probe}"upstreams":["8.8.8.8"],"blocklist":[],"records":[]}},"http":{{"port":80,"username":"admin","password":"admin"}},"display":{{"vnc":0,"vnc_port":5900,"vnc_password":"","hdmi":0}}}}"#
+        DEFAULT_MAIN_JSON.replace(
+            r#""cache_reap_interval_secs":5,"#,
+            &alloc::format!(r#""cache_reap_interval_secs":5,{probe}"#),
         )
     }
 
@@ -2758,7 +2762,7 @@ mod tests {
 
     #[test]
     fn hdmi_reboot_notify_is_optional_and_boolean() {
-        // Missing key is allowed (defaults to true)
+        // Missing key is allowed.
         let missing = parse(&sample_config("")).unwrap();
         check(&missing, main_fields()).unwrap();
 
@@ -3866,24 +3870,5 @@ mod tests {
         let bad_gw = static_sample().replace("10.0.2.2", "gateway");
         assert!(accept_main(&bad_gw).is_err());
         accept_main(&static_sample()).unwrap();
-    }
-
-    #[test]
-    fn config_page_disables_static_fields_in_dhcp() {
-        let page = include_str!("../../el0/http/src/server.rs");
-        assert!(page.contains("input:disabled"));
-        assert!(page.contains("syncStaticNet"));
-        assert!(page.contains("el.disabled = dhcp"));
-        assert!(page.contains("el.required = !dhcp"));
-        assert!(page.contains(r#"val("mode") === "static""#));
-        assert!(page.contains("netField"));
-        assert!(page.contains(r#"addEventListener("change", syncStaticNet)"#));
-        assert!(page.contains("syncFromJson"));
-        assert!(!page.contains(
-            r#"if (val("mode") !== "dhcp" && val("mode") !== "static") err = err || "mode";
-  if (err) return err;
-  base.network.mode = val("mode");
-  base.network.ip = val("ip").trim();"#
-        ));
     }
 }

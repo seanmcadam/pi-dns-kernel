@@ -28,13 +28,13 @@ A purpose-built, bare-metal kernel written in Rust (no Linux, `no_std`) for the 
 ### Implemented
 - ✅ Bare-metal boot on Raspberry Pi 4 (AArch64). The image boots and runs on Raspberry Pi 4B hardware
 - ✅ Serial UART output for debugging (115200 baud)
-- ✅ Memory allocation (first-fit heap, `kalloc`). DNS block lists use a separate pool of unused board RAM, sized to the list, and return that memory when a list is replaced or cleared. DNS block lists use a separate pool of unused board RAM, sized to the list, and return that memory when a list is replaced or cleared
+- ✅ Memory allocation (first-fit heap, `kalloc`). DNS block lists use a separate pool of unused board RAM, sized to the list, and return that memory when a list is replaced or cleared
 - ✅ Logging infrastructure
 - ✅ Timer support
 - ✅ DNS protocol implementation (parsing and building packets)
-  - A, AAAA, CNAME, PTR, NS, MX, TXT records
+  - A, AAAA, CNAME, PTR, NS, and MX records. TXT is a known type and the builder writes it; the parser stores TXT rdata as unknown bytes
   - Name compression
-  - Full unit test coverage
+  - Unit tests cover query parsing, response building, and name compression
 - ✅ HTTP server implementation
   - GET/POST/PUT/DELETE methods
   - Basic authentication
@@ -172,6 +172,8 @@ Errors: `-1` unknown number, `-2` bad pointer, `-3` bad fd, `-4` bad argument, `
 - EMMC2 SD driver and GENET Ethernet driver, compiled into `boot/pi4/kernel8.img`
 
 ## Architecture
+
+Pi 4 warm native HDMI bring-up (`display.hdmi_warm_native`) is described in [`docs/hdmi-native.md`](docs/hdmi-native.md).
 
 ```
 ┌─────────────────────────────────────┐
@@ -336,13 +338,13 @@ Pass test numbers or a group name to run the tests that cover a change. The chos
 ./scripts/test-integration.sh --list
 ```
 
-`--list` prints every number, the group names, and which tests share a guest. The numbers are 1–31 and 52–74. A range stays inside one of those spans.
+`--list` prints every number, the group names, and which tests share a guest. The numbers are 1–31 and 52–81. A range stays inside one of those spans.
 
 The early tests share the first QEMU guest (no disk, serial log `qemu/boot-output.txt`): 1, 2, 3, 4, 5, 6, 7, 8, 15, 17, 18, 19, 22, 23, 24, 25, 52, 55, 56, 58, 59, 62, and 65. Selecting any of them still boots that guest. The tests on it that were not named are skipped. Test 19 reads the boot log after the guest stops. Tests 24 and 25 are one check and run together. Test 18 checks that test 2's query name stayed off the shared log, so select 2 as well. The `dns` group includes both.
 
 Tests 30, 53, and 54 share the JSON-disk guest. Test 30's second boot, which checks that log settings survived a reboot, runs only when test 30 itself is selected. Tests 16 and 21 share the EL0 guest. Test 21 reads that guest's serial log. Every other numbered test boots its own QEMU, or only builds, and that QEMU stays down when the test is not selected.
 
-`block` is tests 64, 67, 69, 70, 71, 72, and 74. `firmware` is test 57. `hdmi` is tests 30 and 27: the `display.hdmi_skip_phy_powerdown` and `hdmi_warm_reboot_mode` checks live inside test 30, and test 27 checks the Pi 4 HDMI console line.
+`block` is tests 64, 67, 69, 70, 71, 72, 74, and 79. `firmware` is test 57. `hdmi` is tests 30 and 27: the `display.hdmi_skip_phy_powerdown` and `hdmi_warm_reboot_mode` checks live inside test 30, and test 27 checks the Pi 4 HDMI console line.
 
 ## Boards
 

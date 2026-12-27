@@ -385,6 +385,39 @@ pub fn image_ok(len: u32, head: &[u8]) -> bool {
 /// blob is not a device tree or it has no bootloader node, so the caller
 /// cannot tell. An empty property and a big-endian `1` both count as tryboot.
 pub fn bootloader_tryboot(blob: &[u8]) -> Option<bool> {
+    // A real blob starts with an empty root, so chosen/bootloader is not
+    // at a fixed depth. Match the node names wherever they sit.
+    let saw_loader = core::cell::Cell::new(false);
+    let tryboot = core::cell::Cell::new(None);
+    walk_fdt(
+        blob,
+        |path, depth| {
+            if under_bootloader(path, depth) {
+                saw_loader.set(true);
+            }
+        },
+        |path, depth, prop, value| {
+            if under_bootloader(path, depth) && prop == Some("tryboot") {
+                saw_loader.set(true);
+                tryboot.set(Some(tryboot_value(value)));
+            } else if under_chosen(path, depth) && prop == Some("tryboot") {
+                tryboot.set(Some(tryboot_value(value)));
+            }
+            Some(false)
+        },
+    )?;
+    if let Some(flag) = tryboot.get() {
+        return Some(flag);
+    }
+    if saw_loader.get() {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Header of a flattened device tree: structure offset and strings block.
+fn fdt_view(blob: &[u8]) -> Option<(usize, usize, &[u8])> {
     if blob.len() < 40 || u32be(blob, 0)? != 0xd00d_feed {
         return None;
     }
@@ -397,14 +430,21 @@ pub fn bootloader_tryboot(blob: &[u8]) -> Option<bool> {
     if off_struct > total || off_strings > total {
         return None;
     }
-    let strings = &blob[off_strings..total];
+    Some((total, off_struct, &blob[off_strings..total]))
+}
+
+/// Walk FDT structure tokens. `on_end` sees the node being closed, before
+/// that node is popped. `on_prop` returning `None` aborts the walk.
+/// `Some(true)` stops after that property.
+fn walk_fdt(
+    blob: &[u8],
+    mut on_end: impl FnMut(&[&str], usize),
+    mut on_prop: impl FnMut(&[&str], usize, Option<&str>, &[u8]) -> Option<bool>,
+) -> Option<()> {
+    let (total, off_struct, strings) = fdt_view(blob)?;
     let mut p = off_struct;
-    // A real blob starts with an empty root, so chosen/bootloader is not
-    // at a fixed depth. Match the node names wherever they sit.
     let mut path: [&str; 8] = ["", "", "", "", "", "", "", ""];
     let mut depth = 0usize;
-    let mut saw_loader = false;
-    let mut tryboot = None;
     while p + 4 <= total {
         let token = u32be(blob, p)?;
         p += 4;
@@ -428,9 +468,7 @@ pub fn bootloader_tryboot(blob: &[u8]) -> Option<bool> {
                 if depth == 0 {
                     return None;
                 }
-                if under_bootloader(&path, depth) {
-                    saw_loader = true;
-                }
+                on_end(&path, depth);
                 depth -= 1;
                 if depth < path.len() {
                     path[depth] = "";
@@ -448,12 +486,8 @@ pub fn bootloader_tryboot(blob: &[u8]) -> Option<bool> {
                 }
                 let value = &blob[p..p + len];
                 p = (p + len + 3) & !3;
-                let prop = cstr_at(strings, nameoff);
-                if under_bootloader(&path, depth) && prop == Some("tryboot") {
-                    saw_loader = true;
-                    tryboot = Some(tryboot_value(value));
-                } else if under_chosen(&path, depth) && prop == Some("tryboot") {
-                    tryboot = Some(tryboot_value(value));
+                if on_prop(&path, depth, cstr_at(strings, nameoff), value)? {
+                    return Some(());
                 }
             }
             4 => {}
@@ -461,14 +495,7 @@ pub fn bootloader_tryboot(blob: &[u8]) -> Option<bool> {
             _ => return None,
         }
     }
-    if let Some(flag) = tryboot {
-        return Some(flag);
-    }
-    if saw_loader {
-        Some(false)
-    } else {
-        None
-    }
+    Some(())
 }
 
 fn node_base(name: &str) -> &str {
@@ -520,80 +547,24 @@ pub const VC_ASSERT_MAGIC: u32 = 0x5452_5341;
 /// both big-endian, as `vclog` reads them. `None` if the node or the
 /// property is absent, or the size is empty or above 1 MiB.
 pub fn chosen_log(blob: &[u8]) -> Option<(u32, u32)> {
-    if blob.len() < 40 || u32be(blob, 0)? != 0xd00d_feed {
-        return None;
-    }
-    let total = u32be(blob, 4)? as usize;
-    if total < 40 || total > blob.len() {
-        return None;
-    }
-    let off_struct = u32be(blob, 8)? as usize;
-    let off_strings = u32be(blob, 12)? as usize;
-    if off_struct > total || off_strings > total {
-        return None;
-    }
-    let strings = &blob[off_strings..total];
-    let mut p = off_struct;
-    let mut path: [&str; 8] = ["", "", "", "", "", "", "", ""];
-    let mut depth = 0usize;
-    while p + 4 <= total {
-        let token = u32be(blob, p)?;
-        p += 4;
-        match token {
-            1 => {
-                let start = p;
-                while p < total && blob[p] != 0 {
-                    p += 1;
+    let found = core::cell::Cell::new(None);
+    walk_fdt(
+        blob,
+        |_, _| {},
+        |path, depth, prop, value| {
+            if under_chosen(path, depth) && prop == Some("log") && value.len() >= 8 {
+                let start = u32::from_be_bytes([value[0], value[1], value[2], value[3]]);
+                let size = u32::from_be_bytes([value[4], value[5], value[6], value[7]]);
+                if size > 0 && size <= 1024 * 1024 {
+                    found.set(Some((start, size)));
+                    return Some(true);
                 }
-                if p >= total {
-                    return None;
-                }
-                let name = core::str::from_utf8(&blob[start..p]).ok()?;
-                p = (p + 4) & !3;
-                if depth < path.len() {
-                    path[depth] = node_base(name);
-                }
-                depth += 1;
+                return None;
             }
-            2 => {
-                if depth == 0 {
-                    return None;
-                }
-                depth -= 1;
-                if depth < path.len() {
-                    path[depth] = "";
-                }
-            }
-            3 => {
-                if p + 8 > total {
-                    return None;
-                }
-                let len = u32be(blob, p)? as usize;
-                let nameoff = u32be(blob, p + 4)? as usize;
-                p += 8;
-                if p + len > total {
-                    return None;
-                }
-                let value = &blob[p..p + len];
-                p = (p + len + 3) & !3;
-                if under_chosen(&path, depth)
-                    && cstr_at(strings, nameoff) == Some("log")
-                    && value.len() >= 8
-                {
-                    let start = u32::from_be_bytes([value[0], value[1], value[2], value[3]]);
-                    let size = u32::from_be_bytes([value[4], value[5], value[6], value[7]]);
-                    if size > 0 && size <= 1024 * 1024 {
-                        return Some((start, size));
-                    }
-                    return None;
-                }
-            }
-            4 => {}
-            9 => break,
-            _ => return None,
-        }
-    }
-    None
+            Some(false)
+        },
+    )?;
+    found.get()
 }
 
 fn u32_le(bytes: &[u8], off: usize) -> Option<u32> {

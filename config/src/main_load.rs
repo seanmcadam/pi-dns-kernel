@@ -62,9 +62,7 @@ mod tests {
     use alloc::string::String;
 
     fn sample() -> String {
-        String::from(
-            r#"{"version":1,"network":{"mode":"dhcp","ip":"10.0.2.15","netmask":"255.255.255.0","gateway":"10.0.2.2","timeout_ms":3000},"dns":{"cache_size":1024,"cache_reap_interval_secs":5,"upstreams":["8.8.8.8"],"blocklist":[],"records":[]},"http":{"port":80,"username":"admin","password":"admin"},"display":{"vnc":0,"vnc_port":5900,"vnc_password":"","hdmi":0}}"#,
-        )
+        String::from(crate::DEFAULT_MAIN_JSON)
     }
 
     /// Apply one boot to an in-memory `CONFIG.JSN`. Defaults are written

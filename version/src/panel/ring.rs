@@ -271,13 +271,7 @@ impl QueryBook {
         if out.len() < BOOK_LEN {
             return 0;
         }
-        let part = self.part();
-        let n = part.write_book(out);
-        if n == BOOK_LEN {
-            BOOK_LEN
-        } else {
-            0
-        }
+        self.part().write_book(out)
     }
 
     fn part(&self) -> DnsPart {

@@ -205,12 +205,10 @@ pub struct ApplySeq {
 }
 
 impl ApplySeq {
+    // Clippy asks for `is_empty` beside `len`. The method was unused.
+    #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         self.len
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
     }
 
     pub fn get(&self, index: usize) -> Option<(ApplyStep, u16)> {

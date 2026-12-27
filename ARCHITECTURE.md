@@ -198,7 +198,7 @@ The firmware probes HDMI and paints the rainbow before this kernel runs. The ker
 
 ## HDMI and display
 
-Two different paths exist. The boot console is the one that must not disturb a picture the firmware already brought up. The optional EL0 HDMI process is off unless `display.hdmi` is 1.
+Two different paths exist. The boot console is the one that must not disturb a picture the firmware already brought up. The optional EL0 HDMI process is off unless `display.hdmi` is 1. Pi 4 warm native modeset is in [`docs/hdmi-native.md`](docs/hdmi-native.md).
 
 ### Boot console
 
