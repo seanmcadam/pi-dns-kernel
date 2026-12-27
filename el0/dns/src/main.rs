@@ -20,6 +20,11 @@ mod syscall {
     include!("../../user-common/syscall.rs");
 }
 
+mod fmt {
+    #![allow(dead_code)]
+    include!("../../user-common/fmt.rs");
+}
+
 pub(crate) const HEAP_VA: usize = 0x1_000A_0000;
 pub(crate) const HEAP_SIZE: usize = 1536 * 1024;
 /// `udp_recv` alone takes about 1.5 KiB. Stacks grow down, so each worker

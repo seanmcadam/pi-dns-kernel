@@ -12,7 +12,9 @@ mod syscall {
     include!("../../user-common/syscall.rs");
 }
 
-use syscall::{sys, CLOCK_PREFIX, FILE_WRITE, LOG_DRAIN, LOG_EMIT, LOG_PUBLISH, LOG_RELOAD};
+use syscall::{
+    sys, yield_now, CLOCK_PREFIX, FILE_WRITE, LOG_DRAIN, LOG_EMIT, LOG_PUBLISH, LOG_RELOAD,
+};
 
 const PERSIST: u8 = 1;
 
@@ -114,10 +116,6 @@ fn file_write(name: &[u8], data: &[u8], append: bool) -> i64 {
         if append { 1 } else { 0 },
         0,
     )
-}
-
-fn yield_now() {
-    syscall::yield_now();
 }
 
 /// Lab image only. This task may append `LOG.TXT` and must not write a boot

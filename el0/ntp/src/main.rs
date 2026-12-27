@@ -17,8 +17,13 @@ mod syscall {
     include!("../../user-common/syscall.rs");
 }
 
+mod fmt {
+    #![allow(dead_code)]
+    include!("../../user-common/fmt.rs");
+}
+
 use syscall::{
-    sys, EAGAIN, LOG_POST, NET_READY, NTP, TIME_MS, UDP_BIND, UDP_RECV, UDP_SEND, YIELD,
+    log_post, sys, time_ms, EAGAIN, NET_READY, NTP, UDP_BIND, UDP_RECV, UDP_SEND, YIELD,
 };
 
 const CLIENT_PORT: u16 = 12300;
@@ -140,7 +145,7 @@ fn ensure_sockets(client: &mut Client) {
         match bind(CLIENT_PORT) {
             Bind::Ready(fd) => {
                 client.client = fd;
-                post(b"ntp client socket 12300");
+                log_post(b"ntp client socket 12300");
             }
             Bind::Later => {}
             Bind::Failed => client.client_stop = true,
@@ -150,7 +155,7 @@ fn ensure_sockets(client: &mut Client) {
         match bind(SERVER_PORT) {
             Bind::Ready(fd) => {
                 client.server = fd;
-                post(b"ntp server socket 123");
+                log_post(b"ntp server socket 123");
             }
             Bind::Later => {}
             Bind::Failed => client.server_stop = true,
@@ -177,7 +182,7 @@ fn bind(port: u16) -> Bind {
     let mut n = push_bytes(&mut buf, 0, b"ntp bind ");
     n = push_u64(&mut buf, n, port as u64);
     n = push_bytes(&mut buf, n, b" failed");
-    post(&buf[..n]);
+    log_post(&buf[..n]);
     Bind::Failed
 }
 
@@ -192,10 +197,6 @@ fn load_view() -> Option<ntp::View> {
 
 fn net_ready() -> bool {
     sys(NET_READY, 0, 0, 0, 0, 0, 0) == 1
-}
-
-fn time_ms() -> u64 {
-    sys(TIME_MS, 0, 0, 0, 0, 0, 0) as u64
 }
 
 fn load_targets(client: &mut Client, view: &ntp::View) {
@@ -229,7 +230,7 @@ fn load_targets(client: &mut Client, view: &ntp::View) {
 
 fn push_ip(client: &mut Client, ip: [u8; 4], port: u16) {
     let mut target = Target::empty();
-    target.host_len = write_ip(&mut target.host, ip) as u8;
+    target.host_len = fmt::write_ip(&mut target.host, ip) as u8;
     target.port = port;
     target.ip = ip;
     target.have_ip = true;
@@ -436,7 +437,7 @@ fn take_ntp(
                 name_len: name_n as u8,
             };
             if !apply_sample(&sample) {
-                post(b"ntp reject clock");
+                log_post(b"ntp reject clock");
                 return false;
             }
             client.next_ms = now.saturating_add(client.interval_ms);
@@ -450,7 +451,7 @@ fn take_ntp(
             let mut buf = [0u8; 40];
             let mut n = push_bytes(&mut buf, 0, b"ntp reject ");
             n = push_bytes(&mut buf, n, reason.as_bytes());
-            post(&buf[..n]);
+            log_post(&buf[..n]);
             false
         }
     }
@@ -474,7 +475,7 @@ fn finish_fail(client: &mut Client, now: u64) {
     client.next_ms = now.saturating_add(RETRY_MS);
     if !client.failed {
         client.failed = true;
-        post(b"ntp no server");
+        log_post(b"ntp no server");
     }
 }
 
@@ -548,45 +549,6 @@ fn send_to(fd: i64, data: &[u8], ip: [u8; 4], port: u16) -> bool {
     ) == 0
 }
 
-fn write_ip(out: &mut [u8], ip: [u8; 4]) -> usize {
-    let mut n = 0;
-    let mut i = 0;
-    while i < 4 {
-        if i > 0 && n < out.len() {
-            out[n] = b'.';
-            n += 1;
-        }
-        n = write_dec(out, n, ip[i]);
-        i += 1;
-    }
-    n
-}
-
-fn write_dec(out: &mut [u8], mut n: usize, mut value: u8) -> usize {
-    let mut tmp = [0u8; 3];
-    let mut i = 3;
-    if value == 0 {
-        i -= 1;
-        tmp[i] = b'0';
-    }
-    while value > 0 && i > 0 {
-        i -= 1;
-        tmp[i] = b'0' + (value % 10);
-        value /= 10;
-    }
-    while i < 3 && n < out.len() {
-        out[n] = tmp[i];
-        n += 1;
-        i += 1;
-    }
-    n
-}
-
-fn post(text: &[u8]) {
-    let n = text.len().min(80);
-    let _ = sys(LOG_POST, text.as_ptr() as u64, n as u64, 0, 0, 0, 0);
-}
-
 fn post_synced(name: &[u8], offset: i64, delay: i64, stratum: u8) {
     let mut buf = [0u8; 80];
     let mut n = push_bytes(&mut buf, 0, b"ntp synced ");
@@ -598,7 +560,7 @@ fn post_synced(name: &[u8], offset: i64, delay: i64, stratum: u8) {
     n = push_i64(&mut buf, n, delay);
     n = push_bytes(&mut buf, n, b" stratum ");
     n = push_u64(&mut buf, n, stratum as u64);
-    post(&buf[..n]);
+    log_post(&buf[..n]);
 }
 
 fn push_bytes(out: &mut [u8], mut n: usize, bytes: &[u8]) -> usize {

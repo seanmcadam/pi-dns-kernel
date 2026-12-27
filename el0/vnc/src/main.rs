@@ -12,9 +12,14 @@ mod syscall {
     include!("../../user-common/syscall.rs");
 }
 
+mod fmt {
+    #![allow(dead_code)]
+    include!("../../user-common/fmt.rs");
+}
+
 use syscall::{
-    sys, DEBUG_STATUS, DISPLAY_IO, EXIT, LOG_RECENT, TCP_ACCEPT, TCP_LISTEN, TCP_RECV, TCP_SEND,
-    TIMER_FREQ, TIMER_TICKS, YIELD,
+    sys, yield_now, DEBUG_STATUS, DISPLAY_IO, EXIT, LOG_RECENT, TCP_ACCEPT, TCP_LISTEN, TCP_RECV,
+    TCP_SEND, TIMER_FREQ, TIMER_TICKS,
 };
 
 const FB: u64 = 0x1_000A_0000;
@@ -180,8 +185,8 @@ fn send_frame(fd: u64) -> bool {
         0,
         0,
     );
-    let log = text_of(&log_buf, log_n);
-    let debug = text_of(&debug_buf, debug_n);
+    let log = fmt::text_of(&log_buf, log_n);
+    let debug = fmt::text_of(&debug_buf, debug_n);
     unsafe {
         let fb = slice::from_raw_parts_mut(FB as *mut u8, display_console::BYTES);
         display_console::draw(fb, display_console::STRIDE, "console", debug, log);
@@ -191,15 +196,6 @@ fn send_frame(fd: u64) -> bool {
     n != 0
         && send_all(fd, header.as_ptr(), n)
         && send_all(fd, FB as *const u8, display_console::BYTES)
-}
-
-fn text_of(buf: &[u8], n: i64) -> &str {
-    if n <= 0 {
-        return "";
-    }
-    let n = n as usize;
-    let n = if n < buf.len() { n } else { buf.len() };
-    core::str::from_utf8(&buf[..n]).unwrap_or("")
 }
 
 fn skip_encodings(fd: u64) -> bool {
@@ -296,10 +292,6 @@ fn send_all(fd: u64, ptr: *const u8, len: usize) -> bool {
         }
     }
     true
-}
-
-fn yield_now() {
-    let _ = sys(YIELD, 0, 0, 0, 0, 0, 0);
 }
 
 fn exit_now(code: u64) -> ! {

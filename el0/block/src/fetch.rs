@@ -28,7 +28,7 @@ use p256::ecdsa::{signature::SignerMut, DerSignature, SigningKey};
 use p256::SecretKey;
 
 use crate::syscall::{
-    sys, BLOCK, RANDOM, TCP_CONNECT, TCP_RECV, TCP_SEND, TIME_MS, UDP_RECV, UDP_SEND, YIELD,
+    sys, time_ms, BLOCK, RANDOM, TCP_CONNECT, TCP_RECV, TCP_SEND, UDP_RECV, UDP_SEND, YIELD,
 };
 
 const ISRG1: &[u8] = include_bytes!("../roots/isrgx1.der");
@@ -330,10 +330,6 @@ impl Write for Sock {
     fn flush(&mut self) -> Result<(), IoErr> {
         Ok(())
     }
-}
-
-fn time_ms() -> u64 {
-    sys(TIME_MS, 0, 0, 0, 0, 0, 0) as u64
 }
 
 struct Url<'a> {

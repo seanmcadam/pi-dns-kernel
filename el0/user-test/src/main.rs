@@ -12,6 +12,11 @@ mod thread {
     include!("../../user-common/thread.rs");
 }
 
+mod fmt {
+    #![allow(dead_code)]
+    include!("../../user-common/fmt.rs");
+}
+
 const LOCK: u64 = 0x1_000A_0000;
 const COUNTER: u64 = 0x1_000A_0008;
 const ADDS: u64 = 1000;
@@ -22,7 +27,6 @@ pub extern "C" fn futex_test() {
         core::ptr::write_volatile(LOCK as *mut u32, 0);
         core::ptr::write_volatile(COUNTER as *mut u32, 0);
     }
-    let word = unsafe { core::sync::atomic::AtomicU32::from_ptr(LOCK as *mut u32) };
     let mut id = 0u64;
     let mut started = [0i64; 4];
     while id < 4 {
@@ -42,9 +46,8 @@ pub extern "C" fn futex_test() {
     let prefix = b"futex counter ";
     let mut len = prefix.len();
     msg[..len].copy_from_slice(prefix);
-    len += write_dec(&mut msg[len..], total as u64);
+    len += fmt::write_dec(&mut msg[len..], total as u64);
     let _ = log(&msg[..len]);
-    let _ = word.load(core::sync::atomic::Ordering::Relaxed);
     exit(0);
 }
 
@@ -65,23 +68,6 @@ extern "C" fn worker(adds: u64) {
         n += 1;
     }
     thread::exit(0);
-}
-
-fn write_dec(buf: &mut [u8], mut value: u64) -> usize {
-    let mut tmp = [0u8; 20];
-    let mut i = tmp.len();
-    if value == 0 {
-        buf[0] = b'0';
-        return 1;
-    }
-    while value > 0 {
-        i -= 1;
-        tmp[i] = b'0' + (value % 10) as u8;
-        value /= 10;
-    }
-    let digits = &tmp[i..];
-    buf[..digits.len()].copy_from_slice(digits);
-    digits.len()
 }
 
 fn log(bytes: &[u8]) -> i64 {

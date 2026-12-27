@@ -56,6 +56,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../el0/user-common/syscall.rs");
     println!("cargo:rerun-if-changed=../el0/user-common/alloc.rs");
     println!("cargo:rerun-if-changed=../el0/user-common/thread.rs");
+    println!("cargo:rerun-if-changed=../el0/user-common/fmt.rs");
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_BOARD_VIRT");
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_BOARD_PI4");
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_BOARD_PI5");

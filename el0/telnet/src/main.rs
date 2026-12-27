@@ -17,7 +17,14 @@ mod thread {
     include!("../../user-common/thread.rs");
 }
 
-use syscall::{sys, EAGAIN, EXIT, LOG_FOLLOW, LOG_WAKE, TCP_ACCEPT, TCP_LISTEN, TCP_RECV, TCP_SEND, YIELD};
+mod fmt {
+    #![allow(dead_code)]
+    include!("../../user-common/fmt.rs");
+}
+
+use syscall::{
+    sys, yield_now, EAGAIN, EXIT, LOG_FOLLOW, LOG_WAKE, TCP_ACCEPT, TCP_LISTEN, TCP_RECV, TCP_SEND,
+};
 const MAX_CLIENTS: usize = 16;
 const HEAP_VA: u64 = 0x1_000A_0000;
 const HEAP_SIZE: u64 = 256 * 1024;
@@ -270,36 +277,15 @@ fn send_all(fd: i64, data: &[u8]) -> bool {
 }
 
 fn write_drops(n: u64, out: &mut [u8]) -> usize {
-    let mut digits = [0u8; 20];
-    let mut value = n;
-    let mut count = 0;
-    if value == 0 {
-        digits[0] = b'0';
-        count = 1;
-    } else {
-        while value > 0 && count < digits.len() {
-            digits[count] = b'0' + (value % 10) as u8;
-            value /= 10;
-            count += 1;
-        }
-    }
     let mut i = 0;
     out[i] = b'[';
     i += 1;
-    while count > 0 {
-        count -= 1;
-        out[i] = digits[count];
-        i += 1;
-    }
+    i += fmt::write_dec(&mut out[i..], n);
     for byte in b" lines dropped]\r\n" {
         out[i] = *byte;
         i += 1;
     }
     i
-}
-
-fn yield_now() {
-    let _ = sys(YIELD, 0, 0, 0, 0, 0, 0);
 }
 
 fn exit_now(code: u64) -> ! {
