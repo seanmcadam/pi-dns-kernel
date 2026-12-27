@@ -120,4 +120,18 @@ mod tests {
         assert!(!idle_expired(19_999, 0, FORWARD_WAIT_MS));
         assert!(idle_expired(20_000, 0, FORWARD_WAIT_MS));
     }
+
+    #[test]
+    fn drop_fd_removes_pending_items_for_that_fd() {
+        let mut pending = vec![(3i64, 1u16), (6, 2), (3, 3)];
+        assert_eq!(drop_fd(&mut pending, 3, |item| item.0), 2);
+        assert_eq!(pending, vec![(6, 2)]);
+    }
+
+    #[test]
+    fn restore_client_id_writes_the_id_into_the_reply() {
+        let mut reply = [0x01, 0x02, 0x81, 0x80];
+        restore_client_id(&mut reply, 0xabcd);
+        assert_eq!(reply, [0xab, 0xcd, 0x81, 0x80]);
+    }
 }
