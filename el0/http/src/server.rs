@@ -2914,6 +2914,8 @@ body{{font:16px/1.4 sans-serif;margin:1rem;max-width:42rem}}
 label{{display:block;margin:.4rem 0}} input,select,textarea{{width:100%;box-sizing:border-box}}
 textarea{{min-height:8rem;font-family:monospace}}
 button{{margin-top:.6rem;padding:.4rem .8rem}}
+input:disabled{{background:#eee;color:#777;cursor:not-allowed}}
+label.static-off{{color:#777}}
 </style>
 </head><body>
 <h1>Configuration</h1>
@@ -2922,9 +2924,9 @@ button{{margin-top:.6rem;padding:.4rem .8rem}}
 <form method="POST" action="/config" id="form">
 <input type="hidden" name="csrf" value="{token}">
 <label>Network mode <select id="mode" name="mode"><option>dhcp</option><option>static</option></select></label>
-<label>IP <input id="ip" name="ip" required></label>
-<label>Netmask <input id="netmask" name="netmask" required></label>
-<label>Gateway <input id="gateway" name="gateway" required></label>
+<label class="static-net">IP <input id="ip" name="ip" required></label>
+<label class="static-net">Netmask <input id="netmask" name="netmask" required></label>
+<label class="static-net">Gateway <input id="gateway" name="gateway" required></label>
 <label>Timeout ms (100..=60000) <input id="timeout_ms" name="timeout_ms" required></label>
 <label>Cache size (1..=1024) <input id="cache_size" name="cache_size" required></label>
 <label>Reap seconds (1..=3600) <input id="reap" name="reap" required></label>
@@ -2997,6 +2999,47 @@ function fill() {{
   setv("wd_interval", wd.interval_secs || 30);
   setv("wd_timeout", wd.timeout_secs || 900);
   setv("wd_grace", wd.boot_grace_secs || 60);
+  syncStaticNet();
+}}
+function ipv4(text) {{
+  if (!/^[0-9]{{1,3}}(\.[0-9]{{1,3}}){{3}}$/.test(text)) return false;
+  var parts = text.split(".");
+  for (var i = 0; i < 4; i++) {{
+    if (Number(parts[i]) > 255) return false;
+  }}
+  return true;
+}}
+function syncStaticNet() {{
+  var dhcp = val("mode") === "dhcp";
+  var ids = ["ip", "netmask", "gateway"];
+  for (var i = 0; i < ids.length; i++) {{
+    var el = document.getElementById(ids[i]);
+    el.disabled = dhcp;
+    el.required = !dhcp;
+    var label = el.parentNode;
+    if (label && label.classList) {{
+      if (dhcp) label.classList.add("static-off");
+      else label.classList.remove("static-off");
+    }}
+  }}
+}}
+function netField(id) {{
+  var text = val(id).trim();
+  if (val("mode") === "dhcp" && text === "") {{
+    var prev = base.network && base.network[id];
+    return prev || "";
+  }}
+  return text;
+}}
+function syncFromJson() {{
+  try {{
+    var next = JSON.parse(val("json"));
+    if (next && typeof next === "object") {{
+      base = next;
+      fill();
+    }}
+  }} catch (e) {{
+  }}
 }}
 function bounds(n, lo, hi, name) {{
   if (!Number.isInteger(n) || n < lo || n > hi) return name + " out of bounds";
@@ -3022,11 +3065,17 @@ function build() {{
     || blockUrls(lines(val("block_urls")))
     || blockAllow(lines(val("block_allow")));
   if (val("mode") !== "dhcp" && val("mode") !== "static") err = err || "mode";
+  if (val("mode") === "static") {{
+    if (!ipv4(val("ip").trim())) err = err || "ip";
+    if (!ipv4(val("netmask").trim())) err = err || "netmask";
+    if (!ipv4(val("gateway").trim())) err = err || "gateway";
+  }}
   if (err) return err;
+  if (!base.network) base.network = {{}};
   base.network.mode = val("mode");
-  base.network.ip = val("ip").trim();
-  base.network.netmask = val("netmask").trim();
-  base.network.gateway = val("gateway").trim();
+  base.network.ip = netField("ip");
+  base.network.netmask = netField("netmask");
+  base.network.gateway = netField("gateway");
   base.network.timeout_ms = Number(val("timeout_ms"));
   base.dns.cache_size = Number(val("cache_size"));
   base.dns.cache_reap_interval_secs = Number(val("reap"));
@@ -3099,6 +3148,8 @@ function ntpServers(list) {{
   return "";
 }}
 fill();
+document.getElementById("mode").addEventListener("change", syncStaticNet);
+document.getElementById("json").addEventListener("change", syncFromJson);
 document.getElementById("form").addEventListener("submit", function(ev) {{
   var err = build();
   if (err) {{
@@ -3680,5 +3731,17 @@ mod tests {
         let json = block_json(&buf, true);
         assert!(json.contains(r#""block_stage":"sorting""#));
         assert!(json.contains(r#""block_percent":100"#));
+    }
+
+    #[test]
+    fn config_page_greys_out_static_fields_for_dhcp() {
+        let page = include_str!("server.rs");
+        assert!(page.contains("input:disabled"));
+        assert!(page.contains("syncStaticNet"));
+        assert!(page.contains("el.disabled = dhcp"));
+        assert!(page.contains("el.required = !dhcp"));
+        assert!(page.contains("netField"));
+        assert!(page.contains(r#"val("mode") === "static""#));
+        assert!(page.contains("syncFromJson"));
     }
 }

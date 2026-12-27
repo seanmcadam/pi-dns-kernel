@@ -2042,9 +2042,20 @@ fn config_from_value(value: &Value) -> Result<Config, String> {
         .get("mode")
         .and_then(Value::as_str)
         .unwrap_or("static");
-    let ip = require_ipv4(network, "ip")?;
-    let netmask = require_netmask(network)?;
-    let gateway = require_ipv4(network, "gateway")?;
+    config::check_network(value).map_err(|err| err.text())?;
+    let (ip, netmask, gateway) = if mode == "dhcp" {
+        (
+            dhcp_ipv4(network, "ip", [10, 0, 2, 15])?,
+            dhcp_netmask(network)?,
+            dhcp_ipv4(network, "gateway", [10, 0, 2, 2])?,
+        )
+    } else {
+        (
+            require_ipv4(network, "ip")?,
+            require_netmask(network)?,
+            require_ipv4(network, "gateway")?,
+        )
+    };
     let timeout_ms = network
         .get("timeout_ms")
         .and_then(Value::as_u64)
@@ -2399,12 +2410,28 @@ fn require_ipv4(value: &Value, key: &str) -> Result<[u8; 4], String> {
     parse_ipv4(text).ok_or_else(|| alloc::format!("{key}: expected ipv4 address"))
 }
 
+fn dhcp_ipv4(value: &Value, key: &str, fallback: [u8; 4]) -> Result<[u8; 4], String> {
+    let text = value.get(key).and_then(Value::as_str).unwrap_or("");
+    if text.is_empty() {
+        return Ok(fallback);
+    }
+    parse_ipv4(text).ok_or_else(|| alloc::format!("{key}: expected ipv4 address"))
+}
+
 fn require_netmask(value: &Value) -> Result<[u8; 4], String> {
     let mask = require_ipv4(value, "netmask")?;
     if !config::contiguous_netmask(mask) {
         return Err(String::from("netmask: expected contiguous netmask"));
     }
     Ok(mask)
+}
+
+fn dhcp_netmask(value: &Value) -> Result<[u8; 4], String> {
+    let text = value.get("netmask").and_then(Value::as_str).unwrap_or("");
+    if text.is_empty() {
+        return Ok([255, 255, 255, 0]);
+    }
+    require_netmask(value)
 }
 
 fn require_secret(value: &Value, key: &str) -> Result<String, String> {
@@ -3095,6 +3122,77 @@ mod tests {
                 .unwrap();
         match legacy.network.mode {
             NetworkMode::Static { netmask, .. } => assert_eq!(netmask, [255, 255, 0, 0]),
+            NetworkMode::Dhcp { .. } => panic!("expected static"),
+        }
+    }
+
+    fn dhcp_text(body_network: &str) -> String {
+        alloc::format!(
+            r#"{{"version":1,"network":{{{body_network}}},"dns":{{"cache_size":1024,"cache_reap_interval_secs":5,"upstreams":["8.8.8.8"],"blocklist":[],"records":[]}},"http":{{"port":80,"username":"admin","password":"admin"}},"display":{{"vnc":0,"vnc_port":5900,"vnc_password":"","hdmi":0}}}}"#
+        )
+    }
+
+    #[test]
+    fn dhcp_loads_without_static_addresses_and_keeps_valid_ones() {
+        let omitted = dhcp_text(r#""mode":"dhcp","timeout_ms":3000"#);
+        let loaded = config_from_text(&omitted).unwrap();
+        match loaded.network.mode {
+            NetworkMode::Dhcp {
+                fallback_ip,
+                fallback_netmask,
+                fallback_gateway,
+                ..
+            } => {
+                assert_eq!(fallback_ip, [10, 0, 2, 15]);
+                assert_eq!(fallback_netmask, [255, 255, 255, 0]);
+                assert_eq!(fallback_gateway, [10, 0, 2, 2]);
+            }
+            NetworkMode::Static { .. } => panic!("expected dhcp"),
+        }
+
+        let empty =
+            dhcp_text(r#""mode":"dhcp","ip":"","netmask":"","gateway":"","timeout_ms":3000"#);
+        let loaded = config_from_text(&empty).unwrap();
+        match loaded.network.mode {
+            NetworkMode::Dhcp { fallback_ip, .. } => {
+                assert_eq!(fallback_ip, [10, 0, 2, 15]);
+            }
+            NetworkMode::Static { .. } => panic!("expected dhcp"),
+        }
+
+        let kept = dhcp_text(
+            r#""mode":"dhcp","ip":"192.168.1.10","netmask":"255.255.255.0","gateway":"192.168.1.1","timeout_ms":3000"#,
+        );
+        let loaded = config_from_text(&kept).unwrap();
+        match loaded.network.mode {
+            NetworkMode::Dhcp {
+                fallback_ip,
+                fallback_gateway,
+                ..
+            } => {
+                assert_eq!(fallback_ip, [192, 168, 1, 10]);
+                assert_eq!(fallback_gateway, [192, 168, 1, 1]);
+            }
+            NetworkMode::Static { .. } => panic!("expected dhcp"),
+        }
+    }
+
+    #[test]
+    fn static_still_requires_valid_addresses() {
+        let omitted = dhcp_text(r#""mode":"static","timeout_ms":3000"#);
+        assert!(config_from_text(&omitted).is_err());
+        let empty =
+            dhcp_text(r#""mode":"static","ip":"","netmask":"","gateway":"","timeout_ms":3000"#);
+        assert!(config_from_text(&empty).is_err());
+        let bad = dhcp_text(
+            r#""mode":"static","ip":"999.0.2.15","netmask":"255.255.255.0","gateway":"10.0.2.2","timeout_ms":3000"#,
+        );
+        assert!(config_from_text(&bad).is_err());
+        let ok = dhcp_text(
+            r#""mode":"static","ip":"10.0.2.15","netmask":"255.255.255.0","gateway":"10.0.2.2","timeout_ms":3000"#,
+        );
+        match config_from_text(&ok).unwrap().network.mode {
+            NetworkMode::Static { ip, .. } => assert_eq!(ip, [10, 0, 2, 15]),
             NetworkMode::Dhcp { .. } => panic!("expected static"),
         }
     }
