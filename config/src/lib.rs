@@ -494,18 +494,18 @@ const NET_FIELDS: &[Field] = &[
     },
     Field {
         name: "ip",
-        required: true,
-        kind: FieldKind::Str { min: 7, max: 15 },
+        required: false,
+        kind: FieldKind::Str { min: 0, max: 15 },
     },
     Field {
         name: "netmask",
-        required: true,
-        kind: FieldKind::Str { min: 7, max: 15 },
+        required: false,
+        kind: FieldKind::Str { min: 0, max: 15 },
     },
     Field {
         name: "gateway",
-        required: true,
-        kind: FieldKind::Str { min: 7, max: 15 },
+        required: false,
+        kind: FieldKind::Str { min: 0, max: 15 },
     },
     Field {
         name: "timeout_ms",
@@ -2104,19 +2104,34 @@ pub fn contiguous_netmask(mask: [u8; 4]) -> bool {
     value.leading_ones() + value.trailing_zeros() == 32
 }
 
-/// `network.netmask` must be a dotted-quad IPv4 mask with contiguous bits.
+/// Static mode requires valid IPv4 `ip`, `netmask`, and `gateway`.
+/// DHCP may omit those keys or leave them empty; a present non-empty
+/// value is still checked, and `netmask` must be contiguous.
 pub fn check_network(value: &Value) -> Result<(), Error> {
     let Some(network) = value.get("network") else {
         return Ok(());
     };
-    let Some(text) = network.get("netmask").and_then(Value::as_str) else {
-        return Ok(());
+    let dhcp = network.get("mode").and_then(Value::as_str) == Some("dhcp");
+    check_network_addr(network, "ip", dhcp, false)?;
+    check_network_addr(network, "netmask", dhcp, true)?;
+    check_network_addr(network, "gateway", dhcp, false)?;
+    Ok(())
+}
+
+fn check_network_addr(network: &Value, key: &str, dhcp: bool, mask: bool) -> Result<(), Error> {
+    let path = alloc::format!("network.{key}");
+    let text = network.get(key).and_then(Value::as_str).unwrap_or("");
+    if text.is_empty() {
+        if dhcp {
+            return Ok(());
+        }
+        return Err(Error::new(&path, "missing field"));
+    }
+    let Some(addr) = ipv4(text) else {
+        return Err(Error::new(&path, "expected ipv4 address"));
     };
-    let Some(mask) = ipv4(text) else {
-        return Err(Error::new("network.netmask", "expected ipv4 address"));
-    };
-    if !contiguous_netmask(mask) {
-        return Err(Error::new("network.netmask", "expected contiguous netmask"));
+    if mask && !contiguous_netmask(addr) {
+        return Err(Error::new(&path, "expected contiguous netmask"));
     }
     Ok(())
 }
@@ -3790,5 +3805,85 @@ mod tests {
         assert!(!contiguous_netmask([255, 0, 255, 0]));
         assert!(!contiguous_netmask([0, 255, 255, 0]));
         assert!(!contiguous_netmask([255, 255, 0, 255]));
+    }
+
+    fn without_static_addrs(text: &str) -> String {
+        text.replace(
+            r#""ip":"10.0.2.15","netmask":"255.255.255.0","gateway":"10.0.2.2","#,
+            "",
+        )
+    }
+
+    fn with_empty_static_addrs(text: &str) -> String {
+        text.replace(r#""ip":"10.0.2.15""#, r#""ip":"""#)
+            .replace(r#""netmask":"255.255.255.0""#, r#""netmask":"""#)
+            .replace(r#""gateway":"10.0.2.2""#, r#""gateway":"""#)
+    }
+
+    fn static_sample() -> String {
+        sample_config("").replace(r#""mode":"dhcp""#, r#""mode":"static""#)
+    }
+
+    #[test]
+    fn dhcp_accepts_omitted_or_empty_static_addresses() {
+        let omitted = without_static_addrs(&sample_config(""));
+        accept_main(&omitted).unwrap();
+        check_network(&parse(&omitted).unwrap()).unwrap();
+
+        let empty = with_empty_static_addrs(&sample_config(""));
+        accept_main(&empty).unwrap();
+        check_network(&parse(&empty).unwrap()).unwrap();
+
+        let kept = accept_main(&sample_config("")).unwrap();
+        assert!(kept.contains("10.0.2.15"));
+        assert!(kept.contains("255.255.255.0"));
+        assert!(kept.contains("10.0.2.2"));
+    }
+
+    #[test]
+    fn static_rejects_empty_or_invalid_addresses() {
+        let omitted = without_static_addrs(&static_sample());
+        let err = accept_main(&omitted).unwrap_err();
+        assert!(
+            err.path.contains("network.") || err.message.contains("missing"),
+            "{} {}",
+            err.path,
+            err.message
+        );
+
+        let empty = with_empty_static_addrs(&static_sample());
+        assert!(accept_main(&empty).is_err());
+
+        let bad_ip = static_sample().replace("10.0.2.15", "999.0.2.15");
+        let err = accept_main(&bad_ip).unwrap_err();
+        assert!(
+            err.path.contains("ip") || err.message.contains("ipv4"),
+            "{} {}",
+            err.path,
+            err.message
+        );
+
+        let bad_gw = static_sample().replace("10.0.2.2", "gateway");
+        assert!(accept_main(&bad_gw).is_err());
+        accept_main(&static_sample()).unwrap();
+    }
+
+    #[test]
+    fn config_page_disables_static_fields_in_dhcp() {
+        let page = include_str!("../../el0/http/src/server.rs");
+        assert!(page.contains("input:disabled"));
+        assert!(page.contains("syncStaticNet"));
+        assert!(page.contains("el.disabled = dhcp"));
+        assert!(page.contains("el.required = !dhcp"));
+        assert!(page.contains(r#"val("mode") === "static""#));
+        assert!(page.contains("netField"));
+        assert!(page.contains(r#"addEventListener("change", syncStaticNet)"#));
+        assert!(page.contains("syncFromJson"));
+        assert!(!page.contains(
+            r#"if (val("mode") !== "dhcp" && val("mode") !== "static") err = err || "mode";
+  if (err) return err;
+  base.network.mode = val("mode");
+  base.network.ip = val("ip").trim();"#
+        ));
     }
 }
