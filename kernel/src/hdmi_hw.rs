@@ -51,7 +51,8 @@ use hdmi_decision::{
 use hdmi_native::hdmi_native_plan::{bvb_rate, hsm_rate, phy_init, Op, Write, HSM_MIN_HZ};
 
 pub use hdmi_decision::{
-    fb_size_from_phys, release_buffer, FbSize, ReprobeView, FW_HDMI0, FW_HDMI1,
+    fb_size_from_phys, post_boot_arm, post_boot_step, post_sample_due, release_buffer, FbSize,
+    PostAction, PostBoot, PostPhase, ReprobeView, FW_HDMI0, FW_HDMI1,
 };
 
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
@@ -1568,6 +1569,11 @@ fn apply_phy_op(phy: u64, rm: u64, op: &Write) -> bool {
 fn hpd_any() -> bool {
     port_connected_low_or_hi(LOW.hdmi0 + HOTPLUG, HI.hdmi0 + HOTPLUG)
         || port_connected_low_or_hi(LOW.hdmi1 + HOTPLUG, HI.hdmi1 + HOTPLUG)
+}
+
+/// Either HDMI port has `HDMI_HOTPLUG` bit 0 set, on the low or 35-bit alias.
+pub fn hpd_connected() -> bool {
+    hpd_any()
 }
 
 /// Aggressive PHY and controller reset for warm reboot recovery.
