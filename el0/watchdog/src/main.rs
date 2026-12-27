@@ -17,7 +17,7 @@ mod syscall {
     include!("../../user-common/syscall.rs");
 }
 
-use syscall::{sys, LOG_POST, POWER, TIME_MS, WATCHDOG, YIELD};
+use syscall::{log_post, sys, time_ms, POWER, WATCHDOG, YIELD};
 use watchdog::{
     read_view, write_status, Machine, Status, Tick, View, IDENT, STATUS_LEN, VIEW_LEN,
 };
@@ -115,17 +115,8 @@ fn park(deadline_ms: u64) {
 }
 
 fn timeout_reboot() {
-    post(b"watchdog timeout, rebooting");
+    log_post(b"watchdog timeout, rebooting");
     let _ = sys(POWER, 2, 0, 0, 0, 0, 0);
-}
-
-fn post(text: &[u8]) {
-    let n = text.len().min(80);
-    let _ = sys(LOG_POST, text.as_ptr() as u64, n as u64, 0, 0, 0, 0);
-}
-
-fn time_ms() -> u64 {
-    sys(TIME_MS, 0, 0, 0, 0, 0, 0) as u64
 }
 
 #[panic_handler]

@@ -1,9 +1,13 @@
 // Shared HDMI state machine. Each board file sets BOARD and includes this.
-// Syscall numbers and the `svc #0` wrapper are `el0/user-common/syscall.rs`.
 
 mod syscall {
     #![allow(dead_code)]
     include!("../user-common/syscall.rs");
+}
+
+mod fmt {
+    #![allow(dead_code)]
+    include!("../user-common/fmt.rs");
 }
 
 use syscall::{sys, yield_now, DEBUG_STATUS, DISPLAY_IO, LOG_RECENT, TIMER_FREQ, TIMER_TICKS};
@@ -71,7 +75,7 @@ fn connect() -> Option<Fb> {
     let bytes = alloc[1];
     let va = sys(DISPLAY_IO, 2, bus as u64, bytes as u64, 0, 0, 0);
     if va <= 0 {
-        release(bus);
+        release();
         return None;
     }
     Some(Fb {
@@ -87,11 +91,10 @@ fn drop_fb(live: &mut Option<Fb>) {
         return;
     };
     let _ = sys(DISPLAY_IO, 3, 0, 0, 0, 0, 0);
-    release(fb.bus);
+    release();
 }
 
-fn release(bus: u32) {
-    let _ = bus;
+fn release() {
     let mut msg = [0u32; 8];
     msg[0] = 7 * 4;
     msg[2] = RELEASE;
@@ -124,19 +127,10 @@ fn paint(fb: &Fb) {
             buf,
             fb.pitch as usize,
             BOARD,
-            text_of(&debug_buf, debug_n),
-            text_of(&log_buf, log_n),
+            fmt::text_of(&debug_buf, debug_n),
+            fmt::text_of(&log_buf, log_n),
         );
     }
-}
-
-fn text_of(buf: &[u8], n: i64) -> &str {
-    if n <= 0 {
-        return "";
-    }
-    let n = n as usize;
-    let n = if n < buf.len() { n } else { buf.len() };
-    core::str::from_utf8(&buf[..n]).unwrap_or("")
 }
 
 fn build_alloc(msg: &mut [u32]) -> usize {

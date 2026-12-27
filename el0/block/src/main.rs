@@ -19,7 +19,7 @@ mod heap {
     include!("../../user-common/alloc.rs");
 }
 
-use syscall::{sys, BLOCK, EXIT, LOG, NET_READY, TIME_MS, UDP_BIND, YIELD};
+use syscall::{sys, time_ms, BLOCK, EXIT, LOG, NET_READY, UDP_BIND, YIELD};
 
 const INDEX: &str = blocklist::INDEX_NAME;
 const TEMP: &str = blocklist::TEMP_NAME;
@@ -48,10 +48,6 @@ fn log(text: &str) {
 
 fn log_fetch(url: &str, reason: Option<&str>) {
     blocklist::fetch_log::write_fetch_log(url, reason, FETCH_RETRY_SECS, log);
-}
-
-fn time_ms() -> u64 {
-    sys(TIME_MS, 0, 0, 0, 0, 0, 0) as u64
 }
 
 fn sleep_ms(ms: u64) {

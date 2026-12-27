@@ -135,6 +135,15 @@ pub fn yield_now() {
     let _ = sys(YIELD, 0, 0, 0, 0, 0, 0);
 }
 
+pub fn time_ms() -> u64 {
+    sys(TIME_MS, 0, 0, 0, 0, 0, 0) as u64
+}
+
+pub fn log_post(text: &[u8]) {
+    let n = text.len().min(80);
+    let _ = sys(LOG_POST, text.as_ptr() as u64, n as u64, 0, 0, 0, 0);
+}
+
 /// Retry `TCP_CLOSE` while the job ring is full. Dropping `EAGAIN` leaves
 /// the descriptor as a live connection, which recycle does not reap.
 pub fn close_tcp(fd: i64) {

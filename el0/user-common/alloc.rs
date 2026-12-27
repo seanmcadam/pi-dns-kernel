@@ -101,11 +101,9 @@ unsafe fn alloc_block(layout: Layout) -> *mut u8 {
             } else {
                 (*prev).next = next;
             }
-            if padding >= HEADER {
-                let pad = start as *mut Node;
-                (*pad).size = padding;
-                insert_free(pad);
-            }
+            let pad = start as *mut Node;
+            (*pad).size = padding;
+            insert_free(pad);
             let remain_at = aligned + size;
             let remain = region - (remain_at - start);
             if remain >= HEADER {

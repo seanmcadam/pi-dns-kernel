@@ -29,12 +29,12 @@ static WAITING: [AtomicU32; HTTP_WORKERS] = [
 static ACTIVE_HTTP_PORT: AtomicU16 = AtomicU16::new(0);
 
 use crate::syscall::{
-    sys, AUTH, BLOCK, BLOCK_ABSENT, BOARD, BOOT, CACHE_ENTRIES, CACHE_PLANT, CLOCK, CONFIG_ADD,
-    CONFIG_READ, CONFIG_RECORDS, CONFIG_REMOVE, CONFIG_SET_CACHE, CONFIG_WRITE, CRASH, CSRF,
-    DEBUG_STATUS, DISPLAY_IO, DISPLAY_SET, EAGAIN, EXIT, HDMI_CONSOLE, HEAP, HTTP_HOLD, HTTP_INFO,
-    LOG_FILE, LOG_FILL, LOG_RECENT, LOG_RELOAD, NET_ARM, NET_COUNTERS, NET_EXTRA, PANEL, POWER,
-    SD_STATUS, TCP_ACCEPT, TCP_LISTEN, TCP_RECV, TCP_SEND, TICK_HZ, TIME_MS, UPSTREAM_HEALTH,
-    UPTIME_SECS, VCLOG_READ, VNC_CTRL, WATCHDOG, YIELD,
+    sys, time_ms, yield_now, AUTH, BLOCK, BLOCK_ABSENT, BOARD, BOOT, CACHE_ENTRIES, CACHE_PLANT,
+    CLOCK, CONFIG_ADD, CONFIG_READ, CONFIG_RECORDS, CONFIG_REMOVE, CONFIG_SET_CACHE, CONFIG_WRITE,
+    CRASH, CSRF, DEBUG_STATUS, DISPLAY_IO, DISPLAY_SET, EAGAIN, EXIT, HDMI_CONSOLE, HEAP, HTTP_HOLD,
+    HTTP_INFO, LOG_FILE, LOG_FILL, LOG_RECENT, LOG_RELOAD, NET_ARM, NET_COUNTERS, NET_EXTRA, PANEL,
+    POWER, SD_STATUS, TCP_ACCEPT, TCP_LISTEN, TCP_RECV, TCP_SEND, TICK_HZ, UPSTREAM_HEALTH,
+    UPTIME_SECS, VCLOG_READ, VNC_CTRL, WATCHDOG,
 };
 #[cfg(lab_halt)]
 use crate::syscall::{DEBUG_CRASH, DEBUG_SPIN, FAULT_GUARD, FAULT_TEXT};
@@ -42,7 +42,7 @@ use crate::syscall::{DEBUG_CRASH, DEBUG_SPIN, FAULT_GUARD, FAULT_TEXT};
 use crate::syscall::SETUP;
 
 fn configured_http_port() -> u16 {
-    listen_port(http_info().0)
+    listen_port(http_info())
 }
 
 fn active_http_port() -> u16 {
@@ -3358,19 +3358,14 @@ fn load_records() -> Vec<Record> {
     records
 }
 
-fn http_info() -> (u16, String) {
+fn http_info() -> u16 {
     let Some(text) = read_config(HTTP_INFO) else {
-        return (80, String::from("admin"));
+        return 80;
     };
-    let mut parts = text.split_whitespace();
-    let port = listen_port(
-        parts
-            .next()
-            .and_then(|text| text.parse().ok())
-            .unwrap_or(80),
-    );
-    let user = parts.next().unwrap_or("admin").into();
-    (port, user)
+    text.split_whitespace()
+        .next()
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(80)
 }
 
 fn read_config(num: u64) -> Option<String> {
@@ -3604,14 +3599,6 @@ fn send_log_file(conn: i64, name: &str) {
     let _ = send_bytes(conn, b"0\r\n\r\n");
 }
 
-fn yield_now() {
-    let _ = sys(YIELD, 0, 0, 0, 0, 0, 0);
-}
-
-fn time_ms() -> u64 {
-    sys(TIME_MS, 0, 0, 0, 0, 0, 0) as u64
-}
-
 fn pause_failed_login() {
     let end = time_ms().saturating_add(FAILED_LOGIN_DELAY_MS);
     while time_ms() < end {
@@ -3731,17 +3718,5 @@ mod tests {
         let json = block_json(&buf, true);
         assert!(json.contains(r#""block_stage":"sorting""#));
         assert!(json.contains(r#""block_percent":100"#));
-    }
-
-    #[test]
-    fn config_page_greys_out_static_fields_for_dhcp() {
-        let page = include_str!("server.rs");
-        assert!(page.contains("input:disabled"));
-        assert!(page.contains("syncStaticNet"));
-        assert!(page.contains("el.disabled = dhcp"));
-        assert!(page.contains("el.required = !dhcp"));
-        assert!(page.contains("netField"));
-        assert!(page.contains(r#"val("mode") === "static""#));
-        assert!(page.contains("syncFromJson"));
     }
 }

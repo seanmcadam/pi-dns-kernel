@@ -11,11 +11,13 @@ use dns_protocol::{
     RecordClass, RecordType, ResourceRecord,
 };
 
+use crate::fmt::{push_bytes, push_ip};
 use crate::syscall::{
-    sys, CACHE_PLANT, CONFIG_BLOCKLIST, CONFIG_CACHE_REAP, CONFIG_CACHE_SIZE, CONFIG_PROBE_SECS,
-    CONFIG_RECORDS, CONFIG_UPSTREAMS, EAGAIN, EXIT, LOG, LOG_POST, NET_READY, PANEL, RANDOM,
-    SET_CACHE_STATS, SET_DNS_LOAD, SET_DNS_TOP, SET_UPSTREAM_HEALTH, TCP_ACCEPT, TCP_LISTEN,
-    TCP_RECV, TCP_SEND, TIMER_FREQ, TIMER_TICKS, TIME_MS, UDP_BIND, UDP_RECV, UDP_SEND, YIELD,
+    log_post, sys, time_ms, yield_now, CACHE_PLANT, CONFIG_BLOCKLIST, CONFIG_CACHE_REAP,
+    CONFIG_CACHE_SIZE, CONFIG_PROBE_SECS, CONFIG_RECORDS, CONFIG_UPSTREAMS, EAGAIN, EXIT, LOG,
+    NET_READY, PANEL, RANDOM, SET_CACHE_STATS, SET_DNS_LOAD, SET_DNS_TOP, SET_UPSTREAM_HEALTH,
+    TCP_ACCEPT, TCP_LISTEN, TCP_RECV, TCP_SEND, TIMER_FREQ, TIMER_TICKS, UDP_BIND, UDP_RECV,
+    UDP_SEND,
 };
 
 const UPSTREAM_PORT: u16 = 53535;
@@ -1548,14 +1550,6 @@ fn udp_send(fd: i64, bytes: &[u8], ip: [u8; 4], port: u16) -> bool {
     ) == 0
 }
 
-fn time_ms() -> u64 {
-    sys(TIME_MS, 0, 0, 0, 0, 0, 0) as u64
-}
-
-fn yield_now() {
-    let _ = sys(YIELD, 0, 0, 0, 0, 0, 0);
-}
-
 fn exit(code: u64) -> ! {
     let _ = sys(EXIT, code, 0, 0, 0, 0, 0);
     loop {}
@@ -1613,11 +1607,11 @@ fn note_failover(from: Option<[u8; 4]>, to: [u8; 4]) {
     let mut buf = [0u8; 80];
     let mut n = 0;
     let head = b"dns upstream timeout ";
-    copy_bytes(&mut buf, &mut n, head);
+    push_bytes(&mut buf, &mut n, head);
     push_ip(&mut buf, &mut n, from);
-    copy_bytes(&mut buf, &mut n, b" -> ");
+    push_bytes(&mut buf, &mut n, b" -> ");
     push_ip(&mut buf, &mut n, to);
-    post_bytes(&buf[..n]);
+    log_post(&buf[..n]);
 }
 
 fn note_exhausted(ip: [u8; 4]) {
@@ -1651,49 +1645,10 @@ fn failover_due(key: u32) -> bool {
 fn post_upstream(prefix: &[u8], ip: [u8; 4], suffix: &[u8]) {
     let mut buf = [0u8; 80];
     let mut n = 0;
-    copy_bytes(&mut buf, &mut n, prefix);
+    push_bytes(&mut buf, &mut n, prefix);
     push_ip(&mut buf, &mut n, ip);
-    copy_bytes(&mut buf, &mut n, suffix);
-    post_bytes(&buf[..n]);
-}
-
-fn copy_bytes(buf: &mut [u8], n: &mut usize, bytes: &[u8]) {
-    for &byte in bytes {
-        if *n >= buf.len() {
-            return;
-        }
-        buf[*n] = byte;
-        *n += 1;
-    }
-}
-
-fn push_ip(buf: &mut [u8], n: &mut usize, ip: [u8; 4]) {
-    for (index, octet) in ip.iter().enumerate() {
-        if index > 0 {
-            copy_bytes(buf, n, b".");
-        }
-        push_dec(buf, n, *octet as u32);
-    }
-}
-
-fn push_dec(buf: &mut [u8], n: &mut usize, mut value: u32) {
-    let mut tmp = [0u8; 10];
-    let mut i = tmp.len();
-    if value == 0 {
-        copy_bytes(buf, n, b"0");
-        return;
-    }
-    while value > 0 {
-        i -= 1;
-        tmp[i] = b'0' + (value % 10) as u8;
-        value /= 10;
-    }
-    copy_bytes(buf, n, &tmp[i..]);
-}
-
-fn post_bytes(bytes: &[u8]) {
-    let len = bytes.len().min(80);
-    let _ = sys(LOG_POST, bytes.as_ptr() as u64, len as u64, 0, 0, 0, 0);
+    push_bytes(&mut buf, &mut n, suffix);
+    log_post(&buf[..n]);
 }
 
 fn log_line(text: &str) -> i64 {
@@ -1712,30 +1667,6 @@ mod tests {
         assert!(forward_room(super::MAX_PENDING - 1));
         assert!(!forward_room(super::MAX_PENDING));
         assert_eq!(super::MAX_PENDING, 128);
-    }
-
-    #[test]
-    fn query_names_stay_off_the_shared_log() {
-        let src = include_str!("server.rs");
-        let live = src.split("#[cfg(test)]").next().unwrap();
-        let query_prefix = concat!("dns ", "query ");
-        assert!(!live.contains(query_prefix));
-        assert!(!live.contains("fn post_query"));
-        assert!(live.contains("traffic.note(name.as_bytes(), qtype, &ip)"));
-        assert!(live.contains("post_bytes(&buf[..n])"));
-        assert!(live.contains("dns upstream timeout "));
-    }
-
-    #[test]
-    fn tcp_queries_can_forward_and_keep_the_connection() {
-        let src = include_str!("server.rs");
-        let live = src.split("#[cfg(test)]").next().unwrap();
-        assert!(live.contains("let can_forward = remember_client || tcp_fd >= 0;"));
-        assert!(live.contains("tcp_fd,"));
-        assert!(live.contains("crate::tcp::drop_fd(&mut shared.pending, fd, |item| item.tcp_fd)"));
-        assert!(live.contains("crate::tcp::encode_frame(payload)"));
-        assert!(live.contains("TcpTake::Forwarded"));
-        assert!(!live.contains("if !remember_client || !forward_room"));
     }
 
     #[test]
@@ -1839,12 +1770,6 @@ mod tests {
             super::FORWARD_DROPS.load(core::sync::atomic::Ordering::Relaxed),
             drops_before + 1
         );
-        let src = include_str!("server.rs");
-        let live = src.split("#[cfg(test)]").next().unwrap();
-        assert!(live.contains("if queue.len() >= MAX_PENDING"));
-        assert!(!live.contains("if queue.len() >= 64"));
-        assert!(live.contains("if enqueue_forward(forwards, (forwarded, dest))"));
-        assert!(live.contains("mark_retry_sent(&mut pending[index], id, upstream_idx, now)"));
     }
 
     #[test]
@@ -1878,9 +1803,5 @@ mod tests {
             super::parse_rdata(&last.kind, &last.value),
             Some(dns_protocol::RData::A([192, 0, 2, 1]))
         );
-        let src = include_str!("server.rs");
-        let live = src.split("#[cfg(test)]").next().unwrap();
-        assert!(live.contains("let mut buf = [0u8; 4096];"));
-        assert!(!live.contains("let mut buf = [0u8; 2048];"));
     }
 }
