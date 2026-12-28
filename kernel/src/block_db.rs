@@ -60,6 +60,11 @@ pub fn boot_loaded() -> bool {
     BOOT.load(Ordering::Acquire)
 }
 
+/// True while `BLOCK.DB` is being hashed or written.
+pub fn saving() -> bool {
+    JOB.lock().on
+}
+
 /// The published half changed. Drop the boot flag and save the new image.
 ///
 /// An empty publish while blocking is off is the block task's idle start.

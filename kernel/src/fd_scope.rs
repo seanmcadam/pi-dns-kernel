@@ -28,7 +28,7 @@ pub fn touches_fd_table(num: u64) -> bool {
 pub fn slow_io_syscall(num: u64) -> bool {
     matches!(
         num,
-        32 | 33 | 45 | 46 | 47 | 48 | 55 | 56 | 67 | 68 | 69 | 70 | 71 | 80 | 81
+        32 | 33 | 45 | 46 | 47 | 48 | 55 | 56 | 67 | 68 | 69 | 70 | 71 | 80 | 81 | 88
     )
 }
 
@@ -69,7 +69,9 @@ mod tests {
 
     #[test]
     fn slow_io_syscalls_do_not_touch_the_fd_table() {
-        for num in [32, 33, 45, 46, 47, 48, 55, 56, 67, 68, 69, 70, 71, 80, 81] {
+        for num in [
+            32, 33, 45, 46, 47, 48, 55, 56, 67, 68, 69, 70, 71, 80, 81, 88,
+        ] {
             assert!(slow_io_syscall(num));
             assert!(!touches_fd_table(num));
         }

@@ -17,7 +17,7 @@ set -e
 # The script first builds the release image and checks that
 # `/debug/fault/guard` is not in it, then rebuilds with PI_DNS_LAB=1.
 # The guests boot that lab image. Pi 4 and Pi 5 builds stay release.
-# A range cannot cross the gap: the numbers are 1-31 and 52-81.
+# A range cannot cross the gap: the numbers are 1-31 and 52-82.
 #
 # Three guests are shared. The guest is booted when any of its tests is
 # selected, and a test that was not selected does not count.
@@ -38,9 +38,9 @@ set -e
 # lines below are how that skip works. With no arguments they are all
 # entered, so the suite order and the pass/fail counts stay the same.
 
-ALL_TESTS="1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81"
+ALL_TESTS="1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82"
 # The order the bodies below already run in. A selector keeps this order.
-SUITE_ORDER="1 2 18 3 4 5 55 62 56 6 7 8 15 17 22 23 24 25 52 58 59 65 66 29 9 10 30 53 54 57 12 13 16 14 11 19 75 76 21 20 26 27 28 31 60 61 63 64 67 68 69 70 71 72 73 74 78 77 79 80 81"
+SUITE_ORDER="1 2 18 3 4 5 55 62 56 6 7 8 15 17 22 23 24 25 52 58 59 65 66 29 9 10 30 53 54 57 12 13 16 14 11 19 75 76 21 20 26 27 28 31 60 61 63 64 67 68 69 70 71 72 73 74 78 77 79 80 81 82"
 TEST_GROUPS="boot dns http telnet sched dhcp fat config hdmi upstream firmware fault pi4 pi5 smp vnc display crash watchdog ntp block load"
 FIRST_GUEST="1 2 3 4 5 6 7 8 15 17 18 19 22 23 24 25 52 55 56 58 59 62 65 75 76"
 FIRST_NET="2 3 4 5 6 7 8 15 17 18 22 23 24 25 55 56 58 59 62 65"
@@ -94,11 +94,11 @@ group_tests() {
     case "$1" in
         boot) echo "1 14 19" ;;
         dns) echo "2 3 4 8 18 52 58 59 73 80" ;;
-        http) echo "5 6 7 55 56 62 65 66 73 77" ;;
+        http) echo "5 6 7 55 56 62 65 66 73 77 82" ;;
         telnet) echo "22 23 24 25" ;;
         sched) echo "15 17 29" ;;
         dhcp) echo "9" ;;
-        fat) echo "10" ;;
+        fat) echo "10 82" ;;
         config) echo "30 77 78" ;;
         hdmi) echo "30 27" ;;
         upstream) echo "53 54" ;;
@@ -196,6 +196,7 @@ test_title() {
         79) echo "Block task loads lists on a boot with no NIC" ;;
         80) echo "DNS over TCP forwards uncached names and still serves local, blocked, and cached answers" ;;
         81) echo "Ping watchdog stays off by default, then pings and disables cleanly" ;;
+        82) echo "SD card inventory lists scratch and orphans, then cleans only those" ;;
         *) echo "" ; return 1 ;;
     esac
 }
@@ -213,7 +214,7 @@ print_list() {
     echo "  ./scripts/test-integration.sh block"
     echo "  ./scripts/test-integration.sh firmware hdmi"
     echo ""
-    echo "Ranges stay inside 1-31 or 52-81. There is no test 32 through 51."
+    echo "Ranges stay inside 1-31 or 52-82. There is no test 32 through 51."
     echo "The virt image is built either way."
     echo ""
     echo "Shared guests. That boot is kept if any of its tests is selected."
@@ -405,7 +406,7 @@ if grep -q "DNS Server ready" qemu/boot-output.txt && \
    grep -q "MMU and caches enabled" qemu/boot-output.txt && \
    grep -q "Entered at EL1" qemu/boot-output.txt && \
    grep -q "Running at EL1" qemu/boot-output.txt && \
-   grep -q "version 0.5.47" qemu/boot-output.txt && \
+   grep -q "version 0.5.48" qemu/boot-output.txt && \
    grep -q "boot unknown" qemu/boot-output.txt; then
     echo "✓ Kernel booted successfully"
     TESTS_PASSED=$((TESTS_PASSED + 1))
@@ -542,7 +543,7 @@ echo "Test 5: HTTP GET /status"
 if command -v curl &> /dev/null; then
     if timeout 5 curl -s -u admin:admin http://127.0.0.1:${HTTP_HOST_PORT}/status > qemu/http-status.txt 2>&1; then
         RESULT=$(cat qemu/http-status.txt)
-        if echo "$RESULT" | grep -q '"status":"running"' && echo "$RESULT" | grep -q '"version":"0.5.47"' && echo "$RESULT" | grep -q '"http_port":80' && echo "$RESULT" | grep -q '"watchdog_enabled":0'; then
+        if echo "$RESULT" | grep -q '"status":"running"' && echo "$RESULT" | grep -q '"version":"0.5.48"' && echo "$RESULT" | grep -q '"http_port":80' && echo "$RESULT" | grep -q '"watchdog_enabled":0'; then
             echo "✓ HTTP request successful, server is running"
             TESTS_PASSED=$((TESTS_PASSED + 1))
         else
@@ -750,7 +751,7 @@ if html.lstrip().startswith("{"):
 if forced.get("status") != "running" or plain.get("status") != "running":
     print("json", forced.get("status"), plain.get("status"))
     sys.exit(1)
-if forced.get("version") != plain.get("version") or "0.5.47" not in html:
+if forced.get("version") != plain.get("version") or "0.5.48" not in html:
     print("version", forced.get("version"), plain.get("version"))
     sys.exit(1)
 if "<pre>" not in dns_page or "&quot;upstreams&quot;: [" not in dns_page:
@@ -3465,12 +3466,12 @@ def uptime():
     return json.loads(page)
 
 status, home, _ = req("GET", "/")
-if status != 200 or b'href="/firmware"' not in home or b"0.5.47" not in home:
+if status != 200 or b'href="/firmware"' not in home or b"0.5.48" not in home:
     fail("home missing firmware link %s" % home[:300])
 status, page, _ = req("GET", "/firmware")
 if status != 200 or b"Firmware update" not in page or b"FWTEST.BIN" not in page:
     fail("firmware page %s %s" % (status, page[:300]))
-if b"tryboot flag: no" not in page or b"confirm('Reboot this machine?')" not in page or b"0.5.47" not in page or b"Promote" not in page or b"Rollback" not in page or b'name="csrf" value="' not in page:
+if b"tryboot flag: no" not in page or b"confirm('Reboot this machine?')" not in page or b"0.5.48" not in page or b"Promote" not in page or b"Rollback" not in page or b'name="csrf" value="' not in page:
     fail("firmware page flags %s" % page[:400])
 mark = b'name="csrf" value="'
 TOKEN = page[page.find(mark) + len(mark):].split(b'"', 1)[0].decode()
@@ -3493,7 +3494,7 @@ doc = uptime()
 for key in ("version", "fw_staged", "fw_bytes", "fw_backup", "fw_tryboot", "fw_tryboot_hw", "fw_tryboot_file", "fw_temp", "fw_sha256", "fw_result", "fw_phase", "fw_progress", "fw_total", "fw_booted", "fw_boot_sha256", "fw_bak"):
     if key not in doc:
         fail("status missing %s" % key)
-if doc["fw_backup"] != 1 or doc["fw_tryboot_hw"] != 0 or doc["fw_tryboot"] != 0 or doc["fw_tryboot_file"] != 0 or doc["fw_staged"] != 0 or doc["version"] != "0.5.47" or doc["fw_booted"] != "unknown":
+if doc["fw_backup"] != 1 or doc["fw_tryboot_hw"] != 0 or doc["fw_tryboot"] != 0 or doc["fw_tryboot_file"] != 0 or doc["fw_staged"] != 0 or doc["version"] != "0.5.48" or doc["fw_booted"] != "unknown":
     fail("initial firmware status %s" % doc)
 if doc.get("fs_mounted") != 1 or doc.get("sd_state") != "virtio" or doc.get("sd_blocks", 0) < 1 or doc.get("sd_error") != "" or doc.get("sd_mode") != "none" or doc.get("sd_clock_hz") != 0:
     fail("sd status %s" % {k: doc.get(k) for k in ("sd_state", "sd_error", "sd_blocks", "fs_mounted", "sd_mode", "sd_clock_hz")})
@@ -3763,12 +3764,12 @@ while time.time() < deadline:
         serial = open(serial_path, "rb").read()
         if b"power: reboot" not in serial or b"power: psci reset" not in serial:
             fail("firmware reboot did not log the reset")
-        if doc.get("fw_booted") != "unknown" or doc.get("fw_result") == "reboot requested" or doc.get("version") != "0.5.47":
+        if doc.get("fw_booted") != "unknown" or doc.get("fw_result") == "reboot requested" or doc.get("version") != "0.5.48":
             fail("boot report %s" % {k: doc.get(k) for k in ("fw_booted", "fw_result", "version")})
         if doc.get("fw_result") != "normal boot":
             fail("stale reboot result %s" % doc.get("fw_result"))
         serial_now = open(serial_path, "rb").read()
-        if b"version 0.5.47" not in serial_now or b"boot unknown" not in serial_now:
+        if b"version 0.5.48" not in serial_now or b"boot unknown" not in serial_now:
             fail("boot log missing version")
         print("reboot", before, doc["uptime"], "banners", old_n, new_n)
         break
@@ -7901,7 +7902,7 @@ for row in buckets:
         sums[i] += value
 if sums[0] != doc["dns_answered"] or sums[1] != doc["dns_blocked"] or sums[2] != doc["dns_failed"]:
     fail("graph %s totals %s %s %s" % (sums, doc["dns_answered"], doc["dns_blocked"], doc["dns_failed"]))
-if doc["rx_bytes"] < 1 or doc["tx_bytes"] < 1 or doc["version"] != "0.5.47":
+if doc["rx_bytes"] < 1 or doc["tx_bytes"] < 1 or doc["version"] != "0.5.48":
     fail("net %s %s %s" % (doc["rx_bytes"], doc["tx_bytes"], doc["version"]))
 page = json.loads(fetch("/status"))
 for key in ("dns_answered", "dns_blocked", "dns_clients"):
@@ -8810,6 +8811,190 @@ else
     echo "✗ Ping watchdog test failed"
     cat qemu/wd-serial.txt 2>/dev/null || true
     cat /tmp/qemu-wd.txt 2>/dev/null || true
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
+fi # selector
+
+if want 82; then # selector
+# Test 82: SD card inventory and confirmed cleanup of scratch and orphan caches.
+echo ""
+echo "Test 82: SD card files inventory and cleanup"
+SD_HTTP_PORT=18151
+SD_DNS_PORT=18150
+rm -f qemu/sd-disk.img qemu/sd-serial.txt
+dd if=/dev/zero of=qemu/sd-disk.img bs=1M count=64 status=none
+sfdisk --quiet qemu/sd-disk.img <<'EOF'
+label: dos
+start=2048, type=c
+EOF
+mkfs.vfat -F 32 -n PI4DNS --offset 2048 qemu/sd-disk.img >/dev/null
+SD_OFF=$((2048 * 512))
+cat > /tmp/sd-config.json <<'EOF'
+{"version":1,"network":{"mode":"static","ip":"10.0.2.15","netmask":"255.255.255.0","gateway":"10.0.2.2","timeout_ms":3000},"dns":{"cache_size":1024,"cache_reap_interval_secs":300,"upstreams":["8.8.8.8","10.0.2.3"],"blocklist":[],"records":[{"name":"test.local","type":"A","value":"192.168.1.100","ttl":300}]},"http":{"port":80,"username":"admin","password":"admin"},"display":{"vnc":0,"vnc_port":5900,"vnc_password":"","hdmi":0},"ntp":{"servers":["10.0.2.2"],"interval_secs":86400,"serve":0}}
+EOF
+printf 'scratch-bytes-for-cleanup-test\n' > /tmp/sd-cfg.tmp
+printf 'orphan-list-bytes-for-cleanup-test\n' > /tmp/sd-orphan.lst
+printf 'unknown-bytes-must-remain\n' > /tmp/sd-unknown.dia
+printf 'old-log-archive-must-remain\n' > /tmp/sd-log4.txt
+mcopy -i qemu/sd-disk.img@@${SD_OFF} /tmp/sd-config.json ::CONFIG.JSN
+mcopy -i qemu/sd-disk.img@@${SD_OFF} /tmp/sd-cfg.tmp ::CFG.TMP
+mcopy -i qemu/sd-disk.img@@${SD_OFF} /tmp/sd-orphan.lst ::DEADBEEF.LST
+mcopy -i qemu/sd-disk.img@@${SD_OFF} /tmp/sd-unknown.dia ::FOO.DIA
+mcopy -i qemu/sd-disk.img@@${SD_OFF} /tmp/sd-log4.txt ::LOG4.TXT
+SD_FWD="hostfwd=udp::${SD_DNS_PORT}-:53,hostfwd=tcp::${SD_HTTP_PORT}-:80"
+timeout 120 qemu-system-aarch64 \
+    -M virt,gic-version=2 -cpu cortex-a72 -smp 4 -m 512M \
+    -kernel boot/kernel8.img \
+    -serial file:qemu/sd-serial.txt \
+    -display none -monitor none -nographic \
+    -netdev user,id=net0,${SD_FWD} \
+    -device virtio-net-device,netdev=net0 \
+    -drive file=qemu/sd-disk.img,if=none,format=raw,id=hd0,cache=writethrough \
+    -device virtio-blk-device,drive=hd0 \
+    >/tmp/qemu-sd.txt 2>&1 &
+SD_PID=$!
+SD_RC=0
+python3 - "$SD_HTTP_PORT" "$SD_OFF" <<'PY' || SD_RC=$?
+import json, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
+
+http = sys.argv[1]
+disk_off = sys.argv[2]
+
+def free_bytes():
+    out = subprocess.check_output(
+        ["mdir", "-i", "qemu/sd-disk.img@@%s" % disk_off, "::"],
+        stderr=subprocess.STDOUT,
+    ).decode("utf-8", "replace")
+    for line in out.splitlines():
+        if "bytes free" in line:
+            digits = "".join(ch for ch in line.split("bytes free")[0] if ch.isdigit())
+            if digits:
+                return int(digits)
+    fail("mdir free space missing: %s" % out)
+
+def fail(msg):
+    print(msg, file=sys.stderr)
+    sys.exit(1)
+
+auth = urllib.request.HTTPPasswordMgrWithDefaultRealm()
+auth.add_password(None, "http://127.0.0.1:%s" % http, "admin", "admin")
+opener = urllib.request.build_opener(urllib.request.HTTPBasicAuthHandler(auth))
+
+def req(method, path, data=None, headers=None, auth_on=True):
+    body = None if data is None else data.encode()
+    request = urllib.request.Request("http://127.0.0.1:%s%s" % (http, path), data=body, method=method)
+    if headers:
+        for key, value in headers.items():
+            request.add_header(key, value)
+    try:
+        handle = opener.open(request, timeout=5) if auth_on else urllib.request.urlopen(request, timeout=5)
+        return handle.getcode(), handle.read()
+    except urllib.error.HTTPError as err:
+        return err.code, err.read()
+
+deadline = time.time() + 40
+status = 0
+while time.time() < deadline:
+    try:
+        status, _ = req("GET", "/status")
+        if status == 200:
+            break
+    except Exception:
+        pass
+    time.sleep(0.5)
+if status != 200:
+    fail("http did not start")
+
+status, page = req("GET", "/", auth_on=False)
+if status != 401:
+    fail("unauth home %s" % status)
+status, home = req("GET", "/")
+if status != 200 or b'href="/sd"' not in home or b"SD card files" not in home:
+    fail("dashboard missing sd link")
+status, denied = req("GET", "/sd", auth_on=False)
+if status != 401:
+    fail("unauth sd %s" % status)
+
+status, html = req("GET", "/sd")
+if status != 200 or b"CFG.TMP" not in html or b"DEADBEEF.LST" not in html or b"FOO.DIA" not in html:
+    fail("html inventory %s %s" % (status, html[:300]))
+if b"Scratch files" not in html or b"Orphan block-list caches" not in html:
+    fail("html groups %s" % html[:300])
+if b'value="logs"' not in html:
+    fail("old log confirmation missing")
+
+status, raw = req("GET", "/sd?format=json")
+if status != 200:
+    fail("json inventory %s" % status)
+doc = json.loads(raw)
+files = {(row["category"], row["name"].upper()): row for row in doc.get("files", [])}
+if ("scratch", "CFG.TMP") not in files:
+    fail("cfg.tmp not scratch %s" % doc)
+if ("orphan", "DEADBEEF.LST") not in files:
+    fail("orphan cache missing %s" % doc)
+if ("unknown", "FOO.DIA") not in files:
+    fail("unknown missing %s" % doc)
+if ("oldlog", "LOG4.TXT") not in files:
+    fail("old log missing %s" % doc)
+if ("protected", "CONFIG.JSN") not in files:
+    fail("config not protected %s" % doc)
+if doc.get("busy") not in (True, False):
+    fail("busy flag %s" % doc)
+free_before = free_bytes()
+
+mark = b'name="csrf" value="'
+at = html.find(mark)
+if at < 0:
+    fail("csrf missing")
+token = html[at + len(mark):].split(b'"', 1)[0].decode()
+
+status, body = req("POST", "/sd/clean", "category=scratch&confirm=clean", {"Content-Type": "application/x-www-form-urlencoded"})
+if status != 403:
+    fail("csrf rejection %s %s" % (status, body[:80]))
+status, body = req("POST", "/sd/clean", "csrf=%s&category=scratch" % token, {"Content-Type": "application/x-www-form-urlencoded"})
+if status != 400:
+    fail("confirm rejection %s %s" % (status, body[:80]))
+status, body = req("POST", "/sd/clean", "csrf=%s&category=oldlog&confirm=clean" % token, {"Content-Type": "application/x-www-form-urlencoded"})
+if status != 400:
+    fail("oldlog confirm rejection %s %s" % (status, body[:80]))
+status, body = req(
+    "POST",
+    "/sd/clean",
+    "csrf=%s&category=scratch&category=orphan&confirm=clean" % token,
+    {"Content-Type": "application/x-www-form-urlencoded"},
+)
+if status != 200 or b"Removed" not in body:
+    fail("clean %s %s" % (status, body[:160]))
+
+status, raw = req("GET", "/sd?format=json")
+doc = json.loads(raw)
+names = {row["name"].upper() for row in doc.get("files", [])}
+if "CFG.TMP" in names or "DEADBEEF.LST" in names:
+    fail("cleaned files still listed %s" % names)
+if "FOO.DIA" not in names or "CONFIG.JSN" not in names or "LOG4.TXT" not in names:
+    fail("protected or unknown removed %s" % names)
+free_after = free_bytes()
+if free_after <= free_before:
+    fail("free space %s -> %s" % (free_before, free_after))
+print("sd inventory and cleanup ok")
+PY
+kill $SD_PID 2>/dev/null || true
+wait $SD_PID 2>/dev/null || true
+if [ "$SD_RC" -eq 0 ] \
+    && ! mcopy -i qemu/sd-disk.img@@${SD_OFF} ::CFG.TMP - >/dev/null 2>&1 \
+    && ! mcopy -i qemu/sd-disk.img@@${SD_OFF} ::DEADBEEF.LST - >/dev/null 2>&1 \
+    && mcopy -i qemu/sd-disk.img@@${SD_OFF} ::FOO.DIA - | grep -q "unknown-bytes-must-remain" \
+    && mcopy -i qemu/sd-disk.img@@${SD_OFF} ::LOG4.TXT - | grep -q "old-log-archive-must-remain" \
+    && mcopy -i qemu/sd-disk.img@@${SD_OFF} ::CONFIG.JSN - | grep -q "test.local" \
+    && ! grep -F -q "!!! KERNEL PANIC !!!" qemu/sd-serial.txt \
+    && ! grep -F -q "=== EXCEPTION ===" qemu/sd-serial.txt; then
+    echo "✓ SD card inventory listed scratch and orphans, cleanup removed only those, and free space rose"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    echo "✗ SD card cleanup test failed (python $SD_RC)"
+    cat qemu/sd-serial.txt 2>/dev/null || true
+    cat /tmp/qemu-sd.txt 2>/dev/null || true
+    mdir -i qemu/sd-disk.img@@${SD_OFF} :: 2>/dev/null || true
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
 fi # selector

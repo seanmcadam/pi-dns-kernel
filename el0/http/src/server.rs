@@ -33,8 +33,8 @@ use crate::syscall::{
     CLOCK, CONFIG_ADD, CONFIG_READ, CONFIG_RECORDS, CONFIG_REMOVE, CONFIG_SET_CACHE, CONFIG_WRITE,
     CRASH, CSRF, DEBUG_STATUS, DISPLAY_IO, DISPLAY_SET, EAGAIN, EXIT, HDMI_CONSOLE, HEAP, HTTP_HOLD,
     HTTP_INFO, LOG_FILE, LOG_FILL, LOG_RECENT, LOG_RELOAD, NET_ARM, NET_COUNTERS, NET_EXTRA, PANEL,
-    POWER, SD_STATUS, TCP_ACCEPT, TCP_LISTEN, TCP_RECV, TCP_SEND, TICK_HZ, UPSTREAM_HEALTH,
-    UPTIME_SECS, VCLOG_READ, VNC_CTRL, WATCHDOG,
+    POWER, SD_FILES, SD_STATUS, TCP_ACCEPT, TCP_LISTEN, TCP_RECV, TCP_SEND, TICK_HZ,
+    UPSTREAM_HEALTH, UPTIME_SECS, VCLOG_READ, VNC_CTRL, WATCHDOG,
 };
 #[cfg(lab_halt)]
 use crate::syscall::{DEBUG_CRASH, DEBUG_SPIN, FAULT_GUARD, FAULT_TEXT};
@@ -513,6 +513,8 @@ fn handle(request: &HttpRequest) -> HttpResponse {
         "/crash/last" => handle_crash_body(2),
         "/crash/list" => handle_crash_body(3),
         "/crash/clear" => handle_crash_clear(request),
+        "/sd" => handle_sd(request, query),
+        "/sd/clean" => handle_sd_clean(request),
         _ => HttpResponse::not_found(),
     }
 }
@@ -1745,6 +1747,260 @@ fn handle_crash_clear(request: &HttpRequest) -> HttpResponse {
     html_ok("Crash logs cleared.")
 }
 
+fn handle_sd(request: &HttpRequest, query: &str) -> HttpResponse {
+    if request.method != HttpMethod::GET {
+        return HttpResponse::new(405, "Method Not Allowed");
+    }
+    let text = sd_inventory();
+    if sd_wants_json(query, request.get_header("Accept")) {
+        sd_json(&text)
+    } else {
+        sd_html(&text)
+    }
+}
+
+fn handle_sd_clean(request: &HttpRequest) -> HttpResponse {
+    if request.method != HttpMethod::POST {
+        return HttpResponse::new(405, "Method Not Allowed");
+    }
+    let body = core::str::from_utf8(&request.body).unwrap_or("");
+    if let Some(response) = csrf_form_denied(body) {
+        return response;
+    }
+    let mut mask = 0u32;
+    let mut oldlog = false;
+    let mut other = false;
+    for pair in body.split('&') {
+        let Some((name, value)) = pair.split_once('=') else {
+            continue;
+        };
+        if name.trim() != "category" {
+            continue;
+        }
+        match value.trim() {
+            "scratch" => {
+                mask |= 1;
+                other = true;
+            }
+            "orphan" => {
+                mask |= 2;
+                other = true;
+            }
+            "oldlog" => {
+                mask |= 4;
+                oldlog = true;
+            }
+            _ => return bad_request("unknown category\n"),
+        }
+    }
+    if mask == 0 {
+        return bad_request("category required\n");
+    }
+    if oldlog && other {
+        return bad_request("old log archives need a separate confirmation\n");
+    }
+    if oldlog {
+        if form_value(body, "confirm") != Some("logs") {
+            return bad_request("confirm=logs required\n");
+        }
+    } else if form_value(body, "confirm") != Some("clean") {
+        return bad_request("confirm=clean required\n");
+    }
+    let rc = sys(SD_FILES, 1, mask as u64, 0, 0, 0, 0);
+    if rc == -16 {
+        let mut response = HttpResponse::new(409, "Conflict");
+        response.set_body(b"busy\n");
+        return response;
+    }
+    if rc < 0 {
+        return bad_request("could not clean SD files\n");
+    }
+    html_ok(&format!("Removed {rc} file(s)."))
+}
+
+fn sd_wants_json(query: &str, accept: Option<&str>) -> bool {
+    if query.split('&').any(|part| part == "format=json") {
+        return true;
+    }
+    match accept {
+        Some(accept) => {
+            let lower = accept.to_ascii_lowercase();
+            lower.contains("application/json") && !lower.contains("text/html")
+        }
+        None => false,
+    }
+}
+
+fn sd_inventory() -> String {
+    let mut body = String::new();
+    let mut off = 0u64;
+    let mut chunk = [0u8; 1024];
+    loop {
+        if body.len() >= 32 * 1024 {
+            break;
+        }
+        let n = sys(
+            SD_FILES,
+            0,
+            chunk.as_mut_ptr() as u64,
+            chunk.len() as u64,
+            off,
+            0,
+            0,
+        );
+        if n <= 0 {
+            break;
+        }
+        let take = (n as usize).min(chunk.len());
+        if let Ok(text) = core::str::from_utf8(&chunk[..take]) {
+            body.push_str(text);
+        }
+        off += take as u64;
+        if take < chunk.len() {
+            break;
+        }
+    }
+    body
+}
+
+struct SdRow {
+    category: String,
+    name: String,
+    size: u32,
+}
+
+fn sd_parse(text: &str) -> (bool, u32, Vec<SdRow>) {
+    let mut busy = false;
+    let mut crash = 0u32;
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        let mut parts = line.split(' ');
+        let Some(first) = parts.next() else {
+            continue;
+        };
+        if first == "busy" {
+            busy = parts.next() == Some("1");
+            continue;
+        }
+        if first == "crash" {
+            let _ = parts.next();
+            crash = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+            continue;
+        }
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        let size = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+        rows.push(SdRow {
+            category: String::from(first),
+            name: String::from(name),
+            size,
+        });
+    }
+    (busy, crash, rows)
+}
+
+fn sd_json(text: &str) -> HttpResponse {
+    let (busy, crash, rows) = sd_parse(text);
+    let mut files = String::from("[");
+    let mut scratch = 0u32;
+    let mut orphan = 0u32;
+    let mut oldlog = 0u32;
+    for (i, row) in rows.iter().enumerate() {
+        if i > 0 {
+            files.push(',');
+        }
+        files.push_str(&format!(
+            "{{\"category\":\"{}\",\"name\":\"{}\",\"size\":{}}}",
+            row.category, row.name, row.size
+        ));
+        match row.category.as_str() {
+            "scratch" => scratch = scratch.saturating_add(row.size),
+            "orphan" => orphan = orphan.saturating_add(row.size),
+            "oldlog" => oldlog = oldlog.saturating_add(row.size),
+            _ => {}
+        }
+    }
+    files.push(']');
+    let body = format!(
+        "{{\"busy\":{},\"crash_count\":{},\"files\":{},\"totals\":{{\"scratch\":{},\"orphan\":{},\"oldlog\":{}}}}}\n",
+        busy, crash, files, scratch, orphan, oldlog
+    );
+    let mut response = HttpResponse::ok(&body);
+    response.add_header("Content-Type", "application/json; charset=utf-8");
+    response
+}
+
+fn sd_html(text: &str) -> HttpResponse {
+    let (busy, crash, rows) = sd_parse(text);
+    let token = csrf_token();
+    let banner = if busy {
+        "<p><strong>Cleanup is paused</strong> while firmware, the block list, or a network change is writing the card.</p>"
+    } else {
+        ""
+    };
+    let mut tables = String::new();
+    for (category, title) in [
+        ("scratch", "Scratch files"),
+        ("orphan", "Orphan block-list caches"),
+        ("oldlog", "Old log archives"),
+        ("protected", "Protected"),
+        ("unknown", "Unknown"),
+    ] {
+        tables.push_str(&sd_table(category, title, &rows));
+    }
+    let html = format!(
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>SD card files</title></head><body>\
+<h1>SD card files</h1>\
+{banner}\
+<p>Crash logs: {crash} file(s) in <code>CRASH/</code>. \
+<a href=\"/crash/list\">Crash list</a> · clear them from the <a href=\"/status\">status</a> page \
+(<code>POST /crash/clear</code>).</p>\
+{tables}\
+<h2>Clean scratch and orphan caches</h2>\
+<form method=\"POST\" action=\"/sd/clean\" onsubmit=\"return confirm('Delete scratch files and orphan caches?');\">\
+<input type=\"hidden\" name=\"csrf\" value=\"{token}\">\
+<label><input type=\"checkbox\" name=\"category\" value=\"scratch\" checked> Scratch</label> \
+<label><input type=\"checkbox\" name=\"category\" value=\"orphan\" checked> Orphan caches</label><br>\
+<label><input type=\"checkbox\" name=\"confirm\" value=\"clean\" required> Confirm clean</label> \
+<button type=\"submit\">Clean selected</button>\
+</form>\
+<h2>Clean old log archives</h2>\
+<form method=\"POST\" action=\"/sd/clean\" onsubmit=\"return confirm('Delete log archives above the configured count?');\">\
+<input type=\"hidden\" name=\"csrf\" value=\"{token}\">\
+<input type=\"hidden\" name=\"category\" value=\"oldlog\">\
+<label><input type=\"checkbox\" name=\"confirm\" value=\"logs\" required> Confirm delete old log archives</label> \
+<button type=\"submit\">Clean old log archives</button>\
+</form>\
+<p><a href=\"/\">Home</a></p>\
+</body></html>"
+    );
+    html_response(&html)
+}
+
+fn sd_table(category: &str, title: &str, rows: &[SdRow]) -> String {
+    let mut total = 0u32;
+    let mut body = String::new();
+    for row in rows {
+        if row.category != category {
+            continue;
+        }
+        total = total.saturating_add(row.size);
+        body.push_str(&format!(
+            "<tr><td>{}</td><td>{}</td></tr>",
+            html_escape(&row.name),
+            row.size
+        ));
+    }
+    if body.is_empty() {
+        return format!("<h2>{title}</h2><p>None. Total 0 bytes.</p>");
+    }
+    format!(
+        "<h2>{title}</h2><table><tr><th>Name</th><th>Size</th></tr>{body}\
+<tr><td>Total</td><td>{total}</td></tr></table>"
+    )
+}
+
 fn handle_crash_body(op: u64) -> HttpResponse {
     let mut buf = [0u8; 4096];
     let n = sys(
@@ -2041,6 +2297,7 @@ fn handle_index() -> HttpResponse {
         <li><a href="/records">DNS Records (JSON)</a></li>
         <li><a href="/logs">Log</a></li>
         <li><a href="/logfiles">Saved logs</a></li>
+        <li><a href="/sd">SD card files</a></li>
         <li><a href="/log-config">Log configuration</a></li>
         <li><a href="/display">Display</a></li>
         <li><a href="/dns-config">DNS cache</a></li>

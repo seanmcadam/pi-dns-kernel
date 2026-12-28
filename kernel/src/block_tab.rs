@@ -111,6 +111,18 @@ fn running() -> bool {
     crate::supervisor::runtime(crate::task::BLOCK_SLOT) == 1
 }
 
+/// `STATE == 1`: the table is loading or rebuilding.
+pub fn loading() -> bool {
+    STATE.load(Ordering::Relaxed) == 1
+}
+
+/// True when no download-now request is queued or running.
+pub fn fetch_idle() -> bool {
+    let mut tmp = [0u8; blocklist::download::HEAD];
+    FETCH.lock().encode_into(&mut tmp);
+    tmp[0] == blocklist::download::PHASE_IDLE
+}
+
 /// `0` not blocked, `1` blocked, `2` allow-listed. Anything else fails open.
 ///
 /// The probe does not take the table lock. It reads the half that is

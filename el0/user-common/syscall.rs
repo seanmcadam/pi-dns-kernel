@@ -108,6 +108,10 @@ pub const SETUP: u64 = 86;
 /// publishes the 16-byte status. Op 4 parks until `time_ms`. Op 5 copies
 /// status for any task. Op 6 queues a normal reboot.
 pub const WATCHDOG: u64 = 87;
+/// 88 sd_files(op, ...). HTTP task only. Op 0 copies inventory text at an
+/// offset (`ptr`, `cap`, `offset`). Op 1 deletes `category_mask` and
+/// returns the count removed, or `-16` while the card is busy.
+pub const SD_FILES: u64 = 88;
 
 /// Job ring full. `TCP_CLOSE` restores the previous descriptor kind.
 pub const EAGAIN: i64 = -11;
