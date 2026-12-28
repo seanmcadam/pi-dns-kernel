@@ -172,14 +172,18 @@ fn identify() -> Result<Card, &'static str> {
     reset_host()?;
     set_clock(400_000)?;
     command(0, 0, RESP_NONE, false, false)?;
-    let _if_cond = command(8, 0x1aa, RESP_48, false, false);
+    let cmd8 = command(8, 0x1aa, RESP_48, false, false);
+    let cmd8_ok = matches!(cmd8, Ok(value) if value & 0xff == 0xaa);
+    // HCS is legal only after CMD8 succeeds. A v1 card that missed CMD8
+    // stays on the voltage window without the high-capacity bit.
+    let ocr_arg = (0x50ff_8000 & !(1 << 30)) | if cmd8_ok { 1 << 30 } else { 0 };
     let mut ocr = 0u32;
     let mut high_capacity = false;
     for _ in 0..200 {
         command(55, 0, RESP_48, false, false)?;
         // ACMD41 is R3: no CRC and no command index. CRC checking on
         // that response is a false error.
-        ocr = command(41, 0x50ff_8000, RESP_48, false, false)?;
+        ocr = command(41, ocr_arg, RESP_48, false, false)?;
         if ocr & (1 << 31) != 0 {
             high_capacity = ocr & (1 << 30) != 0;
             break;
@@ -194,12 +198,14 @@ fn identify() -> Result<Card, &'static str> {
     let rca = rca_resp & 0xffff_0000;
     let blocks = read_capacity(rca).unwrap_or(0);
     command(7, rca, RESP_48_BUSY, false, false)?;
-    // 4-bit bus. ACMD6 failing leaves the card in 1-bit mode.
-    if command(55, rca, RESP_48, false, false).is_ok() {
-        let _ = command(6, 2, RESP_48, false, false);
-    }
+    // 4-bit bus. ACMD6 failing leaves the card in 1-bit mode, which
+    // still reads and writes.
+    let wide = command(55, rca, RESP_48, false, false).is_ok()
+        && command(6, 2, RESP_48, false, false).is_ok();
     command(16, 512, RESP_48, false, false)?;
-    write8(HOST_CONTROL, read8(HOST_CONTROL) | (1 << 1));
+    if wide {
+        write8(HOST_CONTROL, read8(HOST_CONTROL) | (1 << 1));
+    }
     set_clock(fwupd::sdhs::DS_HZ)?;
     let (mode, hz) = negotiate_hs();
     crate::disklog::set_speed(mode, hz);
@@ -258,29 +264,112 @@ fn read_capacity(rca: u32) -> Option<u32> {
 fn read_sector(lba: u64, out: &mut [u8; 512]) -> Result<(), &'static str> {
     let arg = sector_arg(lba)?;
     write32(BLK, (1 << 16) | 512);
-    command(17, arg, RESP_48, true, true)?;
-    wait_interrupt(INT_READ_RDY)?;
-    for word_index in 0..128 {
-        let word = read32(DATA);
-        let offset = word_index * 4;
-        out[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+    if let Err(err) = command(17, arg, RESP_48, true, true) {
+        let _ = recover_transfer();
+        return Err(err);
     }
-    wait_interrupt(INT_DATA_DONE)?;
+    if let Err(err) = wait_ready(INT_READ_RDY, fwupd::sd_xfer::READ_MS) {
+        let _ = recover_transfer();
+        return Err(err);
+    }
+    if let Err(err) = copy_words_in(out) {
+        let _ = recover_transfer();
+        return Err(err);
+    }
+    if let Err(err) = wait_ready(INT_DATA_DONE, fwupd::sd_xfer::READ_MS) {
+        let _ = recover_transfer();
+        return Err(err);
+    }
     Ok(())
 }
 
 fn write_sector(lba: u64, data: &[u8; 512]) -> Result<(), &'static str> {
     let arg = sector_arg(lba)?;
     write32(BLK, (1 << 16) | 512);
-    command(24, arg, RESP_48, true, false)?;
-    wait_interrupt(INT_WRITE_RDY)?;
+    if let Err(err) = command(24, arg, RESP_48, true, false) {
+        let _ = recover_transfer();
+        return Err(err);
+    }
+    if let Err(err) = wait_ready(INT_WRITE_RDY, fwupd::sd_xfer::WRITE_MS) {
+        let _ = recover_transfer();
+        return Err(err);
+    }
+    if let Err(err) = copy_words_out(data) {
+        let _ = recover_transfer();
+        return Err(err);
+    }
+    // DAT0 stays low while the card programs flash. SDHC/SDXC may take
+    // longer than the 500 ms read budget.
+    if let Err(err) = wait_ready(INT_DATA_DONE, fwupd::sd_xfer::WRITE_MS) {
+        let _ = recover_transfer();
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn copy_words_in(out: &mut [u8; 512]) -> Result<(), &'static str> {
+    // A DATA read while Buffer Read Enable is clear can lock the CPU on
+    // the device bus.
+    if !fwupd::sd_xfer::buffer_ready(read32(PRESENT), true) {
+        return Err("read buffer");
+    }
+    for word_index in 0..128 {
+        let word = read32(DATA);
+        let offset = word_index * 4;
+        out[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    Ok(())
+}
+
+fn copy_words_out(data: &[u8; 512]) -> Result<(), &'static str> {
+    if !fwupd::sd_xfer::buffer_ready(read32(PRESENT), false) {
+        return Err("write buffer");
+    }
     for word_index in 0..128 {
         let offset = word_index * 4;
         let word = u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
         write32(DATA, word);
     }
-    wait_interrupt(INT_DATA_DONE)?;
     Ok(())
+}
+
+/// CMD12, CMD/DAT reset, then CMD13 until the card is back in `tran`.
+/// A write timeout that skips this leaves DAT0 busy and the next
+/// transfers fail on a wedged controller.
+fn recover_transfer() -> Result<(), &'static str> {
+    let rca = CARD.lock().as_ref().map(|card| card.rca).unwrap_or(0);
+    let _ = command(12, 0, RESP_48_BUSY, false, false);
+    write8(SW_RESET, RESET_CMD | RESET_DATA);
+    wait_reset_clear(RESET_CMD | RESET_DATA)?;
+    write32(INT_STATUS, 0xffff_ffff);
+    if rca != 0 {
+        wait_card_ready(rca)?;
+    }
+    Ok(())
+}
+
+fn wait_card_ready(rca: u32) -> Result<(), &'static str> {
+    let start = crate::timer::get_ticks();
+    let budget = ticks_for_ms(fwupd::sd_xfer::READY_MS);
+    loop {
+        match command(13, rca, RESP_48, false, false) {
+            Ok(r1) if fwupd::sd_xfer::card_ready(r1) => return Ok(()),
+            Ok(_) => {}
+            Err(_) => {
+                write8(SW_RESET, RESET_CMD | RESET_DATA);
+                let _ = wait_reset_clear(RESET_CMD | RESET_DATA);
+            }
+        }
+        let expired = if budget == 0 {
+            crate::timer::get_ticks().wrapping_sub(start) > 50_000_000
+        } else {
+            fwupd::sd_xfer::counter_expired(start, crate::timer::get_ticks(), budget)
+        };
+        if expired {
+            return Err("card busy");
+        }
+        delay_ms(1);
+    }
 }
 
 fn sector_arg(lba: u64) -> Result<u32, &'static str> {
@@ -384,6 +473,9 @@ fn read_switch(arg: u32, out: &mut [u8; fwupd::sdhs::SWITCH_LEN]) -> Result<(), 
         return Err("status");
     }
     wait_data(INT_READ_RDY)?;
+    if !fwupd::sd_xfer::buffer_ready(read32(PRESENT), true) {
+        return Err("read buffer");
+    }
     for word_index in 0..16 {
         let word = read32(DATA);
         let offset = word_index * 4;
@@ -392,18 +484,30 @@ fn read_switch(arg: u32, out: &mut [u8; fwupd::sdhs::SWITCH_LEN]) -> Result<(), 
     wait_data(INT_DATA_DONE)
 }
 
+fn wait_ready(bit: u32, budget_ms: u64) -> Result<(), &'static str> {
+    let status = wait_interrupt(bit, budget_ms)?;
+    if !fwupd::sd_xfer::status_ready(status, bit) {
+        return Err(data_error(status));
+    }
+    Ok(())
+}
+
 fn wait_data(bit: u32) -> Result<(), &'static str> {
-    let status = wait_interrupt(bit)?;
+    let status = wait_interrupt(bit, fwupd::sd_xfer::READ_MS)?;
     if status & INT_ERR != 0 || status & INT_CMD_TIMEOUT != 0 {
-        if status & ((1 << 17) | (1 << 21)) != 0 {
-            Err("crc")
-        } else if status & (INT_CMD_TIMEOUT | (1 << 20)) != 0 {
-            Err("timeout")
-        } else {
-            Err("cmd error")
-        }
+        Err(data_error(status))
     } else {
         Ok(())
+    }
+}
+
+fn data_error(status: u32) -> &'static str {
+    if status & (INT_CMD_TIMEOUT | (1 << 20)) != 0 {
+        "timeout"
+    } else if status & ((1 << 17) | (1 << 21)) != 0 {
+        "crc"
+    } else {
+        "cmd error"
     }
 }
 
@@ -459,7 +563,7 @@ fn command(
     }
     write16(XFER, mode);
     write16(COMMAND, crate::sdhci_cmd::command_word(index, resp, data));
-    let done = wait_interrupt(INT_CMD_DONE)?;
+    let done = wait_interrupt(INT_CMD_DONE, fwupd::sd_xfer::CMD_MS)?;
     if done & INT_ERR != 0 || done & INT_CMD_TIMEOUT != 0 {
         return Err("sdhci command error");
     }
@@ -496,16 +600,22 @@ fn wait_clock_stable() -> Result<(), &'static str> {
     }
 }
 
-fn wait_interrupt(bit: u32) -> Result<u32, &'static str> {
+fn wait_interrupt(bit: u32, budget_ms: u64) -> Result<u32, &'static str> {
     crate::gic::enable_id(SD_IRQ);
     let start = crate::timer::get_ticks();
-    let budget = half_second();
+    let budget = ticks_for_ms(budget_ms);
     let mut spins = 0u32;
     loop {
         let status = read32(INT_STATUS);
         let interesting = bit | INT_ERR | INT_CMD_TIMEOUT;
         if status & interesting != 0 {
             write32(INT_STATUS, status & interesting);
+            // Data and command waits both treat an error summary as a
+            // failed transfer. Returning Ok here used to let the FIFO
+            // loop run after INT_ERR.
+            if status & (INT_ERR | INT_CMD_TIMEOUT) != 0 {
+                return Err(data_error(status));
+            }
             return Ok(status);
         }
         if timed_out(start, budget, &mut spins) {
@@ -513,6 +623,10 @@ fn wait_interrupt(bit: u32) -> Result<u32, &'static str> {
         }
         wfe();
     }
+}
+
+fn ticks_for_ms(ms: u64) -> u64 {
+    fwupd::sd_xfer::ticks_for_ms(cntfrq(), ms)
 }
 
 fn half_second() -> u64 {
