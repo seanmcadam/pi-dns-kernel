@@ -1637,7 +1637,14 @@ fn finish_copy(job: CopyJob) {
             });
         }
         OP_INSTALL => {
-            let _ = io(|| write_stat("KSTAT.TXT", job.total, &job.expect));
+            if io(|| write_stat("KSTAT.TXT", job.total, &job.expect)).is_err()
+                && io(|| write_stat("KSTAT.TXT", job.total, &job.expect)).is_err()
+            {
+                io(|| {
+                    let _ = crate::fs::delete_file("KSTAT.TXT");
+                });
+                log::warn!("KSTAT.TXT write failed");
+            }
             io(|| {
                 let _ = install_safe_tryboot();
                 let _ = crate::fs::delete_file(kernel_names().dest);

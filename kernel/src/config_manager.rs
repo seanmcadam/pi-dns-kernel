@@ -681,7 +681,34 @@ fn restore_config_backup() {
     let Ok(prev) = crate::fs::read_text("CONFIG.BAK") else {
         return;
     };
-    let _ = crate::fs::replace_file(crate::fs::CONFIG_NAME, prev.as_bytes());
+    let current = crate::fs::read_text(crate::fs::CONFIG_NAME).ok();
+    let stored = restored_config_text(&prev, current.as_deref());
+    let _ = crate::fs::replace_file(crate::fs::CONFIG_NAME, stored.as_bytes());
+}
+
+/// Text written back on network revert. Keep the current `CONFIG.JSN` and
+/// take only `network` from `CONFIG.BAK`. Copy the backup whole when the
+/// current file cannot be read or parsed.
+fn restored_config_text(backup: &str, current: Option<&str>) -> String {
+    let Some(current) = current else {
+        return String::from(backup);
+    };
+    merge_backup_network(backup, current).unwrap_or_else(|| String::from(backup))
+}
+
+fn merge_backup_network(backup: &str, current: &str) -> Option<String> {
+    let backup_doc = config::parse(backup).ok()?;
+    let mut current_doc = config::parse(current).ok()?;
+    let network = backup_doc.get("network")?.clone();
+    let Value::Object(items) = &mut current_doc else {
+        return None;
+    };
+    if let Some((_, slot)) = items.iter_mut().find(|(key, _)| key == "network") {
+        *slot = network;
+    } else {
+        items.push((String::from("network"), network));
+    }
+    config::format_document(&current_doc).ok()
 }
 
 static NET_LOOK: AtomicU8 = AtomicU8::new(0);
@@ -3213,5 +3240,59 @@ mod tests {
         assert!(!logc_old_can_restore(true, None));
         assert!(!logc_old_can_restore(false, Some(old)));
         assert!(!logc_old_can_restore(true, Some("not json")));
+    }
+
+    #[test]
+    fn network_revert_keeps_intervening_non_network_writes() {
+        let backup_cfg = default_config();
+        let backup = serialize_config(&backup_cfg).unwrap();
+        let mut current_cfg = default_config();
+        current_cfg.network.mode = NetworkMode::Static {
+            ip: [10, 0, 2, 20],
+            netmask: [255, 255, 255, 0],
+            gateway: [10, 0, 2, 2],
+        };
+        current_cfg.dns.records.push(DnsRecord {
+            name: String::from("added.local"),
+            record_type: RecordType::A,
+            value: String::from("10.0.2.99"),
+            ttl: 60,
+        });
+        current_cfg.display.vnc = true;
+        current_cfg.dns.cache_size = 512;
+        let current = serialize_config(&current_cfg).unwrap();
+        let restored = restored_config_text(&backup, Some(&current));
+        assert!(restored.starts_with("{\n"));
+        assert!(restored.contains('\n'));
+        let parsed = config_from_text(&restored).unwrap();
+        let backup_loaded = config_from_text(&backup).unwrap();
+        match (parsed.network.mode, backup_loaded.network.mode) {
+            (
+                NetworkMode::Dhcp {
+                    fallback_ip: got, ..
+                },
+                NetworkMode::Dhcp {
+                    fallback_ip: expect,
+                    ..
+                },
+            ) => assert_eq!(got, expect),
+            (NetworkMode::Static { ip: got, .. }, NetworkMode::Static { ip: expect, .. }) => {
+                assert_eq!(got, expect);
+            }
+            _ => panic!("network mode should match CONFIG.BAK"),
+        }
+        match parsed.network.mode {
+            NetworkMode::Static { ip, .. } => assert_ne!(ip, [10, 0, 2, 20]),
+            NetworkMode::Dhcp { fallback_ip, .. } => assert_ne!(fallback_ip, [10, 0, 2, 20]),
+        }
+        assert!(parsed
+            .dns
+            .records
+            .iter()
+            .any(|record| record.name == "added.local"));
+        assert!(parsed.display.vnc);
+        assert_eq!(parsed.dns.cache_size, 512);
+        assert_eq!(restored_config_text(&backup, Some("not json")), backup);
+        assert_eq!(restored_config_text(&backup, None), backup);
     }
 }
