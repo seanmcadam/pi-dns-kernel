@@ -1711,6 +1711,7 @@ fn poll_post_boot_hdmi() {
     let now = crate::timer::millis();
     let native = crate::config_manager::hdmi_warm_native();
     let hdmi_state = HDMI_STATE.load(Ordering::Relaxed);
+    let ready = READY.load(Ordering::Acquire);
     let late_pending = SCAN_AT.load(Ordering::Acquire) != 0;
     let mut state = *POST_BOOT.lock();
     if state.phase == crate::hdmi_hw::PostPhase::Idle {
@@ -1737,8 +1738,15 @@ fn poll_post_boot_hdmi() {
     let before = state.phase;
     let recoveries_before = state.recoveries;
     let backoff_before = state.backoff_ms;
-    let (next, action) =
-        crate::hdmi_hw::post_boot_step(state, now, connected, hdmi_state, late_pending, native);
+    let (next, action) = crate::hdmi_hw::post_boot_step(
+        state,
+        now,
+        connected,
+        hdmi_state,
+        late_pending,
+        native,
+        ready,
+    );
     *POST_BOOT.lock() = next;
     if next.recoveries > recoveries_before {
         HDMI_RECOVERIES.store(next.recoveries, Ordering::Relaxed);

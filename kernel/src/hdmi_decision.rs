@@ -698,7 +698,8 @@ pub fn post_next_backoff(current_ms: u64) -> u64 {
 /// One main-loop step. `connected` is ignored unless a sample is due.
 /// Key 2 is the only value that can modeset, so a stable high with
 /// `warm_native != 2` does not attempt. `late_pending` is the 500 ms
-/// scaler sample after a key-2 apply.
+/// scaler sample after a key-2 apply. `ready` is the painting console:
+/// a successful apply sets it before the late scan stores `HDMI_UP`.
 pub fn post_boot_step(
     mut state: PostBoot,
     now_ms: u64,
@@ -706,6 +707,7 @@ pub fn post_boot_step(
     hdmi_state: u32,
     late_pending: bool,
     warm_native: u8,
+    ready: bool,
 ) -> (PostBoot, PostAction) {
     state.hdmi_state = hdmi_state;
     match state.phase {
@@ -714,7 +716,7 @@ pub fn post_boot_step(
             if late_pending {
                 return (state, PostAction::None);
             }
-            if hdmi_state == HDMI_STATE_UP {
+            if hdmi_state == HDMI_STATE_UP || ready {
                 state.phase = PostPhase::Up;
                 state.recoveries = state.recoveries.saturating_add(1);
                 state.consecutive = 0;
@@ -1287,6 +1289,7 @@ mod post_boot_tests {
             hdmi_state,
             late_pending,
             warm_native,
+            false,
         )
     }
 
@@ -1462,6 +1465,26 @@ mod post_boot_tests {
         assert_eq!(action, PostAction::None);
         assert_eq!(state.recoveries, 1);
         assert_eq!(state.phase, PostPhase::Up);
+    }
+
+    #[test]
+    fn in_flight_ready_console_is_up_when_late_scan_misses() {
+        let (state, action) = highs(watch(), 0);
+        assert_eq!(action, PostAction::Attempt);
+        assert_eq!(state.phase, PostPhase::InFlight);
+        let (state, action) = post_boot_step(state, 2_500, true, HDMI_STATE_NONE, false, 2, true);
+        assert_eq!(action, PostAction::None);
+        assert_eq!(state.phase, PostPhase::Up);
+        assert_eq!(state.recoveries, 1);
+        assert_eq!(state.backoff_ms, 0);
+
+        let (state, action) = highs(watch(), 0);
+        assert_eq!(action, PostAction::Attempt);
+        let (state, action) = post_boot_step(state, 2_500, true, HDMI_STATE_NONE, false, 2, false);
+        assert_eq!(action, PostAction::None);
+        assert_eq!(state.phase, PostPhase::Watch);
+        assert_eq!(state.backoff_ms, POST_BACKOFF_MIN_MS);
+        assert_eq!(state.recoveries, 0);
     }
 
     #[test]
