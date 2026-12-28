@@ -597,12 +597,16 @@ where
         N: ToShortFileName,
     {
         let dir_idx = self.get_dir_by_id(directory)?;
-        let dir_info = &self.open_dirs[dir_idx];
+        let dir_info = DirectoryInfo {
+            directory_id: directory,
+            volume_id: self.open_dirs[dir_idx].volume_id,
+            cluster: self.open_dirs[dir_idx].cluster,
+        };
         let volume_idx = self.get_volume_by_id(dir_info.volume_id)?;
         let sfn = name.to_short_filename().map_err(Error::FilenameError)?;
 
         let dir_entry = match &self.open_volumes[volume_idx].volume_type {
-            VolumeType::Fat(fat) => fat.find_directory_entry(&self.block_device, dir_info, &sfn),
+            VolumeType::Fat(fat) => fat.find_directory_entry(&self.block_device, &dir_info, &sfn),
         }?;
 
         if dir_entry.attributes.is_directory() {
@@ -614,9 +618,12 @@ where
         }
 
         let volume_idx = self.get_volume_by_id(dir_info.volume_id)?;
-        match &self.open_volumes[volume_idx].volume_type {
+        match &mut self.open_volumes[volume_idx].volume_type {
             VolumeType::Fat(fat) => {
-                fat.delete_directory_entry(&self.block_device, dir_info, &sfn)?
+                // Unlink the name first so a power loss cannot leave a live
+                // directory entry pointing at clusters that have been freed.
+                fat.delete_directory_entry(&self.block_device, &dir_info, &sfn)?;
+                fat.free_cluster_chain(&self.block_device, dir_entry.cluster)?;
             }
         }
 
@@ -1327,6 +1334,8 @@ mod tests {
     use super::*;
     use crate::filesystem::SearchId;
     use crate::Timestamp;
+    use core::cell::RefCell;
+    use std::rc::Rc;
 
     struct DummyBlockDevice;
 
@@ -1654,6 +1663,311 @@ mod tests {
         );
         let again = mgr.open_raw_volume(VolumeIdx(0));
         assert!(!matches!(again, Err(crate::Error::TooManyOpenVolumes)));
+    }
+
+    /// In-memory FAT32 card. Partition starts at LBA 1, one sector per
+    /// cluster, 24 data clusters so a leak shows up as DiskFull.
+    #[derive(Clone)]
+    struct Fat32RamDisk {
+        sectors: Rc<RefCell<std::vec::Vec<Block>>>,
+    }
+
+    const FAT32_RESERVED: u32 = 8;
+    const FAT32_FAT_SECS: u32 = 1;
+    const FAT32_DATA: u32 = 24;
+    const FAT32_TOTAL: u32 = FAT32_RESERVED + FAT32_FAT_SECS * 2 + FAT32_DATA;
+    const FAT1_LBA: usize = 1 + FAT32_RESERVED as usize;
+    const FAT2_LBA: usize = FAT1_LBA + FAT32_FAT_SECS as usize;
+
+    impl Fat32RamDisk {
+        fn format() -> Self {
+            let mut sectors = std::vec![Block::new(); 1 + FAT32_TOTAL as usize];
+            let mbr = &mut sectors[0].contents;
+            mbr[450] = 0x0C;
+            mbr[454..458].copy_from_slice(&1u32.to_le_bytes());
+            mbr[458..462].copy_from_slice(&FAT32_TOTAL.to_le_bytes());
+            mbr[510] = 0x55;
+            mbr[511] = 0xAA;
+
+            let bpb = &mut sectors[1].contents;
+            bpb[0] = 0xEB;
+            bpb[1] = 0x58;
+            bpb[2] = 0x90;
+            bpb[3..11].copy_from_slice(b"MSDOS5.0");
+            bpb[11..13].copy_from_slice(&512u16.to_le_bytes());
+            bpb[13] = 1;
+            bpb[14..16].copy_from_slice(&(FAT32_RESERVED as u16).to_le_bytes());
+            bpb[16] = 2;
+            bpb[21] = 0xF8;
+            bpb[24..26].copy_from_slice(&32u16.to_le_bytes());
+            bpb[26..28].copy_from_slice(&2u16.to_le_bytes());
+            bpb[28..32].copy_from_slice(&1u32.to_le_bytes());
+            bpb[32..36].copy_from_slice(&FAT32_TOTAL.to_le_bytes());
+            bpb[36..40].copy_from_slice(&FAT32_FAT_SECS.to_le_bytes());
+            bpb[44..48].copy_from_slice(&2u32.to_le_bytes());
+            bpb[48..50].copy_from_slice(&1u16.to_le_bytes());
+            bpb[50..52].copy_from_slice(&6u16.to_le_bytes());
+            bpb[64] = 0x80;
+            bpb[66] = 0x29;
+            bpb[71..82].copy_from_slice(b"PI4DNS     ");
+            bpb[82..90].copy_from_slice(b"FAT32   ");
+            bpb[510] = 0x55;
+            bpb[511] = 0xAA;
+
+            let info = &mut sectors[2].contents;
+            info[0..4].copy_from_slice(&0x4161_5252u32.to_le_bytes());
+            info[484..488].copy_from_slice(&0x6141_7272u32.to_le_bytes());
+            // Cluster 2 is the root directory; the rest start free.
+            info[488..492].copy_from_slice(&(FAT32_DATA - 1).to_le_bytes());
+            info[492..496].copy_from_slice(&3u32.to_le_bytes());
+            info[508..512].copy_from_slice(&0xAA55_0000u32.to_le_bytes());
+
+            for fat_lba in [FAT1_LBA, FAT2_LBA] {
+                let fat = &mut sectors[fat_lba].contents;
+                fat[0..4].copy_from_slice(&0x0FFF_FFF8u32.to_le_bytes());
+                fat[4..8].copy_from_slice(&0x0FFF_FFFFu32.to_le_bytes());
+                fat[8..12].copy_from_slice(&0x0FFF_FFFFu32.to_le_bytes());
+            }
+
+            Self {
+                sectors: Rc::new(RefCell::new(sectors)),
+            }
+        }
+
+        fn fat_entry(&self, cluster: u32) -> u32 {
+            let sectors = self.sectors.borrow();
+            let offset = (cluster as usize) * 4;
+            u32::from_le_bytes(
+                sectors[FAT1_LBA].contents[offset..offset + 4]
+                    .try_into()
+                    .unwrap(),
+            ) & 0x0FFF_FFFF
+        }
+
+        fn set_fat_entry(&self, cluster: u32, value: u32) {
+            let mut sectors = self.sectors.borrow_mut();
+            let offset = (cluster as usize) * 4;
+            let bytes = value.to_le_bytes();
+            sectors[FAT1_LBA].contents[offset..offset + 4].copy_from_slice(&bytes);
+            sectors[FAT2_LBA].contents[offset..offset + 4].copy_from_slice(&bytes);
+        }
+
+        fn used_data_clusters(&self) -> u32 {
+            (2..=(FAT32_DATA + 1))
+                .filter(|cluster| self.fat_entry(*cluster) != 0)
+                .count() as u32
+        }
+    }
+
+    impl BlockDevice for Fat32RamDisk {
+        type Error = &'static str;
+
+        fn read(
+            &self,
+            blocks: &mut [Block],
+            start_block_idx: BlockIdx,
+            _reason: &str,
+        ) -> Result<(), Self::Error> {
+            let sectors = self.sectors.borrow();
+            for (i, block) in blocks.iter_mut().enumerate() {
+                let idx = start_block_idx.0 as usize + i;
+                *block = sectors.get(idx).cloned().ok_or("read past end")?;
+            }
+            Ok(())
+        }
+
+        fn write(&self, blocks: &[Block], start_block_idx: BlockIdx) -> Result<(), Self::Error> {
+            let mut sectors = self.sectors.borrow_mut();
+            for (i, block) in blocks.iter().enumerate() {
+                let idx = start_block_idx.0 as usize + i;
+                if idx >= sectors.len() {
+                    return Err("write past end");
+                }
+                sectors[idx] = block.clone();
+            }
+            Ok(())
+        }
+
+        fn num_blocks(&self) -> Result<BlockCount, Self::Error> {
+            Ok(BlockCount(self.sectors.borrow().len() as u32))
+        }
+    }
+
+    type FatMgr = VolumeManager<Fat32RamDisk, Clock, 4, 4, 1>;
+
+    fn open_fat32(disk: Fat32RamDisk) -> (FatMgr, RawVolume, RawDirectory) {
+        let mut mgr = VolumeManager::new(disk, Clock);
+        let volume = mgr.open_raw_volume(VolumeIdx(0)).expect("volume");
+        let dir = mgr.open_root_dir(volume).expect("root");
+        (mgr, volume, dir)
+    }
+
+    fn fat_hints(mgr: &FatMgr) -> (Option<u32>, Option<ClusterId>) {
+        match &mgr.open_volumes[0].volume_type {
+            VolumeType::Fat(fat) => (fat.free_clusters_count, fat.next_free_cluster),
+        }
+    }
+
+    fn write_named(mgr: &mut FatMgr, dir: RawDirectory, name: &str, data: &[u8]) -> ClusterId {
+        let file = mgr
+            .open_file_in_dir(dir, name, Mode::ReadWriteCreateOrTruncate)
+            .expect("create");
+        if !data.is_empty() {
+            mgr.write(file, data).expect("write");
+        }
+        mgr.close_file(file).expect("close");
+        mgr.find_directory_entry(dir, name).expect("entry").cluster
+    }
+
+    #[test]
+    fn delete_single_cluster_file_frees_cluster_and_hints() {
+        let disk = Fat32RamDisk::format();
+        let (mut mgr, _volume, dir) = open_fat32(disk.clone());
+        let (free_before, _) = fat_hints(&mgr);
+        let cluster = write_named(&mut mgr, dir, "ONE.TXT", b"hello");
+        assert!(cluster.0 >= RESERVED_ENTRIES);
+        assert_ne!(disk.fat_entry(cluster.0), 0);
+        let (free_after_write, next_after_write) = fat_hints(&mgr);
+        assert_eq!(free_after_write, free_before.map(|n| n - 1));
+
+        mgr.delete_file_in_dir(dir, "ONE.TXT").expect("delete");
+        assert_eq!(disk.fat_entry(cluster.0), 0);
+        assert_eq!(disk.fat_entry(0), 0x0FFF_FFF8);
+        assert_eq!(disk.fat_entry(1), 0x0FFF_FFFF);
+        let (free_after_delete, next_after_delete) = fat_hints(&mgr);
+        assert_eq!(free_after_delete, free_before);
+        assert_eq!(next_after_delete, Some(cluster));
+        assert!(next_after_write.unwrap().0 >= cluster.0);
+        assert!(mgr.find_directory_entry(dir, "ONE.TXT").is_err());
+    }
+
+    #[test]
+    fn delete_multi_cluster_file_frees_chain_and_reuses_space() {
+        let disk = Fat32RamDisk::format();
+        let (mut mgr, _volume, dir) = open_fat32(disk.clone());
+        let payload = [0x5Au8; 512 * 3];
+        let start = write_named(&mut mgr, dir, "BIG.TXT", &payload);
+        let mut chain = std::vec![start.0];
+        let mut current = start.0;
+        loop {
+            let next = disk.fat_entry(current);
+            if next >= 0x0FFF_FFF8 {
+                break;
+            }
+            chain.push(next);
+            current = next;
+            assert!(chain.len() < 8, "chain walk ran away");
+        }
+        assert!(
+            chain.len() >= 3,
+            "expected a multi-cluster file, got {chain:?}"
+        );
+        let used_with_file = disk.used_data_clusters();
+
+        mgr.delete_file_in_dir(dir, "BIG.TXT").expect("delete");
+        for cluster in &chain {
+            assert_eq!(
+                disk.fat_entry(*cluster),
+                0,
+                "cluster {cluster} still allocated"
+            );
+        }
+        assert_eq!(
+            disk.used_data_clusters(),
+            used_with_file - chain.len() as u32
+        );
+
+        // Repeat create/write/delete more times than the volume has clusters.
+        // A leak would exhaust the card well before this loop finishes.
+        for i in 0..40 {
+            let name = "CYCLE.TXT";
+            let cluster = write_named(&mut mgr, dir, name, &payload);
+            assert!(cluster.0 >= RESERVED_ENTRIES, "cycle {i} allocated nothing");
+            mgr.delete_file_in_dir(dir, name)
+                .unwrap_or_else(|_| panic!("cycle {i} delete"));
+            assert_eq!(disk.fat_entry(cluster.0), 0, "cycle {i} leaked cluster");
+        }
+        let reused = write_named(&mut mgr, dir, "AGAIN.TXT", &payload);
+        assert_eq!(reused, start, "freed clusters were not reused");
+    }
+
+    #[test]
+    fn delete_zero_length_file_leaves_reserved_fat_entries() {
+        let disk = Fat32RamDisk::format();
+        let (mut mgr, _volume, dir) = open_fat32(disk.clone());
+        let cluster = write_named(&mut mgr, dir, "EMPTY.TXT", b"");
+        assert!(cluster.0 < RESERVED_ENTRIES);
+        let reserved0 = disk.fat_entry(0);
+        let reserved1 = disk.fat_entry(1);
+        let used_before = disk.used_data_clusters();
+        let (free_before, next_before) = fat_hints(&mgr);
+
+        mgr.delete_file_in_dir(dir, "EMPTY.TXT").expect("delete");
+        assert_eq!(disk.fat_entry(0), reserved0);
+        assert_eq!(disk.fat_entry(1), reserved1);
+        assert_eq!(disk.used_data_clusters(), used_before);
+        assert_eq!(fat_hints(&mgr), (free_before, next_before));
+        assert!(mgr.find_directory_entry(dir, "EMPTY.TXT").is_err());
+    }
+
+    #[test]
+    fn delete_cyclic_cluster_chain_returns_bad_cluster() {
+        let disk = Fat32RamDisk::format();
+        let (mut mgr, _volume, dir) = open_fat32(disk.clone());
+        let start = write_named(&mut mgr, dir, "LOOP.TXT", &[0x11u8; 512 * 2]);
+        let second = disk.fat_entry(start.0);
+        assert!((RESERVED_ENTRIES..0x0FFF_FFF8).contains(&second));
+
+        disk.set_fat_entry(start.0, start.0);
+        let err = mgr
+            .delete_file_in_dir(dir, "LOOP.TXT")
+            .expect_err("self-loop");
+        assert!(matches!(err, crate::Error::BadCluster));
+
+        let disk = Fat32RamDisk::format();
+        let (mut mgr, _volume, dir) = open_fat32(disk.clone());
+        let start = write_named(&mut mgr, dir, "CYCLE.TXT", &[0x22u8; 512 * 2]);
+        let second = disk.fat_entry(start.0);
+        assert!((RESERVED_ENTRIES..0x0FFF_FFF8).contains(&second));
+        disk.set_fat_entry(second, start.0);
+        let err = mgr.delete_file_in_dir(dir, "CYCLE.TXT").expect_err("cycle");
+        assert!(matches!(err, crate::Error::BadCluster));
+    }
+
+    #[test]
+    fn delete_refuses_directory_and_open_file_without_freeing() {
+        let disk = Fat32RamDisk::format();
+        let (mut mgr, _volume, dir) = open_fat32(disk.clone());
+
+        mgr.make_dir_in_dir(dir, "SUBDIR").expect("mkdir");
+        let dir_cluster = mgr
+            .find_directory_entry(dir, "SUBDIR")
+            .expect("subdir")
+            .cluster;
+        let dir_fat = disk.fat_entry(dir_cluster.0);
+        let used_with_dir = disk.used_data_clusters();
+        let err = mgr
+            .delete_file_in_dir(dir, "SUBDIR")
+            .expect_err("directory");
+        assert!(matches!(err, crate::Error::DeleteDirAsFile));
+        assert_eq!(disk.fat_entry(dir_cluster.0), dir_fat);
+        assert_eq!(disk.used_data_clusters(), used_with_dir);
+        assert!(mgr.find_directory_entry(dir, "SUBDIR").is_ok());
+
+        let cluster = write_named(&mut mgr, dir, "OPEN.TXT", b"held");
+        let file = mgr
+            .open_file_in_dir(dir, "OPEN.TXT", Mode::ReadOnly)
+            .expect("open");
+        let fat_before = disk.fat_entry(cluster.0);
+        let used_before = disk.used_data_clusters();
+        let err = mgr
+            .delete_file_in_dir(dir, "OPEN.TXT")
+            .expect_err("open file");
+        assert!(matches!(err, crate::Error::FileAlreadyOpen));
+        assert_eq!(disk.fat_entry(cluster.0), fat_before);
+        assert_eq!(disk.used_data_clusters(), used_before);
+        mgr.close_file(file).expect("close");
+        assert!(mgr.find_directory_entry(dir, "OPEN.TXT").is_ok());
     }
 }
 
