@@ -2,7 +2,7 @@
 
 A purpose-built, bare-metal kernel written in Rust (no Linux, `no_std`) for the Raspberry Pi 4 (BCM2711, AArch64) that implements a complete DNS server appliance.
 
-**Version**: `0.5.<n>`, defined once in `version/src/lib.rs` (this tree is `0.5.38`). Major stays 0 and minor stays 5. The patch starts at 0 and increases by one for each later pull request. Bump the `release!()` literal when opening a pull request. The boot banner, the telnet log, `/status`, and the firmware page print the same string.
+**Version**: `0.5.<n>`, defined once in `version/src/lib.rs` (this tree is `0.5.39`). Major stays 0 and minor stays 5. The patch starts at 0 and increases by one for each later pull request. Bump the `release!()` literal when opening a pull request. The boot banner, the telnet log, `/status`, and the firmware page print the same string.
 
 **Current Status**: QEMU virt image serves local DNS, forwards other names, answers HTTP, can take a DHCP lease, and stores records on a FAT32 virtio-blk disk. The DNS resolver runs at EL0. The kernel is linked in the upper half. Board code lives in `kernel/src/board/{virt,pi4,pi5}` and is selected with a Cargo feature (`board-virt` is the default). A separate Pi 4 image is linked at `0xFFFF000000080000` and the firmware still loads that raw file at physical `0x80000`. That image boots and runs on Raspberry Pi 4B hardware. QEMU 9.0 or newer can also boot it on `-M raspi4b` (UART, MMU, four cores, SD). That machine has no GENET. A Pi 5 image is linked at `0xFFFF000000200000` and named `kernel_2712.img`. QEMU has no Pi 5 machine, and that image has not been run on hardware. Its RP1 Ethernet is not driven.
 
@@ -144,7 +144,7 @@ The user program puts the number in `x8`, arguments in `x0`–`x5`, and reads th
 | 73 | `board(ptr, cap)` | revision, model, and source |
 | 74 | `csrf(ptr, cap)` | `16`. the per-boot token |
 | 75 | `net_arm` | `1` after it writes `NET.PND` for a confirmed static-address change that needs a reboot. `0` otherwise |
-| 76 | `clock(buf, cap)` | `100`. synced, stratum, offset, UTC, last sync, server |
+| 76 | `clock(buf, cap)` | `116`. synced, stratum, offset, UTC, last sync, server |
 | 77 | `clock_prefix(buf, cap)` | length. Empty until time is synced |
 | 78 | `heap(buf, cap)` | `24`. used, peak, and size, each a little-endian `u64` |
 | 79 | `tcp_connect(ip, port)` | fd. The handshake waits in the socket job |

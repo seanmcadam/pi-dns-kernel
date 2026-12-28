@@ -382,21 +382,26 @@ fn take_dns(client: &mut Client, index: u8, resolver: u8, id: u16) -> bool {
     {
         return false;
     }
-    let mut buf = [0u8; 512];
-    let Some((n, from_ip, from_port)) = recv(client.client, &mut buf) else {
-        return false;
-    };
     let queried = client.resolvers[resolver as usize];
-    if !ntp::dns_from_resolver(from_ip, from_port, queried) {
-        return false;
-    }
     let host_n = (client.targets[index as usize].host_len as usize).min(64);
     let mut host = [0u8; 64];
     host[..host_n].copy_from_slice(&client.targets[index as usize].host[..host_n]);
-    ntp::read_a(&buf[..n], id, &host[..host_n]).is_some_and(|ip| {
-        client.targets[index as usize].ip = ip;
-        true
-    })
+    let fd = client.client;
+    ntp::drain_datagrams(
+        || {
+            let mut buf = [0u8; 512];
+            recv(fd, &mut buf).map(|(n, ip, port)| (buf, n, ip, port))
+        },
+        |packet, from_ip, from_port| {
+            if !ntp::dns_from_resolver(from_ip, from_port, queried) {
+                return false;
+            }
+            ntp::read_a(packet, id, &host[..host_n]).is_some_and(|ip| {
+                client.targets[index as usize].ip = ip;
+                true
+            })
+        },
+    )
 }
 
 fn take_ntp(
@@ -410,51 +415,64 @@ fn take_ntp(
     if client.client < 0 {
         return false;
     }
-    let mut buf = [0u8; 512];
-    let Some((n, _, _)) = recv(client.client, &mut buf) else {
-        return false;
-    };
-    let t4 = client_clock(view, now);
-    match ntp::evaluate(
-        &buf[..n],
-        &stamp,
-        t1,
-        t4,
-        view.synced,
-        current_unix(view, now),
-    ) {
-        Ok(fix) => {
-            let target = &client.targets[index as usize];
-            let name_n = (target.host_len as usize).min(ntp::NAME_CAP);
-            let mut name = [0u8; ntp::NAME_CAP];
-            name[..name_n].copy_from_slice(&target.host[..name_n]);
-            let reported = if view.synced { fix.offset_ms } else { 0 };
-            let sample = ntp::Sample {
-                unix_ms: fix.unix_ms,
-                offset_ms: reported,
-                stratum: fix.stratum,
-                name,
-                name_len: name_n as u8,
-            };
-            if !apply_sample(&sample) {
-                log_post(b"ntp reject clock");
+    let target_ip = client.targets[index as usize].ip;
+    let target_port = client.targets[index as usize].port;
+    let fd = client.client;
+    let mut rejected_clock = false;
+    let matched = ntp::drain_datagrams(
+        || {
+            let mut buf = [0u8; 512];
+            recv(fd, &mut buf).map(|(n, ip, port)| (buf, n, ip, port))
+        },
+        |packet, from_ip, from_port| {
+            if !ntp::ntp_from_server(from_ip, from_port, target_ip, target_port) {
                 return false;
             }
-            client.next_ms = now.saturating_add(client.interval_ms);
-            client.step = Step::Idle;
-            client.failed = false;
-            client.index = index;
-            post_synced(&name[..name_n], reported, fix.delay_ms, fix.stratum);
-            true
-        }
-        Err(reason) => {
-            let mut buf = [0u8; 40];
-            let mut n = push_bytes(&mut buf, 0, b"ntp reject ");
-            n = push_bytes(&mut buf, n, reason.as_bytes());
-            log_post(&buf[..n]);
-            false
-        }
-    }
+            let t4 = client_clock(view, now);
+            match ntp::evaluate(
+                packet,
+                &stamp,
+                t1,
+                t4,
+                view.synced,
+                current_unix(view, now),
+            ) {
+                Ok(fix) => {
+                    let target = &client.targets[index as usize];
+                    let name_n = (target.host_len as usize).min(ntp::NAME_CAP);
+                    let mut name = [0u8; ntp::NAME_CAP];
+                    name[..name_n].copy_from_slice(&target.host[..name_n]);
+                    let reported = if view.synced { fix.offset_ms } else { 0 };
+                    let sample = ntp::Sample {
+                        unix_ms: fix.unix_ms,
+                        offset_ms: reported,
+                        stratum: fix.stratum,
+                        name,
+                        name_len: name_n as u8,
+                    };
+                    if !apply_sample(&sample) {
+                        log_post(b"ntp reject clock");
+                        rejected_clock = true;
+                        return true;
+                    }
+                    client.next_ms = now.saturating_add(client.interval_ms);
+                    client.step = Step::Idle;
+                    client.failed = false;
+                    client.index = index;
+                    post_synced(&name[..name_n], reported, fix.delay_ms, fix.stratum);
+                    true
+                }
+                Err(reason) => {
+                    let mut buf = [0u8; 40];
+                    let mut n = push_bytes(&mut buf, 0, b"ntp reject ");
+                    n = push_bytes(&mut buf, n, reason.as_bytes());
+                    log_post(&buf[..n]);
+                    false
+                }
+            }
+        },
+    );
+    matched && !rejected_clock
 }
 
 fn apply_sample(sample: &ntp::Sample) -> bool {
