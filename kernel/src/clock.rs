@@ -9,7 +9,7 @@ use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
 
 use ntp::Civil;
 
-pub const STATUS_LEN: usize = 100;
+pub const STATUS_LEN: usize = 52 + ntp::NAME_CAP;
 
 static SYNCED: AtomicBool = AtomicBool::new(false);
 static PAIR: crate::clock_seq::ClockSeq = crate::clock_seq::ClockSeq::new();
@@ -17,7 +17,7 @@ static OFFSET_MS: AtomicI64 = AtomicI64::new(0);
 static LAST_UNIX: AtomicI64 = AtomicI64::new(0);
 static STRATUM: AtomicU8 = AtomicU8::new(0);
 static SERVER_LEN: AtomicU8 = AtomicU8::new(0);
-static SERVER: spin::Mutex<[u8; 48]> = spin::Mutex::new([0; 48]);
+static SERVER: spin::Mutex<[u8; ntp::NAME_CAP]> = spin::Mutex::new([0; ntp::NAME_CAP]);
 
 pub fn synced() -> bool {
     SYNCED.load(Ordering::Acquire)
@@ -102,7 +102,7 @@ pub fn status(out: &mut [u8]) -> usize {
     }
     let name = SERVER.lock();
     let n = SERVER_LEN.load(Ordering::Relaxed) as usize;
-    let n = n.min(48);
+    let n = n.min(ntp::NAME_CAP);
     out[52..52 + n].copy_from_slice(&name[..n]);
     STATUS_LEN
 }

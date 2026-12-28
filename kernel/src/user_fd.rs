@@ -148,7 +148,7 @@ const BOOT: u64 = 72;
 const BOARD: u64 = 73;
 const CSRF: u64 = 74;
 const NET_ARM: u64 = 75;
-/// 76 clock(buf, cap) -> 100. synced, stratum, offset_ms, utc, last sync, server.
+/// 76 clock(buf, cap) -> 116. synced, stratum, offset_ms, utc, last sync, server.
 /// 77 clock_prefix(buf, cap) -> n. Empty until time is synced.
 /// 78 heap(buf, cap) -> 24. used, peak, size, each a little-endian u64.
 const CLOCK: u64 = 76;

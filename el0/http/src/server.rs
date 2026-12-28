@@ -2362,9 +2362,9 @@ fn heap_fields() -> String {
 }
 
 fn time_fields() -> String {
-    let mut buf = [0u8; 100];
+    let mut buf = [0u8; 116];
     let n = sys(CLOCK, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0, 0, 0);
-    if n != 100 {
+    if n != 116 {
         return String::from(
             r#""time_synced":0,"utc":"","last_sync":"","ntp_server":"","offset_ms":0,"stratum":0"#,
         );
@@ -2374,7 +2374,7 @@ fn time_fields() -> String {
     let offset = i64::from_le_bytes(buf[4..12].try_into().unwrap_or([0; 8]));
     let utc = text_field(&buf[12..32]);
     let last = text_field(&buf[32..52]);
-    let server = text_field(&buf[52..100]);
+    let server = text_field(&buf[52..116]);
     format!(
         r#""time_synced":{},"utc":"{}","last_sync":"{}","ntp_server":"{}","offset_ms":{},"stratum":{}"#,
         synced, utc, last, server, offset, stratum

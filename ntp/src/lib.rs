@@ -97,7 +97,12 @@ fn write_clock_ms(out: &mut [u8; 8], clock_ms: i64) {
     }
     let sec = (clock_ms / 1000) as u64;
     let frac_ms = (clock_ms % 1000) as u64;
-    let frac = (frac_ms << 32) / 1000;
+    let mut frac = (frac_ms << 32) / 1000;
+    // Era 1 starts at 2^32 seconds. Truncating that stamp to 32 bits
+    // writes zeros, and `read_ntp_ms` treats an all-zero stamp as unset.
+    if (sec as u32) == 0 && (frac as u32) == 0 {
+        frac = 1;
+    }
     out[0..4].copy_from_slice(&(sec as u32).to_be_bytes());
     out[4..8].copy_from_slice(&(frac as u32).to_be_bytes());
 }
@@ -326,6 +331,39 @@ pub fn write_a_query(out: &mut [u8], id: u16, name: &[u8]) -> Option<usize> {
 /// True when a UDP datagram came from the resolver that was queried on port 53.
 pub fn dns_from_resolver(from_ip: [u8; 4], from_port: u16, resolver: [u8; 4]) -> bool {
     from_ip == resolver && from_port == 53
+}
+
+/// True when a UDP datagram came from the NTP server that was queried.
+pub fn ntp_from_server(
+    from_ip: [u8; 4],
+    from_port: u16,
+    server_ip: [u8; 4],
+    server_port: u16,
+) -> bool {
+    from_ip == server_ip && from_port == server_port
+}
+
+/// Datagrams one client poll may discard while looking for a match.
+pub const CLIENT_DRAIN: usize = 16;
+
+/// Take datagrams until `accept` keeps one, the socket is empty, or
+/// [`CLIENT_DRAIN`] packets have been consumed.
+pub fn drain_datagrams(
+    mut next: impl FnMut() -> Option<([u8; 512], usize, [u8; 4], u16)>,
+    mut accept: impl FnMut(&[u8], [u8; 4], u16) -> bool,
+) -> bool {
+    let mut seen = 0usize;
+    while seen < CLIENT_DRAIN {
+        let Some((buf, n, ip, port)) = next() else {
+            return false;
+        };
+        seen += 1;
+        let n = n.min(buf.len());
+        if accept(&buf[..n], ip, port) {
+            return true;
+        }
+    }
+    false
 }
 
 /// A record for `qname`, following CNAME answers whose owner matches the
@@ -594,7 +632,6 @@ fn copy_name(packet: &[u8], start: usize, out: &mut [u8]) -> Option<(usize, usiz
         if !jumped {
             end = i;
         }
-        hops += 1;
     }
 }
 
@@ -667,7 +704,7 @@ pub const HOST_CAP: usize = 64;
 pub const DHCP_SLOTS: usize = 4;
 pub const RESOLVER_SLOTS: usize = 4;
 /// Bytes of the server name stored on the clock.
-pub const NAME_CAP: usize = 48;
+pub const NAME_CAP: usize = 64;
 
 pub const VIEW_TOKEN: usize = 0;
 pub const VIEW_INTERVAL: usize = 8;
@@ -693,7 +730,7 @@ pub const SAMPLE_NAME: usize = 18;
 pub const SAMPLE_LEN: usize = SAMPLE_NAME + NAME_CAP;
 
 const _: () = assert!(VIEW_LEN == 360);
-const _: () = assert!(SAMPLE_LEN == 66);
+const _: () = assert!(SAMPLE_LEN == 82);
 const _: () = assert!(HOST_STRIDE == HOST_CAP + 8);
 
 #[derive(Clone, Copy)]
@@ -1423,7 +1460,112 @@ mod tests {
         assert_eq!(back.offset_ms, 0);
         assert_eq!(back.stratum, 2);
         assert_eq!(&back.name[..back.name_len as usize], b"10.0.2.2");
-        raw[SAMPLE_NAME_LEN] = 49;
+        raw[SAMPLE_NAME_LEN] = 65;
         assert!(read_sample(&raw).is_none());
+    }
+
+    #[test]
+    fn sample_keeps_a_sixty_four_byte_server_name() {
+        assert_eq!(NAME_CAP, 64);
+        assert_eq!(SAMPLE_LEN, 82);
+        let name = [b'n'; NAME_CAP];
+        let first = sample(UNIX_MIN * 1000, 0, 2, &name);
+        assert!(accept_sample(false, 0, &first));
+        let mut raw = [0u8; SAMPLE_LEN];
+        assert!(write_sample(&mut raw, &first));
+        let back = read_sample(&raw).unwrap();
+        assert_eq!(back.name_len as usize, NAME_CAP);
+        assert_eq!(&back.name[..NAME_CAP], &name);
+    }
+
+    #[test]
+    fn write_clock_ms_round_trips_the_exact_era_one_wrap() {
+        let before = ((1i64 << 32) - 1) * 1000;
+        let wrap = (1i64 << 32) * 1000;
+        let mut stamp = [0u8; 8];
+        write_clock_ms(&mut stamp, before);
+        assert_eq!(read_ntp_ms(&stamp), Some(before));
+        write_clock_ms(&mut stamp, wrap);
+        assert_ne!(stamp, [0; 8]);
+        assert_eq!(read_ntp_ms(&stamp), Some(wrap));
+        write_clock_ms(&mut stamp, 0);
+        assert_eq!(stamp, [0; 8]);
+        assert!(read_ntp_ms(&stamp).is_none());
+    }
+
+    #[test]
+    fn copy_name_accepts_more_than_sixteen_ordinary_labels() {
+        let mut name = [0u8; 64];
+        let mut n = 0usize;
+        let mut labels = 0usize;
+        while labels < 17 {
+            if n > 0 {
+                name[n] = b'.';
+                n += 1;
+            }
+            name[n] = b'a';
+            n += 1;
+            labels += 1;
+        }
+        let qname = &name[..n];
+        let mut query = [0u8; 96];
+        let qn = write_a_query(&mut query, 7, qname).unwrap();
+        let mut response = [0u8; 160];
+        response[..qn].copy_from_slice(&query[..qn]);
+        response[2] = 0x81;
+        response[3] = 0x80;
+        response[7] = 1;
+        let end = put_a_owner(&mut response, qn, qname, [1, 2, 3, 4]);
+        assert_eq!(read_a(&response[..end], 7, qname), Some([1, 2, 3, 4]));
+    }
+
+    #[test]
+    fn ntp_source_must_match_the_queried_server() {
+        assert!(ntp_from_server([10, 0, 2, 2], 123, [10, 0, 2, 2], 123));
+        assert!(!ntp_from_server([10, 0, 2, 3], 123, [10, 0, 2, 2], 123));
+        assert!(!ntp_from_server([10, 0, 2, 2], 124, [10, 0, 2, 2], 123));
+        assert!(!ntp_from_server([10, 0, 2, 2], 0, [10, 0, 2, 2], 123));
+    }
+
+    #[test]
+    fn drain_skips_unmatched_datagrams_and_stops_at_the_bound() {
+        let mut queue = [
+            ([0u8; 512], 1usize, [1, 1, 1, 1], 53u16),
+            ([0u8; 512], 1, [8, 8, 8, 8], 5353),
+            ([0u8; 512], 1, [8, 8, 8, 8], 53),
+        ];
+        queue[2].0[0] = 0xaa;
+        let mut i = 0usize;
+        let mut kept = None;
+        assert!(drain_datagrams(
+            || {
+                if i >= queue.len() {
+                    return None;
+                }
+                let item = queue[i];
+                i += 1;
+                Some(item)
+            },
+            |packet, ip, port| {
+                if dns_from_resolver(ip, port, [8, 8, 8, 8]) && packet[0] == 0xaa {
+                    kept = Some(packet[0]);
+                    true
+                } else {
+                    false
+                }
+            },
+        ));
+        assert_eq!(kept, Some(0xaa));
+        assert_eq!(i, 3);
+
+        let mut seen = 0usize;
+        assert!(!drain_datagrams(
+            || {
+                seen += 1;
+                Some(([0u8; 512], 1, [9, 9, 9, 9], 9))
+            },
+            |_, ip, port| ntp_from_server(ip, port, [10, 0, 2, 2], 123),
+        ));
+        assert_eq!(seen, CLIENT_DRAIN);
     }
 }
