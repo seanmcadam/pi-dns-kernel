@@ -109,12 +109,10 @@ pub fn parse(bytes: &[u8]) -> Report {
     let header_ok = bytes[..8] == HEADER;
     let block0_csum_ok = block_sums_to_zero(&bytes[..128]);
     let extensions = bytes[126];
-    let block1_csum_ok = if extensions == 0 {
-        None
-    } else if bytes.len() >= 256 {
+    let block1_csum_ok = if extensions != 0 && bytes.len() >= 256 {
         Some(block_sums_to_zero(&bytes[128..256]))
     } else {
-        Some(false)
+        None
     };
     let timing = if header_ok {
         detailed(&bytes[54..72])
@@ -296,26 +294,14 @@ pub fn preferred(block: &[u8]) -> Option<Timing> {
     if block[..8] != HEADER {
         return None;
     }
-    let mut sum = 0u16;
-    let mut i = 0;
-    while i < 128 {
-        sum = sum.wrapping_add(block[i] as u16);
-        i += 1;
-    }
-    if sum & 0xFF != 0 {
+    if !block_sums_to_zero(&block[..128]) {
         return None;
     }
-    let d = &block[54..72];
-    // A zero pixel clock marks a display descriptor, not a video mode.
-    if d[0] == 0 && d[1] == 0 {
-        return None;
-    }
-    let width = (((d[4] as u16) & 0xF0) << 4) | d[2] as u16;
-    let height = (((d[7] as u16) & 0xF0) << 4) | d[5] as u16;
-    if width == 0 || height == 0 {
-        return None;
-    }
-    Some(Timing { width, height })
+    let timing = detailed(&block[54..72])?;
+    Some(Timing {
+        width: timing.h_active,
+        height: timing.v_active,
+    })
 }
 
 #[cfg(test)]
@@ -441,6 +427,49 @@ mod tests {
         assert_eq!(timing.refresh_hz(), 60);
         assert_eq!(timing.h_total(), 2200);
         assert_eq!(timing.v_total(), 1125);
+    }
+
+    #[test]
+    fn missing_extension_block_is_not_a_failed_checksum() {
+        let mut block = sample(0x80, 0x20, 0xE0, 0x10);
+        block[126] = 1;
+        let mut sum = 0u16;
+        for byte in &block[..127] {
+            sum = sum.wrapping_add(u16::from(*byte));
+        }
+        block[127] = (0u16.wrapping_sub(sum) & 0xFF) as u8;
+        let report = parse(&block);
+        assert_eq!(report.block1_csum_ok, None);
+        assert_eq!(report.csum_tag(), "ok");
+        assert!(report.timing.is_some());
+    }
+
+    #[test]
+    fn preferred_rejects_invalid_blanking_checksum_and_header() {
+        let mut blanking = sample(0x80, 0x20, 0xE0, 0x10);
+        // Front porch larger than the blanking interval.
+        blanking[57] = 0x01;
+        blanking[62] = 0x10;
+        let mut sum = 0u16;
+        for byte in &blanking[..127] {
+            sum = sum.wrapping_add(u16::from(*byte));
+        }
+        blanking[127] = (0u16.wrapping_sub(sum) & 0xFF) as u8;
+        assert!(parse(&blanking).timing.is_none());
+        assert_eq!(preferred(&blanking), None);
+
+        let mut bad_csum = sample(0x80, 0x20, 0xE0, 0x10);
+        bad_csum[127] ^= 0xFF;
+        assert_eq!(preferred(&bad_csum), None);
+
+        let mut bad_header = sample(0x80, 0x20, 0xE0, 0x10);
+        bad_header[1] = 0;
+        let mut sum = 0u16;
+        for byte in &bad_header[..127] {
+            sum = sum.wrapping_add(u16::from(*byte));
+        }
+        bad_header[127] = (0u16.wrapping_sub(sum) & 0xFF) as u8;
+        assert_eq!(preferred(&bad_header), None);
     }
 
     #[test]
