@@ -1108,29 +1108,35 @@ impl<'a> Parser<'a> {
 
     fn string(&mut self) -> Result<String, Error> {
         self.bump(b'"')?;
-        let mut out = String::new();
+        let mut out = Vec::new();
         while let Some(byte) = self.peek() {
             self.index += 1;
             match byte {
-                b'"' => return Ok(out),
+                b'"' => {
+                    return String::from_utf8(out).map_err(|_| Error::new("$", "malformed json"));
+                }
                 b'\\' => {
                     let Some(esc) = self.peek() else {
                         return Err(Error::new("$", "malformed json"));
                     };
                     self.index += 1;
                     match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => out.push(self.unicode()?),
+                        b'"' => out.push(b'"'),
+                        b'\\' => out.push(b'\\'),
+                        b'/' => out.push(b'/'),
+                        b'n' => out.push(b'\n'),
+                        b'r' => out.push(b'\r'),
+                        b't' => out.push(b'\t'),
+                        b'u' => {
+                            let ch = self.unicode()?;
+                            let mut buf = [0u8; 4];
+                            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                        }
                         _ => return Err(Error::new("$", "malformed json")),
                     }
                 }
                 b if b < 0x20 => return Err(Error::new("$", "malformed json")),
-                b => out.push(b as char),
+                b => out.push(b),
             }
         }
         Err(Error::new("$", "malformed json"))
@@ -2202,7 +2208,7 @@ pub fn decode_form_value(raw: &str) -> Result<String, Error> {
 /// form uses [`BLOCK_DOC_MAX`] because that document does not fit in 4096.
 pub fn decode_form_value_max(raw: &str, max: usize) -> Result<String, Error> {
     let bytes = raw.as_bytes();
-    let mut out = String::new();
+    let mut out = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
         if out.len() >= max {
@@ -2211,23 +2217,23 @@ pub fn decode_form_value_max(raw: &str, max: usize) -> Result<String, Error> {
         }
         match bytes[i] {
             b'+' => {
-                out.push(' ');
+                out.push(b' ');
                 i += 1;
             }
             b'%' if i + 2 < bytes.len() => {
                 let hi = hex_byte(bytes[i + 1])?;
                 let lo = hex_byte(bytes[i + 2])?;
-                out.push((hi << 4 | lo) as char);
+                out.push(hi << 4 | lo);
                 i += 3;
             }
             b'%' => return Err(Error::new("$", "malformed form")),
             byte => {
-                out.push(byte as char);
+                out.push(byte);
                 i += 1;
             }
         }
     }
-    Ok(out)
+    String::from_utf8(out).map_err(|_| Error::new("$", "malformed form"))
 }
 
 pub fn csrf_matches(expected: &str, body: &str) -> bool {
@@ -2495,6 +2501,61 @@ mod tests {
         assert!(reboot_confirmed(body));
         assert!(!reboot_confirmed("reboot=0"));
         assert_eq!(posted_json(body).unwrap(), "{}");
+    }
+
+    #[test]
+    fn json_strings_keep_raw_utf8() {
+        let eacute = parse("\"é\"").unwrap();
+        assert_eq!(eacute.as_str(), Some("é"));
+        assert_eq!(eacute.as_str().unwrap().as_bytes(), "é".as_bytes());
+        let cafe = parse(r#"{"note":"café"}"#).unwrap();
+        assert_eq!(cafe.get("note").and_then(Value::as_str), Some("café"));
+        let escaped = parse(r#""\u00e9""#).unwrap();
+        assert_eq!(escaped.as_str(), Some("é"));
+        let formatted = format_document(&cafe).unwrap();
+        assert_eq!(
+            parse(&formatted)
+                .unwrap()
+                .get("note")
+                .and_then(Value::as_str),
+            Some("café")
+        );
+    }
+
+    #[test]
+    fn json_strings_reject_invalid_utf8() {
+        let mut lone = Parser {
+            bytes: b"\"\xff\"",
+            index: 0,
+        };
+        let err = lone.string().unwrap_err();
+        assert!(err.message.contains("malformed"));
+        let mut truncated = Parser {
+            bytes: b"\"\xc3\"",
+            index: 0,
+        };
+        assert!(truncated.string().is_err());
+        let mut overlong = Parser {
+            bytes: b"\"\xc0\xaf\"",
+            index: 0,
+        };
+        assert!(overlong.string().is_err());
+    }
+
+    #[test]
+    fn form_values_keep_utf8_and_reject_invalid_bytes() {
+        assert_eq!(decode_form_value("%C3%A9").unwrap(), "é");
+        assert_eq!(decode_form_value("é").unwrap(), "é");
+        assert_eq!(decode_form_value("caf%C3%A9").unwrap(), "café");
+        assert_eq!(decode_form_value("café").unwrap(), "café");
+        assert!(decode_form_value("%FF").is_err());
+        assert!(decode_form_value("%C3").is_err());
+        assert!(decode_form_value("%C3%28").is_err());
+        assert!(decode_form_value_max("%C3%A9", 1)
+            .unwrap_err()
+            .message
+            .contains("exceeds 1"));
+        assert_eq!(decode_form_value_max("%C3%A9", 2).unwrap(), "é");
     }
 
     #[test]

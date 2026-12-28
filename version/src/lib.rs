@@ -10,7 +10,7 @@
 
 macro_rules! release {
     () => {
-        "0.5.42"
+        "0.5.43"
     };
 }
 
@@ -46,11 +46,11 @@ mod tests {
 
     #[test]
     fn release_names_the_pull_request() {
-        assert_eq!(VERSION, "0.5.42");
-        assert_eq!(VERSION_LINE, "version 0.5.42");
+        assert_eq!(VERSION, "0.5.43");
+        assert_eq!(VERSION_LINE, "version 0.5.43");
         assert!(VERSION.starts_with("0.5."));
         let patch: u32 = VERSION[4..].parse().expect("patch");
-        assert_eq!(patch, 42);
+        assert_eq!(patch, 43);
         assert!(BOOT_ID_STR.ends_with(VERSION));
         assert!(BOOT_ID.starts_with(BOOT_ID_STR.as_bytes()));
         assert_eq!(BOOT_ID[BOOT_ID_STR.len()], 0);
