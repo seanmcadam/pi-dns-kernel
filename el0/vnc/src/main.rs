@@ -18,12 +18,13 @@ mod fmt {
 }
 
 use syscall::{
-    sys, yield_now, DEBUG_STATUS, DISPLAY_IO, EXIT, LOG_RECENT, TCP_ACCEPT, TCP_LISTEN, TCP_RECV,
-    TCP_SEND, TIMER_FREQ, TIMER_TICKS,
+    sys, time_ms, yield_now, DEBUG_STATUS, DISPLAY_IO, EAGAIN, EXIT, LOG_RECENT, TCP_ACCEPT,
+    TCP_LISTEN, TCP_RECV, TCP_SEND, TIMER_FREQ, TIMER_TICKS,
 };
 
 const FB: u64 = 0x1_000A_0000;
 const NAME: &[u8] = b"console";
+const IO_IDLE_MS: u64 = 5_000;
 
 #[no_mangle]
 pub extern "C" fn rust_main() -> ! {
@@ -174,7 +175,7 @@ fn check_password(fd: u64, password: &[u8]) -> bool {
 fn send_frame(fd: u64) -> bool {
     let mut log_buf = [0u8; 1024];
     // `kernel/src/debug_page.rs` `DEBUG_PAGE_CAP`.
-    let mut debug_buf = [0u8; 5106];
+    let mut debug_buf = [0u8; 5303];
     let log_n = sys(LOG_RECENT, log_buf.as_mut_ptr() as u64, log_buf.len() as u64, 0, 0, 0, 0);
     let debug_n = sys(
         DEBUG_STATUS,
@@ -252,41 +253,57 @@ fn skip(fd: u64, mut len: usize) -> bool {
 
 fn recv_exact(fd: u64, buf: &mut [u8]) -> bool {
     let mut got = 0;
+    let mut last_progress = time_ms();
     while got < buf.len() {
         let n = sys(
             TCP_RECV,
             fd,
             buf[got..].as_mut_ptr() as u64,
             (buf.len() - got) as u64,
-            0,
+            1,
             0,
             0,
         );
         if n == 0 {
             return false;
         }
-        if n < 0 {
+        if n == EAGAIN {
+            if time_ms().saturating_sub(last_progress) >= IO_IDLE_MS {
+                return false;
+            }
             yield_now();
             continue;
         }
+        if n < 0 {
+            return false;
+        }
         got += n as usize;
+        last_progress = time_ms();
     }
     true
 }
 
 fn send_all(fd: u64, ptr: *const u8, len: usize) -> bool {
     let mut off = 0;
+    let mut last_progress = time_ms();
     while off < len {
         let chunk = if len - off > 1024 { 1024 } else { len - off };
-        let n = sys(TCP_SEND, fd, ptr as u64 + off as u64, chunk as u64, 0, 0, 0);
+        let n = sys(TCP_SEND, fd, ptr as u64 + off as u64, chunk as u64, 1, 0, 0);
         if n == 0 {
             return false;
         }
-        if n < 0 {
+        if n == EAGAIN {
+            if time_ms().saturating_sub(last_progress) >= IO_IDLE_MS {
+                return false;
+            }
             yield_now();
             continue;
         }
+        if n < 0 {
+            return false;
+        }
         off += n as usize;
+        last_progress = time_ms();
         if off % 8192 < n as usize {
             yield_now();
         }

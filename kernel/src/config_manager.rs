@@ -879,6 +879,20 @@ pub fn vnc_port() -> u16 {
         .unwrap_or(config::VNC_PORT_DEFAULT as u16)
 }
 
+/// Live `http.port`. Port 0 is not a listen port, so it falls back to 80.
+pub fn http_port() -> u16 {
+    let port = CURRENT
+        .lock()
+        .as_ref()
+        .map(|config| config.http.port)
+        .unwrap_or(80);
+    if port == 0 {
+        80
+    } else {
+        port
+    }
+}
+
 pub fn vnc_password() -> String {
     CURRENT
         .lock()
