@@ -1111,6 +1111,68 @@ impl FatVolume {
         Ok(())
     }
 
+    /// Free every cluster in the chain that starts at `start`.
+    ///
+    /// A start cluster below the reserved FAT entries (a zero-length file,
+    /// or clusters 0 and 1) is a no-op. The walk is bounded by
+    /// `cluster_count` so a cycle cannot hang. Both FAT copies are updated;
+    /// FSInfo stays in memory until the volume is closed, matching
+    /// allocation and truncate.
+    pub(crate) fn free_cluster_chain<D: BlockDevice>(
+        &mut self,
+        block_device: &D,
+        start: ClusterId,
+    ) -> Result<(), Error<D::Error>> {
+        if start.0 < RESERVED_ENTRIES {
+            return Ok(());
+        }
+        let end = self.cluster_count.saturating_add(RESERVED_ENTRIES);
+        if start.0 >= end {
+            return Err(Error::BadCluster);
+        }
+        let mut current = start;
+        let mut steps = 0u32;
+        loop {
+            steps = steps.saturating_add(1);
+            if steps > self.cluster_count {
+                return Err(Error::BadCluster);
+            }
+            if current.0 < RESERVED_ENTRIES || current.0 >= end {
+                return Err(Error::BadCluster);
+            }
+            // Read the next cluster before overwriting `current` in the FAT.
+            let mut block_cache = BlockCache::empty();
+            let next = match self.next_cluster(block_device, current, &mut block_cache) {
+                Ok(n) => Some(n),
+                Err(Error::EndOfFile) => None,
+                // A chain that walks back onto a cluster this call already
+                // freed shows up as a jump into free space on FAT32.
+                Err(Error::UnterminatedFatChain) => return Err(Error::BadCluster),
+                Err(e) => return Err(e),
+            };
+            if let Some(n) = next {
+                if n == current || n.0 < RESERVED_ENTRIES || n.0 >= end {
+                    return Err(Error::BadCluster);
+                }
+            }
+            self.update_fat(block_device, current, ClusterId::EMPTY)?;
+            if let Some(ref mut hint) = self.next_free_cluster {
+                if hint.0 > current.0 {
+                    *hint = current;
+                }
+            } else {
+                self.next_free_cluster = Some(current);
+            }
+            if let Some(ref mut count) = self.free_clusters_count {
+                *count = count.saturating_add(1).min(self.cluster_count);
+            }
+            match next {
+                Some(n) => current = n,
+                None => return Ok(()),
+            }
+        }
+    }
+
     /// Writes a Directory Entry to the disk
     pub(crate) fn write_entry_to_disk<D>(
         &self,
@@ -1374,6 +1436,113 @@ mod tests {
         assert_eq!(disk.fat_entry(LAST), 0x0FFF_FFFF);
         assert_eq!(disk.used_clusters(LAST), used_after_last);
         assert_eq!(volume.next_free_cluster, None);
+    }
+
+    fn chain_volume(free_count: u32, next_free: ClusterId) -> FatVolume {
+        FatVolume {
+            lba_start: BlockIdx(0),
+            num_blocks: BlockCount(16),
+            name: VolumeName::new(*b"TESTVOL    "),
+            blocks_per_cluster: 1,
+            first_data_block: BlockCount(2),
+            fat_start: BlockCount(0),
+            second_fat_start: None,
+            free_clusters_count: Some(free_count),
+            next_free_cluster: Some(next_free),
+            cluster_count: 8,
+            fat_specific_info: FatSpecificInfo::Fat32(Fat32Info {
+                first_root_dir_cluster: ClusterId(2),
+                info_location: BlockIdx(1),
+            }),
+        }
+    }
+
+    fn fat32_entries() -> std::vec::Vec<u32> {
+        let mut entries = std::vec![0x0FFF_FFFFu32; 128];
+        entries[0] = 0x0FFF_FFF8;
+        entries[1] = 0x0FFF_FFFF;
+        entries
+    }
+
+    #[test]
+    fn free_cluster_chain_releases_a_single_cluster() {
+        let mut entries = fat32_entries();
+        entries[3] = 0x0FFF_FFFF;
+        let disk = RamDisk::with_fat32(&entries);
+        let mut volume = chain_volume(7, ClusterId(4));
+
+        volume
+            .free_cluster_chain(&disk, ClusterId(3))
+            .expect("single cluster");
+        assert_eq!(disk.fat_entry(0), 0x0FFF_FFF8);
+        assert_eq!(disk.fat_entry(1), 0x0FFF_FFFF);
+        assert_eq!(disk.fat_entry(3), 0);
+        assert_eq!(volume.free_clusters_count, Some(8));
+        assert_eq!(volume.next_free_cluster, Some(ClusterId(3)));
+    }
+
+    #[test]
+    fn free_cluster_chain_releases_every_cluster_in_the_chain() {
+        let mut entries = fat32_entries();
+        entries[3] = 4;
+        entries[4] = 5;
+        entries[5] = 0x0FFF_FFFF;
+        let disk = RamDisk::with_fat32(&entries);
+        let mut volume = chain_volume(5, ClusterId(6));
+
+        volume
+            .free_cluster_chain(&disk, ClusterId(3))
+            .expect("three cluster chain");
+        assert_eq!(disk.fat_entry(3), 0);
+        assert_eq!(disk.fat_entry(4), 0);
+        assert_eq!(disk.fat_entry(5), 0);
+        assert_eq!(volume.free_clusters_count, Some(8));
+        assert_eq!(volume.next_free_cluster, Some(ClusterId(3)));
+    }
+
+    #[test]
+    fn free_cluster_chain_skips_reserved_start_clusters() {
+        let entries = fat32_entries();
+        let disk = RamDisk::with_fat32(&entries);
+        let mut volume = chain_volume(8, ClusterId(2));
+
+        volume
+            .free_cluster_chain(&disk, ClusterId(0))
+            .expect("cluster 0");
+        volume
+            .free_cluster_chain(&disk, ClusterId(1))
+            .expect("cluster 1");
+        assert_eq!(disk.fat_entry(0), 0x0FFF_FFF8);
+        assert_eq!(disk.fat_entry(1), 0x0FFF_FFFF);
+        assert_eq!(volume.free_clusters_count, Some(8));
+        assert_eq!(volume.next_free_cluster, Some(ClusterId(2)));
+    }
+
+    #[test]
+    fn free_cluster_chain_rejects_a_self_loop() {
+        let mut entries = fat32_entries();
+        entries[3] = 3;
+        let disk = RamDisk::with_fat32(&entries);
+        let mut volume = chain_volume(7, ClusterId(4));
+
+        let err = volume
+            .free_cluster_chain(&disk, ClusterId(3))
+            .expect_err("self-loop");
+        assert!(matches!(err, Error::BadCluster));
+    }
+
+    #[test]
+    fn free_cluster_chain_rejects_a_cycle() {
+        let mut entries = fat32_entries();
+        entries[3] = 4;
+        entries[4] = 3;
+        let disk = RamDisk::with_fat32(&entries);
+        let mut volume = chain_volume(6, ClusterId(5));
+
+        let err = volume
+            .free_cluster_chain(&disk, ClusterId(3))
+            .expect_err("cycle");
+        assert!(matches!(err, Error::BadCluster));
     }
 }
 
