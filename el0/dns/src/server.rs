@@ -557,39 +557,40 @@ fn take_tcp_query(shared: &mut Shared) -> TcpTake {
             if let Some((bytes, _, _)) = replies.into_iter().next() {
                 return TcpTake::Reply(bytes);
             }
-            if shared.pending.len() > before
+            let forwarded = shared.pending.len() > before
                 && shared
                     .pending
                     .last()
-                    .is_some_and(|item| item.tcp_fd == shared.tcp_fd)
-            {
-                return TcpTake::Forwarded;
+                    .is_some_and(|item| item.tcp_fd == shared.tcp_fd);
+            if crate::tcp::complete_query_unanswerable(false, forwarded) {
+                return TcpTake::Bad;
             }
-            TcpTake::NeedMore
+            TcpTake::Forwarded
         }
     }
 }
 
-fn send_tcp(fd: i64, payload: &[u8]) {
+fn send_tcp(fd: i64, payload: &[u8]) -> bool {
     let Some(frame) = crate::tcp::encode_frame(payload) else {
-        return;
+        return false;
     };
-    let mut off = 0;
-    while off < frame.len() {
-        let n = sys(
-            TCP_SEND,
-            fd as u64,
-            frame[off..].as_ptr() as u64,
-            (frame.len() - off) as u64,
-            0,
-            0,
-            0,
-        );
-        if n <= 0 {
-            break;
-        }
-        off += n as usize;
-    }
+    crate::tcp::write_all(
+        frame.len(),
+        EAGAIN,
+        |off| {
+            sys(
+                TCP_SEND,
+                fd as u64,
+                frame[off..].as_ptr() as u64,
+                (frame.len() - off) as u64,
+                0,
+                0,
+                0,
+            )
+        },
+        time_ms,
+        yield_now,
+    )
 }
 
 fn handle_client(
