@@ -42,17 +42,18 @@ fn run() -> ! {
             sent_seq = 0;
         }
         if tick.send && view.net_ready {
-            let _ = sys(WATCHDOG, 1, u64::from(IDENT), u64::from(tick.seq), 0, 0, 0);
-            sent_seq = tick.seq;
-            if poll_reply(sent_seq) {
-                let again = machine.step(&view, now, true);
-                sent_seq = 0;
-                publish(&view, &again);
-                if again.reboot {
-                    timeout_reboot();
+            if sys(WATCHDOG, 1, u64::from(IDENT), u64::from(tick.seq), 0, 0, 0) == 0 {
+                sent_seq = tick.seq;
+                if poll_reply(sent_seq) {
+                    let again = machine.step(&view, now, true);
+                    sent_seq = 0;
+                    publish(&view, &again);
+                    if again.reboot {
+                        timeout_reboot();
+                    }
+                    park(again.park_ms);
+                    continue;
                 }
-                park(again.park_ms);
-                continue;
             }
         }
         if !view.enabled || view.tryboot {

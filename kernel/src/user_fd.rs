@@ -14,7 +14,8 @@
 //!   9  tcp_accept(fd) -> fd
 //!  10  tcp_recv(fd, buf, cap, flags) -> len, or 0 when the peer has closed.
 //!      flags 1 returns -11 instead of sleeping when the buffer is empty.
-//!  11  tcp_send(fd, buf, len) -> len
+//!  11  tcp_send(fd, buf, len, flags) -> len
+//!      flags 1 returns -11 instead of sleeping when the socket cannot send.
 //!  12  tcp_close(fd)
 //!  13  config_records(buf, cap) -> len
 //!  14  config_upstreams(buf, cap) -> len
@@ -262,7 +263,7 @@ pub fn call(num: u64, args: [u64; 6]) -> u64 {
         TCP_LISTEN => tcp_listen(args[0]),
         TCP_ACCEPT => tcp_accept(args[0]),
         TCP_RECV => tcp_recv(args[0], args[1], args[2], args[3]),
-        TCP_SEND => tcp_send(args[0], args[1], args[2]),
+        TCP_SEND => tcp_send(args[0], args[1], args[2], args[3]),
         TCP_CLOSE => tcp_close(args[0]),
         CONFIG_RECORDS => config_out(args[0], args[1], crate::config_manager::write_records),
         CONFIG_UPSTREAMS => config_out(args[0], args[1], crate::config_manager::write_upstreams),
@@ -980,7 +981,7 @@ fn tcp_recv(fd: u64, buf: u64, cap: u64, flags: u64) -> i64 {
     0
 }
 
-fn tcp_send(fd: u64, buf: u64, len: u64) -> i64 {
+fn tcp_send(fd: u64, buf: u64, len: u64, flags: u64) -> i64 {
     let _fd = fd_guard();
     let Some(fd) = fd_index(fd) else {
         return EBADF;
@@ -997,6 +998,7 @@ fn tcp_send(fd: u64, buf: u64, len: u64) -> i64 {
         body.gen = gen_at(task, fd);
         body.handle_raw = service::handle_raw(handle);
         body.len = len as u32;
+        body.port = if flags == 1 { 1 } else { 0 };
         let n = len as usize;
         crate::mmu::set_pan(false);
         unsafe {
@@ -1306,7 +1308,9 @@ fn tcp_recv_job(id: usize, stack: &mut crate::net::NetworkStack) -> service::Ste
                 socket.state(),
                 tcp::State::SynSent | tcp::State::SynReceived
             );
-        let http = socket.local_endpoint().is_some_and(|ep| ep.port == 80);
+        let http = socket
+            .local_endpoint()
+            .is_some_and(|ep| ep.port == crate::config_manager::http_port());
         if open {
             if nonblock {
                 return service::Step::Done(EAGAIN);
@@ -1354,6 +1358,7 @@ fn tcp_send_job(id: usize, stack: &mut crate::net::NetworkStack) -> service::Ste
         return service::Step::Done(EBADF);
     }
     let socket = stack.sockets_mut().get_mut::<tcp::Socket>(handle);
+    let nonblock = body.port != 0;
     if !socket.can_send() {
         let open = matches!(
             socket.state(),
@@ -1362,8 +1367,13 @@ fn tcp_send_job(id: usize, stack: &mut crate::net::NetworkStack) -> service::Ste
                 | tcp::State::SynReceived
                 | tcp::State::SynSent
         );
-        let http = socket.local_endpoint().is_some_and(|ep| ep.port == 80);
+        let http = socket
+            .local_endpoint()
+            .is_some_and(|ep| ep.port == crate::config_manager::http_port());
         if open {
+            if nonblock {
+                return service::Step::Done(EAGAIN);
+            }
             if http {
                 let now = crate::timer::millis();
                 let started = service::body(id).user_aux;
@@ -1382,7 +1392,13 @@ fn tcp_send_job(id: usize, stack: &mut crate::net::NetworkStack) -> service::Ste
     }
     match socket.send_slice(&service::body(id).buf[..len]) {
         Ok(n) => service::Step::Done(n as i64),
-        Err(_) => service::Step::Pending,
+        Err(_) => {
+            if nonblock {
+                service::Step::Done(EAGAIN)
+            } else {
+                service::Step::Pending
+            }
+        }
     }
 }
 

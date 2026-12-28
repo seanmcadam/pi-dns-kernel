@@ -276,6 +276,8 @@ fn oversize_response(path: &str) -> HttpResponse {
     } else if path == "/block/import" {
         let message = alloc::format!("adlists: exceeds {} bytes", config::ADLISTS_TEXT_MAX);
         response.set_body(message.as_bytes());
+    } else if path == "/firmware/chunk" {
+        response.set_body(b"firmware chunk exceeds 16384 bytes");
     } else {
         response.set_body(b"upload exceeds 4096 bytes");
     }
@@ -1920,7 +1922,7 @@ fn handle_spin(request: &HttpRequest) -> HttpResponse {
 fn handle_debug() -> HttpResponse {
     // `kernel/src/debug_page.rs` `DEBUG_PAGE_CAP`. A shorter buffer drops
     // the cpu, heap, net, and cache lines after a warm reprobe.
-    let mut buf = [0u8; 5106];
+    let mut buf = [0u8; 5303];
     let n = sys(
         DEBUG_STATUS,
         buf.as_mut_ptr() as u64,
