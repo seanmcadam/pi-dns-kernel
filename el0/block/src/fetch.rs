@@ -28,7 +28,8 @@ use p256::ecdsa::{signature::SignerMut, DerSignature, SigningKey};
 use p256::SecretKey;
 
 use crate::syscall::{
-    sys, time_ms, BLOCK, RANDOM, TCP_CONNECT, TCP_RECV, TCP_SEND, UDP_RECV, UDP_SEND, YIELD,
+    sys, time_ms, BLOCK, RANDOM, TCP_CONNECT, TCP_RECV, TCP_SEND, UDP_BIND, UDP_RECV, UDP_SEND,
+    YIELD,
 };
 
 const ISRG1: &[u8] = include_bytes!("../roots/isrgx1.der");
@@ -53,6 +54,15 @@ static DNS_FD: AtomicI64 = AtomicI64::new(-1);
 
 pub fn set_dns(fd: i64) {
     DNS_FD.store(fd, Ordering::Relaxed);
+}
+
+/// Bind the block-list DNS socket on port 5353 when it is not already open.
+/// A failed bind leaves `DNS_FD` negative so a later resolve can try again.
+pub fn ensure_dns() {
+    if DNS_FD.load(Ordering::Relaxed) >= 0 {
+        return;
+    }
+    set_dns(sys(UDP_BIND, 5353, 0, 0, 0, 0, 0));
 }
 static mut EXTRA: [u8; 2048] = [0; 2048];
 static EXTRA_LEN: AtomicUsize = AtomicUsize::new(0);
@@ -314,6 +324,10 @@ impl Write for Sock {
                 0,
                 0,
             );
+            if n == -11 {
+                let _ = sys(YIELD, 0, 0, 0, 0, 0, 0);
+                continue;
+            }
             if n < 0 {
                 return Err(IoErr);
             }
@@ -405,6 +419,7 @@ fn resolve(host: &str, dns: &[[u8; 4]]) -> Result<[u8; 4], &'static str> {
     if let Some(ip) = ipv4(host) {
         return Ok(ip);
     }
+    ensure_dns();
     if dns.is_empty() || DNS_FD.load(Ordering::Relaxed) < 0 {
         return Err("dns");
     }

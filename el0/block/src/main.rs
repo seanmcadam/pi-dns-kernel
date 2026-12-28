@@ -19,7 +19,7 @@ mod heap {
     include!("../../user-common/alloc.rs");
 }
 
-use syscall::{sys, time_ms, BLOCK, EXIT, LOG, NET_READY, UDP_BIND, YIELD};
+use syscall::{sys, time_ms, BLOCK, EXIT, LOG, NET_READY, YIELD};
 
 const INDEX: &str = blocklist::INDEX_NAME;
 const TEMP: &str = blocklist::TEMP_NAME;
@@ -847,7 +847,7 @@ fn manual_download(
 #[no_mangle]
 pub extern "C" fn rust_main() -> ! {
     log("block start\n");
-    fetch::set_dns(sys(UDP_BIND, 5353, 0, 0, 0, 0, 0));
+    fetch::ensure_dns();
     // A task that died mid-fetch leaves the slot running. Clearing that
     // here does not drop a request that is still queued.
     let _ = block(blocklist::download::OP_FINISH, 0, 0, 0, 0, 0);

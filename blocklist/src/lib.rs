@@ -391,7 +391,9 @@ impl LineSplit {
 
     fn emit_line(&mut self, tail: &[u8], emit: &mut impl FnMut(&[u8])) {
         if self.n == 0 {
-            emit(tail);
+            if tail.len() <= self.hold.len() {
+                emit(tail);
+            }
             return;
         }
         if self.n + tail.len() <= self.hold.len() {
@@ -726,6 +728,42 @@ not a domain line
                 parse_line(text, |_| got += 1);
             });
             assert_eq!(got, reference, "chunk {size}");
+        }
+    }
+
+    #[test]
+    fn lines_longer_than_hold_are_skipped_across_chunk_sizes() {
+        let mut long = String::from("0.0.0.0");
+        let mut i = 0;
+        while long.len() <= LINE_HOLD {
+            long.push_str(&format!(" alias{i}.example"));
+            i += 1;
+        }
+        assert!(long.len() > LINE_HOLD, "long {}", long.len());
+        let body = format!("{long}\nkept.example\n");
+        let bytes = body.as_bytes();
+        let sizes = [1usize, 64, 256, 400, 512, 600, 1024, bytes.len()];
+        for size in sizes {
+            let mut split = LineSplit::new();
+            let mut names = std::vec::Vec::new();
+            let mut off = 0;
+            while off < bytes.len() {
+                let end = (off + size).min(bytes.len());
+                split.push(&bytes[off..end], |line| {
+                    let Ok(text) = core::str::from_utf8(line) else {
+                        return;
+                    };
+                    parse_line(text, |name| names.push(name.to_string()));
+                });
+                off = end;
+            }
+            split.finish(|line| {
+                let Ok(text) = core::str::from_utf8(line) else {
+                    return;
+                };
+                parse_line(text, |name| names.push(name.to_string()));
+            });
+            assert_eq!(names, ["kept.example"], "chunk {size}");
         }
     }
 
