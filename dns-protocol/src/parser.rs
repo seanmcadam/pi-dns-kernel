@@ -136,6 +136,10 @@ fn parse_name(data: &[u8], mut offset: usize) -> Result<(String, usize), ParseEr
             continue;
         }
 
+        if len > 63 {
+            return Err(ParseError::InvalidFormat);
+        }
+
         offset += 1;
 
         if offset + (len as usize) > data.len() {
@@ -146,9 +150,9 @@ fn parse_name(data: &[u8], mut offset: usize) -> Result<(String, usize), ParseEr
             name.push('.');
         }
 
-        for i in 0..(len as usize) {
-            name.push(data[offset + i] as char);
-        }
+        let label = core::str::from_utf8(&data[offset..offset + len as usize])
+            .map_err(|_| ParseError::InvalidFormat)?;
+        name.push_str(label);
 
         offset += len as usize;
     }
@@ -259,7 +263,15 @@ fn parse_resource_record(
             RData::AAAA(addr)
         }
         RecordType::CNAME | RecordType::PTR | RecordType::NS => {
-            let (target, _) = parse_name(data, offset)?;
+            let rdata_end = offset + rdlength;
+            let (target, end) = match parse_name(&data[..rdata_end], offset) {
+                Ok(parsed) => parsed,
+                Err(ParseError::TooShort) => return Err(ParseError::InvalidFormat),
+                Err(e) => return Err(e),
+            };
+            if end != rdata_end {
+                return Err(ParseError::InvalidFormat);
+            }
             match rtype {
                 RecordType::CNAME => RData::CNAME(target),
                 RecordType::PTR => RData::PTR(target),
@@ -272,7 +284,15 @@ fn parse_resource_record(
                 return Err(ParseError::InvalidFormat);
             }
             let priority = u16::from_be_bytes([data[offset], data[offset + 1]]);
-            let (exchange, _) = parse_name(data, offset + 2)?;
+            let rdata_end = offset + rdlength;
+            let (exchange, end) = match parse_name(&data[..rdata_end], offset + 2) {
+                Ok(parsed) => parsed,
+                Err(ParseError::TooShort) => return Err(ParseError::InvalidFormat),
+                Err(e) => return Err(e),
+            };
+            if end != rdata_end {
+                return Err(ParseError::InvalidFormat);
+            }
             RData::MX { priority, exchange }
         }
         _ => {

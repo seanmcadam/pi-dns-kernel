@@ -168,8 +168,14 @@ fn write_resource_record(
             write_name(buffer, exchange, name_map)?;
         }
         RData::TXT(text) => {
-            buffer.push(text.len() as u8);
-            buffer.extend_from_slice(text.as_bytes());
+            if text.is_empty() {
+                buffer.push(0u8);
+            } else {
+                for chunk in text.as_bytes().chunks(255) {
+                    buffer.push(chunk.len() as u8);
+                    buffer.extend_from_slice(chunk);
+                }
+            }
         }
         RData::Unknown(data) => {
             buffer.extend_from_slice(data);
@@ -177,6 +183,9 @@ fn write_resource_record(
     }
 
     let rdata_len = buffer.len() - rdata_start - 2;
+    if rdata_len > u16::MAX as usize {
+        return Err(BuildError::InvalidData);
+    }
     buffer[rdata_start] = (rdata_len >> 8) as u8;
     buffer[rdata_start + 1] = rdata_len as u8;
 
