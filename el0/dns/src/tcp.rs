@@ -77,6 +77,62 @@ pub fn idle_expired(now_ms: u64, last_progress_ms: u64, budget_ms: u64) -> bool 
     now_ms.saturating_sub(last_progress_ms) >= budget_ms
 }
 
+/// What one `TCP_SEND` result means for the rest of the frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendAction {
+    Wrote(usize),
+    Retry,
+    Fail,
+}
+
+/// `n > 0` advanced the frame. `EAGAIN` is a full job ring and should be
+/// retried. Zero and every other error stop the write.
+pub fn send_action(n: i64, eagain: i64) -> SendAction {
+    if n > 0 {
+        SendAction::Wrote(n as usize)
+    } else if n == eagain {
+        SendAction::Retry
+    } else {
+        SendAction::Fail
+    }
+}
+
+/// Write `len` bytes. `send(off)` is `TCP_SEND` for the unread tail.
+/// `EAGAIN` yields and retries until [`IDLE_MS`] of no progress. Any
+/// `n > 0` resets that deadline. `n == 0` or a hard error fails at once.
+pub fn write_all(
+    len: usize,
+    eagain: i64,
+    mut send: impl FnMut(usize) -> i64,
+    mut now_ms: impl FnMut() -> u64,
+    mut yield_now: impl FnMut(),
+) -> bool {
+    let mut off = 0;
+    let mut last_progress = now_ms();
+    while off < len {
+        match send_action(send(off), eagain) {
+            SendAction::Wrote(n) => {
+                off = off.saturating_add(n);
+                last_progress = now_ms();
+            }
+            SendAction::Retry => {
+                if idle_expired(now_ms(), last_progress, IDLE_MS) {
+                    return false;
+                }
+                yield_now();
+            }
+            SendAction::Fail => return false,
+        }
+    }
+    true
+}
+
+/// After a complete framed query is drained, waiting cannot produce an
+/// answer. Close unless a reply or a forward is already in hand.
+pub fn complete_query_unanswerable(replied: bool, forwarded: bool) -> bool {
+    !replied && !forwarded
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -133,5 +189,101 @@ mod tests {
         let mut reply = [0x01, 0x02, 0x81, 0x80];
         restore_client_id(&mut reply, 0xabcd);
         assert_eq!(reply, [0xab, 0xcd, 0x81, 0x80]);
+    }
+
+    const EAGAIN: i64 = -11;
+
+    #[test]
+    fn send_action_retries_eagain_and_fails_closed_or_hard_error() {
+        assert_eq!(send_action(4, EAGAIN), SendAction::Wrote(4));
+        assert_eq!(send_action(EAGAIN, EAGAIN), SendAction::Retry);
+        assert_eq!(send_action(0, EAGAIN), SendAction::Fail);
+        assert_eq!(send_action(-1, EAGAIN), SendAction::Fail);
+        assert_eq!(send_action(-9, EAGAIN), SendAction::Fail);
+    }
+
+    #[test]
+    fn write_all_retries_eagain_until_the_frame_is_sent() {
+        let mut calls = 0usize;
+        let mut yields = 0usize;
+        let ok = write_all(
+            6,
+            EAGAIN,
+            |off| {
+                calls += 1;
+                match calls {
+                    1 => 2,
+                    2 => EAGAIN,
+                    3 => EAGAIN,
+                    _ => (6 - off) as i64,
+                }
+            },
+            || 1_000,
+            || yields += 1,
+        );
+        assert!(ok);
+        assert_eq!(calls, 4);
+        assert_eq!(yields, 2);
+    }
+
+    #[test]
+    fn write_all_fails_immediately_on_zero_or_hard_error() {
+        let mut yields = 0usize;
+        assert!(!write_all(4, EAGAIN, |_| 0, || 0, || yields += 1));
+        assert!(!write_all(4, EAGAIN, |_| -5, || 0, || yields += 1));
+        assert_eq!(yields, 0);
+    }
+
+    #[test]
+    fn write_all_gives_up_after_idle_ms_without_progress() {
+        let now = core::cell::Cell::new(0u64);
+        let yields = core::cell::Cell::new(0usize);
+        let ok = write_all(
+            4,
+            EAGAIN,
+            |_| EAGAIN,
+            || now.get(),
+            || {
+                yields.set(yields.get() + 1);
+                now.set(now.get().saturating_add(1_000));
+            },
+        );
+        assert!(!ok);
+        assert!(yields.get() >= 5);
+        assert!(idle_expired(now.get(), 0, IDLE_MS));
+    }
+
+    #[test]
+    fn write_all_resets_the_idle_deadline_after_progress() {
+        let now = core::cell::Cell::new(0u64);
+        let calls = core::cell::Cell::new(0usize);
+        let ok = write_all(
+            4,
+            EAGAIN,
+            |off| {
+                calls.set(calls.get() + 1);
+                if calls.get() <= 4 {
+                    EAGAIN
+                } else if off == 0 {
+                    now.set(4_000);
+                    2
+                } else {
+                    EAGAIN
+                }
+            },
+            || now.get(),
+            || now.set(now.get().saturating_add(1_000)),
+        );
+        // First stall reaches 4 s, then 2 bytes land and the deadline
+        // restarts. A later stall of IDLE_MS from that progress fails.
+        assert!(!ok);
+        assert!(now.get() >= 4_000 + IDLE_MS);
+    }
+
+    #[test]
+    fn complete_framed_query_without_reply_or_forward_is_unanswerable() {
+        assert!(!complete_query_unanswerable(true, false));
+        assert!(!complete_query_unanswerable(false, true));
+        assert!(complete_query_unanswerable(false, false));
     }
 }
