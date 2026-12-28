@@ -28,6 +28,12 @@ REAL = ["google.com", "cloudflare.com", "github.com", "wikipedia.org", "amazon.c
 RCODES = {0: "NOERROR", 1: "FORMERR", 2: "SERVFAIL", 3: "NXDOMAIN", 4: "NOTIMP", 5: "REFUSED"}
 COUNTERS = ("rx_drops", "rx_overruns", "rx_queued", "forward_full", "reply_drops", "dns_inflight")
 
+def positive_qps(value):
+    qps = float(value)
+    if not qps > 0.0 or qps == float("inf"):
+        raise argparse.ArgumentTypeError("must be a positive finite number")
+    return qps
+
 def rand_label(lo=3, hi=12):
     return "".join(random.choice(string.ascii_lowercase + string.digits) for _ in range(random.randint(lo, hi)))
 
@@ -84,7 +90,7 @@ def main():
     ap.add_argument("--server", default="172.18.3.137")
     ap.add_argument("--port", type=int, default=53)
     ap.add_argument("--duration", type=float, default=3600, help="seconds (default 3600 = 1 hour)")
-    ap.add_argument("--qps", type=float, default=50, help="target queries per second")
+    ap.add_argument("--qps", type=positive_qps, default=50, help="target queries per second")
     ap.add_argument("--timeout", type=float, default=2.0, help="seconds before a query counts as lost")
     ap.add_argument("--fuzz", type=float, default=0.0, help="fraction of malformed packets, e.g. 0.02")
     ap.add_argument("--http-port", type=int, default=80)
