@@ -161,6 +161,10 @@ impl BlockDevice for DiskDev {
         })
     }
 
+    fn progress(&self) {
+        crate::boot::keepalive();
+    }
+
     fn num_blocks(&self) -> Result<BlockCount, Self::Error> {
         let disk = DISK.lock();
         let disk = disk.as_ref().ok_or("no disk")?;

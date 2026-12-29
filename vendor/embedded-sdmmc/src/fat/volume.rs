@@ -1111,13 +1111,145 @@ impl FatVolume {
         Ok(())
     }
 
+    /// FAT sector and byte offset of `cluster`'s table entry.
+    fn fat_entry_location(&self, cluster: ClusterId) -> (BlockIdx, usize) {
+        let width = match self.fat_specific_info {
+            FatSpecificInfo::Fat16(_) => 2,
+            FatSpecificInfo::Fat32(_) => 4,
+        };
+        let fat_offset = cluster.0.saturating_mul(width);
+        let block = self.lba_start + self.fat_start.offset_bytes(fat_offset);
+        let ent = (fat_offset % Block::LEN_U32) as usize;
+        (block, ent)
+    }
+
+    /// Matching FAT2 sector for a FAT1 block, when the volume has two copies.
+    fn second_fat_block(&self, fat1: BlockIdx) -> Option<BlockIdx> {
+        let start = self.second_fat_start?;
+        let sector = fat1
+            .0
+            .saturating_sub(self.lba_start.0)
+            .saturating_sub(self.fat_start.0);
+        Some(self.lba_start + start + BlockCount(sector))
+    }
+
+    /// Decode the successor of `cluster` from a loaded FAT sector.
+    ///
+    /// Matches [`Self::next_cluster`]: FAT32 free space is an unterminated
+    /// chain, and FAT16 free space is cluster 0, which the caller rejects.
+    fn next_cluster_in_block<E>(
+        &self,
+        block: &Block,
+        cluster: ClusterId,
+    ) -> Result<Option<ClusterId>, Error<E>>
+    where
+        E: core::fmt::Debug,
+    {
+        let (_fat_block, ent) = self.fat_entry_location(cluster);
+        match self.fat_specific_info {
+            FatSpecificInfo::Fat16(_) => {
+                let fat_entry = LittleEndian::read_u16(&block[ent..=ent + 1]);
+                match fat_entry {
+                    0xFFF7 => Err(Error::BadCluster),
+                    0xFFF8..=0xFFFF => Ok(None),
+                    f => Ok(Some(ClusterId(u32::from(f)))),
+                }
+            }
+            FatSpecificInfo::Fat32(_) => {
+                let fat_entry = LittleEndian::read_u32(&block[ent..=ent + 3]) & 0x0FFF_FFFF;
+                match fat_entry {
+                    0x0000_0000 => Err(Error::UnterminatedFatChain),
+                    0x0FFF_FFF7 => Err(Error::BadCluster),
+                    0x0000_0001 | 0x0FFF_FFF8..=0x0FFF_FFFF => Ok(None),
+                    f => Ok(Some(ClusterId(f))),
+                }
+            }
+        }
+    }
+
+    /// Mark `cluster` free in a loaded FAT sector. FAT32 keeps the top nibble.
+    fn clear_fat_entry_in_block(&self, block: &mut Block, cluster: ClusterId) {
+        let (_fat_block, ent) = self.fat_entry_location(cluster);
+        match self.fat_specific_info {
+            FatSpecificInfo::Fat16(_) => {
+                LittleEndian::write_u16(&mut block[ent..=ent + 1], 0);
+            }
+            FatSpecificInfo::Fat32(_) => {
+                let existing = LittleEndian::read_u32(&block[ent..=ent + 3]);
+                LittleEndian::write_u32(&mut block[ent..=ent + 3], existing & 0xF000_0000);
+            }
+        }
+    }
+
+    /// Write a dirty FAT sector to FAT1 and then FAT2. Never writes one copy.
+    fn flush_fat_batch<D: BlockDevice>(
+        &self,
+        block_device: &D,
+        fat_idx: BlockIdx,
+        fat_block: &Block,
+        dirty: &mut bool,
+    ) -> Result<(), Error<D::Error>> {
+        if !*dirty {
+            return Ok(());
+        }
+        let buf = core::slice::from_ref(fat_block);
+        block_device
+            .write(buf, fat_idx)
+            .map_err(Error::DeviceError)?;
+        if let Some(fat2) = self.second_fat_block(fat_idx) {
+            block_device.write(buf, fat2).map_err(Error::DeviceError)?;
+        }
+        *dirty = false;
+        block_device.progress();
+        Ok(())
+    }
+
+    /// Load the FAT sector that holds `cluster`, flushing the previous sector.
+    fn hold_fat_sector<D: BlockDevice>(
+        &self,
+        block_device: &D,
+        cluster: ClusterId,
+        fat_block: &mut Block,
+        fat_idx: &mut Option<BlockIdx>,
+        dirty: &mut bool,
+    ) -> Result<(), Error<D::Error>> {
+        let (want, _) = self.fat_entry_location(cluster);
+        if *fat_idx == Some(want) {
+            return Ok(());
+        }
+        if let Some(held) = *fat_idx {
+            self.flush_fat_batch(block_device, held, fat_block, dirty)?;
+        }
+        block_device
+            .read(core::slice::from_mut(fat_block), want, "free_cluster_chain")
+            .map_err(Error::DeviceError)?;
+        *fat_idx = Some(want);
+        *dirty = false;
+        Ok(())
+    }
+
+    /// Record one freed cluster in the FSInfo hints.
+    fn note_freed_cluster(&mut self, cluster: ClusterId) {
+        if let Some(ref mut hint) = self.next_free_cluster {
+            if hint.0 > cluster.0 {
+                *hint = cluster;
+            }
+        } else {
+            self.next_free_cluster = Some(cluster);
+        }
+        if let Some(ref mut count) = self.free_clusters_count {
+            *count = count.saturating_add(1).min(self.cluster_count);
+        }
+    }
+
     /// Free every cluster in the chain that starts at `start`.
     ///
     /// A start cluster below the reserved FAT entries (a zero-length file,
     /// or clusters 0 and 1) is a no-op. The walk is bounded by
-    /// `cluster_count` so a cycle cannot hang. Both FAT copies are updated;
-    /// FSInfo stays in memory until the volume is closed, matching
-    /// allocation and truncate.
+    /// `cluster_count` so a cycle cannot hang. Entries are cleared in a
+    /// held FAT sector and that sector is written once to FAT1 and once to
+    /// FAT2 before the walk moves on. FSInfo stays in memory until the
+    /// volume is closed, matching allocation and truncate.
     pub(crate) fn free_cluster_chain<D: BlockDevice>(
         &mut self,
         block_device: &D,
@@ -1132,43 +1264,67 @@ impl FatVolume {
         }
         let mut current = start;
         let mut steps = 0u32;
+        let mut fat_block = Block::new();
+        let mut fat_idx: Option<BlockIdx> = None;
+        let mut dirty = false;
         loop {
             steps = steps.saturating_add(1);
             if steps > self.cluster_count {
+                if let Some(held) = fat_idx {
+                    self.flush_fat_batch(block_device, held, &fat_block, &mut dirty)?;
+                }
                 return Err(Error::BadCluster);
             }
             if current.0 < RESERVED_ENTRIES || current.0 >= end {
+                if let Some(held) = fat_idx {
+                    self.flush_fat_batch(block_device, held, &fat_block, &mut dirty)?;
+                }
                 return Err(Error::BadCluster);
             }
+            self.hold_fat_sector(
+                block_device,
+                current,
+                &mut fat_block,
+                &mut fat_idx,
+                &mut dirty,
+            )?;
             // Read the next cluster before overwriting `current` in the FAT.
-            let mut block_cache = BlockCache::empty();
-            let next = match self.next_cluster(block_device, current, &mut block_cache) {
-                Ok(n) => Some(n),
-                Err(Error::EndOfFile) => None,
-                // A chain that walks back onto a cluster this call already
-                // freed shows up as a jump into free space on FAT32.
-                Err(Error::UnterminatedFatChain) => return Err(Error::BadCluster),
-                Err(e) => return Err(e),
+            let next = match self.next_cluster_in_block::<D::Error>(&fat_block, current) {
+                Ok(n) => n,
+                Err(Error::UnterminatedFatChain) => {
+                    // A chain that walks back onto a cluster this call already
+                    // freed shows up as a jump into free space on FAT32.
+                    if let Some(held) = fat_idx {
+                        self.flush_fat_batch(block_device, held, &fat_block, &mut dirty)?;
+                    }
+                    return Err(Error::BadCluster);
+                }
+                Err(e) => {
+                    if let Some(held) = fat_idx {
+                        self.flush_fat_batch(block_device, held, &fat_block, &mut dirty)?;
+                    }
+                    return Err(e);
+                }
             };
             if let Some(n) = next {
                 if n == current || n.0 < RESERVED_ENTRIES || n.0 >= end {
+                    if let Some(held) = fat_idx {
+                        self.flush_fat_batch(block_device, held, &fat_block, &mut dirty)?;
+                    }
                     return Err(Error::BadCluster);
                 }
             }
-            self.update_fat(block_device, current, ClusterId::EMPTY)?;
-            if let Some(ref mut hint) = self.next_free_cluster {
-                if hint.0 > current.0 {
-                    *hint = current;
-                }
-            } else {
-                self.next_free_cluster = Some(current);
-            }
-            if let Some(ref mut count) = self.free_clusters_count {
-                *count = count.saturating_add(1).min(self.cluster_count);
-            }
+            self.clear_fat_entry_in_block(&mut fat_block, current);
+            dirty = true;
+            self.note_freed_cluster(current);
             match next {
                 Some(n) => current = n,
-                None => return Ok(()),
+                None => {
+                    if let Some(held) = fat_idx {
+                        self.flush_fat_batch(block_device, held, &fat_block, &mut dirty)?;
+                    }
+                    return Ok(());
+                }
             }
         }
     }
@@ -1313,29 +1469,74 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fat::{Fat32Info, FatSpecificInfo};
+    use crate::fat::{Fat16Info, Fat32Info, FatSpecificInfo};
     use core::cell::RefCell;
 
     struct RamDisk {
         blocks: RefCell<std::vec::Vec<Block>>,
+        writes: core::cell::Cell<u32>,
+        fat_sectors: u32,
+        second_fat: bool,
     }
 
     impl RamDisk {
         fn with_fat32(entries: &[u32]) -> Self {
-            let mut fat = Block::new();
+            Self::with_fat32_layout(entries, 1, false)
+        }
+
+        fn with_fat32_layout(entries: &[u32], fat_sectors: u32, second_fat: bool) -> Self {
+            let fat_sectors = fat_sectors.max(1);
+            let copies = if second_fat { 2 } else { 1 };
+            let mut blocks = std::vec![Block::new(); (fat_sectors * copies) as usize + 1];
             for (cluster, entry) in entries.iter().enumerate() {
-                let offset = cluster * 4;
-                LittleEndian::write_u32(&mut fat.contents[offset..offset + 4], *entry);
+                let byte = cluster * 4;
+                let sector = byte / Block::LEN;
+                let offset = byte % Block::LEN;
+                if sector >= fat_sectors as usize {
+                    break;
+                }
+                LittleEndian::write_u32(&mut blocks[sector].contents[offset..offset + 4], *entry);
+                if second_fat {
+                    let fat2 = fat_sectors as usize + sector;
+                    LittleEndian::write_u32(&mut blocks[fat2].contents[offset..offset + 4], *entry);
+                }
             }
             Self {
-                blocks: RefCell::new(std::vec![fat, Block::new()]),
+                blocks: RefCell::new(blocks),
+                writes: core::cell::Cell::new(0),
+                fat_sectors,
+                second_fat,
             }
         }
 
+        fn writes(&self) -> u32 {
+            self.writes.get()
+        }
+
         fn fat_entry(&self, cluster: u32) -> u32 {
-            let offset = (cluster * 4) as usize;
-            LittleEndian::read_u32(&self.blocks.borrow()[0].contents[offset..offset + 4])
-                & 0x0FFF_FFFF
+            self.fat_entry_in(0, cluster)
+        }
+
+        fn fat_entry_in(&self, copy: u32, cluster: u32) -> u32 {
+            let byte = (cluster * 4) as usize;
+            let sector = byte / Block::LEN;
+            let offset = byte % Block::LEN;
+            let base = if copy == 0 {
+                0
+            } else {
+                self.fat_sectors as usize
+            };
+            LittleEndian::read_u32(
+                &self.blocks.borrow()[base + sector].contents[offset..offset + 4],
+            ) & 0x0FFF_FFFF
+        }
+
+        fn fats_match(&self, last_cluster: u32) -> bool {
+            if !self.second_fat {
+                return true;
+            }
+            (0..=last_cluster)
+                .all(|cluster| self.fat_entry_in(0, cluster) == self.fat_entry_in(1, cluster))
         }
 
         fn used_clusters(&self, last_cluster: u32) -> u32 {
@@ -1370,6 +1571,7 @@ mod tests {
                     return Err("write past end");
                 }
                 disk[idx] = block.clone();
+                self.writes.set(self.writes.get().saturating_add(1));
             }
             Ok(())
         }
@@ -1439,17 +1641,35 @@ mod tests {
     }
 
     fn chain_volume(free_count: u32, next_free: ClusterId) -> FatVolume {
+        chain_volume_layout(free_count, next_free, 8, 1, false)
+    }
+
+    fn chain_volume_layout(
+        free_count: u32,
+        next_free: ClusterId,
+        cluster_count: u32,
+        fat_sectors: u32,
+        second_fat: bool,
+    ) -> FatVolume {
         FatVolume {
             lba_start: BlockIdx(0),
-            num_blocks: BlockCount(16),
+            num_blocks: BlockCount(fat_sectors.saturating_mul(if second_fat { 2 } else { 1 }) + 2),
             name: VolumeName::new(*b"TESTVOL    "),
             blocks_per_cluster: 1,
-            first_data_block: BlockCount(2),
+            first_data_block: BlockCount(fat_sectors.saturating_mul(if second_fat {
+                2
+            } else {
+                1
+            })),
             fat_start: BlockCount(0),
-            second_fat_start: None,
+            second_fat_start: if second_fat {
+                Some(BlockCount(fat_sectors))
+            } else {
+                None
+            },
             free_clusters_count: Some(free_count),
             next_free_cluster: Some(next_free),
-            cluster_count: 8,
+            cluster_count,
             fat_specific_info: FatSpecificInfo::Fat32(Fat32Info {
                 first_root_dir_cluster: ClusterId(2),
                 info_location: BlockIdx(1),
@@ -1543,6 +1763,225 @@ mod tests {
             .free_cluster_chain(&disk, ClusterId(3))
             .expect_err("cycle");
         assert!(matches!(err, Error::BadCluster));
+    }
+
+    #[test]
+    fn free_cluster_chain_contiguous_writes_scale_with_fat_sectors() {
+        const CLUSTERS: u32 = 300;
+        const FAT_SECTORS: u32 = 3;
+        let mut entries = std::vec![0x0FFF_FFFFu32; (FAT_SECTORS as usize) * 128];
+        entries[0] = 0x0FFF_FFF8;
+        entries[1] = 0x0FFF_FFFF;
+        for cluster in 2..CLUSTERS + 1 {
+            entries[cluster as usize] = cluster + 1;
+        }
+        entries[(CLUSTERS + 1) as usize] = 0x0FFF_FFFF;
+        let disk = RamDisk::with_fat32_layout(&entries, FAT_SECTORS, true);
+        let mut volume = chain_volume_layout(0, ClusterId(2), CLUSTERS, FAT_SECTORS, true);
+
+        volume
+            .free_cluster_chain(&disk, ClusterId(2))
+            .expect("contiguous chain");
+        for cluster in 2..=CLUSTERS + 1 {
+            assert_eq!(
+                disk.fat_entry(cluster),
+                0,
+                "cluster {cluster} still allocated"
+            );
+        }
+        assert!(disk.fats_match(CLUSTERS + 1));
+        // Before sector batching this walk wrote twice per cluster (FAT1
+        // and FAT2). After batching the bound is FAT sectors times copies.
+        let writes = disk.writes();
+        assert!(
+            writes <= FAT_SECTORS * 2,
+            "contiguous free wrote {writes} blocks; expected at most {} (sectors x copies)",
+            FAT_SECTORS * 2
+        );
+        assert_eq!(volume.free_clusters_count, Some(CLUSTERS));
+        assert_eq!(volume.next_free_cluster, Some(ClusterId(2)));
+    }
+
+    #[test]
+    fn free_cluster_chain_fragmented_bounce_frees_every_cluster() {
+        const FAT_SECTORS: u32 = 2;
+        let mut entries = std::vec![0x0FFF_FFFFu32; (FAT_SECTORS as usize) * 128];
+        entries[0] = 0x0FFF_FFF8;
+        entries[1] = 0x0FFF_FFFF;
+        // Bounce between FAT sector 0 (clusters 2..) and sector 1 (128..).
+        let chain = [2u32, 130, 3, 131, 4, 132, 5, 133];
+        for pair in chain.windows(2) {
+            entries[pair[0] as usize] = pair[1];
+        }
+        entries[*chain.last().unwrap() as usize] = 0x0FFF_FFFF;
+        let disk = RamDisk::with_fat32_layout(&entries, FAT_SECTORS, true);
+        let mut volume = chain_volume_layout(0, ClusterId(2), 254, FAT_SECTORS, true);
+
+        volume
+            .free_cluster_chain(&disk, ClusterId(2))
+            .expect("fragmented chain");
+        for cluster in chain {
+            assert_eq!(
+                disk.fat_entry(cluster),
+                0,
+                "cluster {cluster} still allocated"
+            );
+            assert_eq!(disk.fat_entry_in(1, cluster), 0);
+        }
+        assert!(disk.fats_match(255));
+        assert_eq!(disk.fat_entry(0), 0x0FFF_FFF8);
+        assert_eq!(disk.fat_entry(1), 0x0FFF_FFFF);
+        assert_eq!(volume.free_clusters_count, Some(chain.len() as u32));
+        assert_eq!(volume.next_free_cluster, Some(ClusterId(2)));
+    }
+
+    fn fat16_entries() -> std::vec::Vec<u16> {
+        let mut entries = std::vec![0xFFFFu16; 512];
+        entries[0] = 0xFFF8;
+        entries[1] = 0xFFFF;
+        entries
+    }
+
+    struct Fat16RamDisk {
+        blocks: RefCell<std::vec::Vec<Block>>,
+        fat_sectors: u32,
+        second_fat: bool,
+    }
+
+    impl Fat16RamDisk {
+        fn with_layout(entries: &[u16], fat_sectors: u32, second_fat: bool) -> Self {
+            let fat_sectors = fat_sectors.max(1);
+            let copies = if second_fat { 2 } else { 1 };
+            let mut blocks = std::vec![Block::new(); (fat_sectors * copies) as usize];
+            for (cluster, entry) in entries.iter().enumerate() {
+                let byte = cluster * 2;
+                let sector = byte / Block::LEN;
+                let offset = byte % Block::LEN;
+                if sector >= fat_sectors as usize {
+                    break;
+                }
+                LittleEndian::write_u16(&mut blocks[sector].contents[offset..offset + 2], *entry);
+                if second_fat {
+                    let fat2 = fat_sectors as usize + sector;
+                    LittleEndian::write_u16(&mut blocks[fat2].contents[offset..offset + 2], *entry);
+                }
+            }
+            Self {
+                blocks: RefCell::new(blocks),
+                fat_sectors,
+                second_fat,
+            }
+        }
+
+        fn fat_entry_in(&self, copy: u32, cluster: u32) -> u16 {
+            let byte = (cluster * 2) as usize;
+            let sector = byte / Block::LEN;
+            let offset = byte % Block::LEN;
+            let base = if copy == 0 {
+                0
+            } else {
+                self.fat_sectors as usize
+            };
+            LittleEndian::read_u16(
+                &self.blocks.borrow()[base + sector].contents[offset..offset + 2],
+            )
+        }
+
+        fn fats_match(&self, last_cluster: u32) -> bool {
+            if !self.second_fat {
+                return true;
+            }
+            (0..=last_cluster)
+                .all(|cluster| self.fat_entry_in(0, cluster) == self.fat_entry_in(1, cluster))
+        }
+    }
+
+    impl BlockDevice for Fat16RamDisk {
+        type Error = &'static str;
+
+        fn read(
+            &self,
+            blocks: &mut [Block],
+            start_block_idx: BlockIdx,
+            _reason: &str,
+        ) -> Result<(), Self::Error> {
+            let disk = self.blocks.borrow();
+            for (i, block) in blocks.iter_mut().enumerate() {
+                let idx = start_block_idx.0 as usize + i;
+                *block = disk.get(idx).cloned().ok_or("read past end")?;
+            }
+            Ok(())
+        }
+
+        fn write(&self, blocks: &[Block], start_block_idx: BlockIdx) -> Result<(), Self::Error> {
+            let mut disk = self.blocks.borrow_mut();
+            for (i, block) in blocks.iter().enumerate() {
+                let idx = start_block_idx.0 as usize + i;
+                if idx >= disk.len() {
+                    return Err("write past end");
+                }
+                disk[idx] = block.clone();
+            }
+            Ok(())
+        }
+
+        fn num_blocks(&self) -> Result<BlockCount, Self::Error> {
+            Ok(BlockCount(self.blocks.borrow().len() as u32))
+        }
+    }
+
+    fn fat16_chain_volume(cluster_count: u32, fat_sectors: u32, second_fat: bool) -> FatVolume {
+        FatVolume {
+            lba_start: BlockIdx(0),
+            num_blocks: BlockCount(fat_sectors.saturating_mul(if second_fat { 2 } else { 1 }) + 2),
+            name: VolumeName::new(*b"TESTVOL    "),
+            blocks_per_cluster: 1,
+            first_data_block: BlockCount(fat_sectors.saturating_mul(if second_fat {
+                2
+            } else {
+                1
+            })),
+            fat_start: BlockCount(0),
+            second_fat_start: if second_fat {
+                Some(BlockCount(fat_sectors))
+            } else {
+                None
+            },
+            free_clusters_count: Some(0),
+            next_free_cluster: Some(ClusterId(2)),
+            cluster_count,
+            fat_specific_info: FatSpecificInfo::Fat16(Fat16Info {
+                first_root_dir_block: BlockCount(fat_sectors),
+                root_entries_count: 16,
+            }),
+        }
+    }
+
+    #[test]
+    fn free_cluster_chain_fat16_releases_a_fragmented_chain() {
+        const FAT_SECTORS: u32 = 2;
+        let mut entries = fat16_entries();
+        // FAT16 holds 256 entries per sector, so bounce across the boundary.
+        let chain = [2u32, 258, 3, 259, 4, 260];
+        for pair in chain.windows(2) {
+            entries[pair[0] as usize] = pair[1] as u16;
+        }
+        entries[*chain.last().unwrap() as usize] = 0xFFFF;
+        let disk = Fat16RamDisk::with_layout(&entries, FAT_SECTORS, true);
+        let mut volume = fat16_chain_volume(510, FAT_SECTORS, true);
+
+        volume
+            .free_cluster_chain(&disk, ClusterId(2))
+            .expect("fat16 chain");
+        for cluster in chain {
+            assert_eq!(disk.fat_entry_in(0, cluster), 0);
+            assert_eq!(disk.fat_entry_in(1, cluster), 0);
+        }
+        assert!(disk.fats_match(511));
+        assert_eq!(disk.fat_entry_in(0, 0), 0xFFF8);
+        assert_eq!(disk.fat_entry_in(0, 1), 0xFFFF);
+        assert_eq!(volume.free_clusters_count, Some(chain.len() as u32));
+        assert_eq!(volume.next_free_cluster, Some(ClusterId(2)));
     }
 }
 
