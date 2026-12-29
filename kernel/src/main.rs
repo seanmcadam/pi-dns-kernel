@@ -52,6 +52,7 @@ mod percpu;
 mod power;
 mod probe_slot;
 mod rng;
+mod sd_files;
 #[cfg(any(feature = "board-pi4", feature = "board-pi5"))]
 mod sdhci_cmd;
 mod smp;

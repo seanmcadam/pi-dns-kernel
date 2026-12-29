@@ -851,6 +851,112 @@ pub fn file_time(name: &str) -> Result<Timestamp, FsError> {
     })
 }
 
+/// Walk the FAT root. `f` sees each 8.3 name, size, and directory flag.
+/// Volume labels, `.` and `..` are skipped. The callback must not call
+/// back into this module: the volume lock is held for the walk.
+pub fn list_root(mut f: impl FnMut(&str, u32, bool)) -> Result<(), FsError> {
+    with_dir(|mgr, dir| {
+        mgr.iterate_dir(dir, |entry| {
+            if entry.attributes.is_volume() {
+                return;
+            }
+            let mut buf = [0u8; 12];
+            let Some(n) = fat_name(entry, &mut buf) else {
+                return;
+            };
+            let Ok(name) = core::str::from_utf8(&buf[..n]) else {
+                return;
+            };
+            if name == "." || name == ".." {
+                return;
+            }
+            f(name, entry.size, entry.attributes.is_directory());
+        })
+        .map_err(|err| fs_err("list root", err))
+    })
+}
+
+/// Re-list the root, then delete `want` only when `ok` still accepts the
+/// live entry. `ok` also sees whether `CONFIG.JSN`, `LOG.JSN`, and
+/// `BLOCK.JSN` are present on this walk. The volume lock stays held from
+/// the classify through the delete.
+pub fn delete_root_if(
+    want: &str,
+    mut ok: impl FnMut(&str, u32, bool, bool, bool, bool) -> bool,
+) -> Result<Option<u32>, FsError> {
+    with_dir(|mgr, dir| {
+        let mut found: Option<([u8; 12], usize, u32, bool)> = None;
+        let mut config_jsn = false;
+        let mut log_jsn = false;
+        let mut block_jsn = false;
+        mgr.iterate_dir(dir, |entry| {
+            if entry.attributes.is_volume() {
+                return;
+            }
+            let mut buf = [0u8; 12];
+            let Some(n) = fat_name(entry, &mut buf) else {
+                return;
+            };
+            let Ok(name) = core::str::from_utf8(&buf[..n]) else {
+                return;
+            };
+            if name == "." || name == ".." {
+                return;
+            }
+            if !entry.attributes.is_directory() {
+                if eq_ci_name(name, CONFIG_NAME) {
+                    config_jsn = true;
+                } else if eq_ci_name(name, LOG_CONFIG_NAME) {
+                    log_jsn = true;
+                } else if eq_ci_name(name, BLOCK_CONFIG_NAME) {
+                    block_jsn = true;
+                }
+            }
+            if found.is_none() && eq_ci_name(name, want) {
+                found = Some((buf, n, entry.size, entry.attributes.is_directory()));
+            }
+        })
+        .map_err(|err| fs_err("list root", err))?;
+        let Some((buf, n, size, is_dir)) = found else {
+            return Ok(None);
+        };
+        let name = core::str::from_utf8(&buf[..n]).unwrap_or("");
+        if !ok(name, size, is_dir, config_jsn, log_jsn, block_jsn) {
+            return Ok(None);
+        }
+        match mgr.delete_file_in_dir(dir, name) {
+            Ok(()) => Ok(Some(size)),
+            Err(err) if matches!(err, embedded_sdmmc::Error::NotFound) => Ok(None),
+            Err(err) => Err(fs_err("delete", err)),
+        }
+    })
+}
+
+fn fat_name(entry: &embedded_sdmmc::DirEntry, buf: &mut [u8; 12]) -> Option<usize> {
+    let base = entry.name.base_name();
+    let ext = entry.name.extension();
+    if base.is_empty() || base.len() > 8 || ext.len() > 3 {
+        return None;
+    }
+    buf[..base.len()].copy_from_slice(base);
+    let mut n = base.len();
+    if !ext.is_empty() {
+        buf[n] = b'.';
+        n += 1;
+        buf[n..n + ext.len()].copy_from_slice(ext);
+        n += ext.len();
+    }
+    Some(n)
+}
+
+fn eq_ci_name(left: &str, right: &str) -> bool {
+    left.len() == right.len()
+        && left
+            .bytes()
+            .zip(right.bytes())
+            .all(|(a, b)| a.eq_ignore_ascii_case(&b))
+}
+
 pub fn swing_file(from: &str, to: &str) -> Result<(), FsError> {
     if file_exists(to)? {
         delete_file(to)?;

@@ -18,6 +18,7 @@ pub mod http;
 pub mod pool;
 pub mod random;
 pub mod redirect;
+pub mod sd_files;
 pub mod table;
 
 pub const URL_MAX: usize = 8;

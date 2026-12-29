@@ -766,6 +766,11 @@ pub fn arm_net_pending() -> bool {
     true
 }
 
+/// True while the 20-second static-address revert window is armed.
+pub fn net_look() -> bool {
+    NET_LOOK.load(Ordering::Acquire) == 1
+}
+
 /// Called from the main loop. One card look until a pending file is seen.
 pub fn poll_net_pending() {
     let look = NET_LOOK.load(Ordering::Acquire);
@@ -1310,6 +1315,18 @@ fn retire_block_caches(old_urls: &[&str], enabled: bool, new_urls: &[&str], acti
 
 /// Blocking is on and at least one URL is enabled, so a saved table is
 /// worth loading. An off switch or an empty URL list must not restore it.
+/// Every URL in the live block config, enabled or disabled.
+pub fn block_urls(out: &mut alloc::vec::Vec<alloc::string::String>) {
+    out.clear();
+    let guard = CURRENT.lock();
+    let Some(config) = guard.as_ref() else {
+        return;
+    };
+    for list in &config.block.lists {
+        out.push(list.url.clone());
+    }
+}
+
 pub fn block_wants_table() -> bool {
     let guard = CURRENT.lock();
     let Some(config) = guard.as_ref() else {

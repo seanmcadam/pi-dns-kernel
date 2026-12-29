@@ -116,6 +116,11 @@ static PHASE: AtomicU8 = AtomicU8::new(PH_IDLE);
 static PROG: AtomicU32 = AtomicU32::new(0);
 static TOTAL: AtomicU32 = AtomicU32::new(0);
 
+/// True when no firmware transfer, stage, or copy is in progress.
+pub fn idle() -> bool {
+    PHASE.load(Ordering::Acquire) == PH_IDLE
+}
+
 /// Phase name for the stall line and `/status`. Lock-free.
 pub fn phase_word() -> &'static str {
     match PHASE.load(Ordering::Acquire) {

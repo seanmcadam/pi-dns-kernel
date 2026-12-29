@@ -155,6 +155,9 @@ pub enum Op {
     /// Syscall 87 ops 0–4. `watchdog-el0` reads the view, sends and polls
     /// ICMP, publishes status, and parks. Already `-4`.
     Watchdog,
+    /// Syscall 88. `http-el0` inventories reclaimable SD files and deletes
+    /// a category mask. No file name crosses from user space.
+    SdFiles,
     /// Syscall 58 action 2 from slot 9, or syscall 87 op 6. Watchdog
     /// timeout reboot. Shutdown and tryboot stay HTTP-only.
     WatchdogReboot,
@@ -201,7 +204,8 @@ const fn allow_mask(op: Op) -> u16 {
         | Op::CrashClear
         | Op::VncCtrl
         | Op::HttpHold
-        | Op::BlockPost => bit(HTTP),
+        | Op::BlockPost
+        | Op::SdFiles => bit(HTTP),
         Op::FileWrite | Op::LogReload | Op::LogEmit | Op::LogPublish => bit(LOG),
         Op::NtpSet | Op::NtpWake => bit(NTP),
         Op::Watchdog | Op::WatchdogReboot => bit(WATCHDOG),
@@ -362,7 +366,8 @@ mod tests {
             | Op::CrashClear
             | Op::VncCtrl
             | Op::HttpHold
-            | Op::BlockPost => &[HTTP],
+            | Op::BlockPost
+            | Op::SdFiles => &[HTTP],
             Op::FileWrite | Op::LogReload | Op::LogEmit | Op::LogPublish => &[LOG],
             Op::NtpSet | Op::NtpWake => &[NTP],
             Op::Watchdog | Op::WatchdogReboot => &[WATCHDOG],
@@ -379,7 +384,7 @@ mod tests {
         }
     }
 
-    fn all_ops() -> [Op; 40] {
+    fn all_ops() -> [Op; 41] {
         [
             Op::Fw,
             Op::ConfigWrite,
@@ -421,12 +426,13 @@ mod tests {
             Op::SetCacheEntries,
             Op::Watchdog,
             Op::WatchdogReboot,
+            Op::SdFiles,
         ]
     }
 
     #[test]
     fn each_op_accepts_only_its_callers() {
-        assert_eq!(all_ops().len(), 40);
+        assert_eq!(all_ops().len(), 41);
         for op in all_ops() {
             let allow = callers(op);
             for slot in 0..SLOTS {

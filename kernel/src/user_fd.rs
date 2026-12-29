@@ -185,6 +185,9 @@ const SETUP: u64 = 86;
 /// Op 4 parks until `time_ms`. Op 5 copies status for any task. Op 6
 /// queues a normal reboot.
 const WATCHDOG: u64 = 87;
+/// 88 sd_files(op, ...). HTTP task only. Op 0 copies inventory text at an
+/// offset. Op 1 deletes the category mask and returns the count removed.
+const SD_FILES: u64 = 88;
 
 const EFAULT: i64 = -2;
 const EBADF: i64 = -3;
@@ -360,6 +363,7 @@ pub fn call(num: u64, args: [u64; 6]) -> u64 {
         NTP_CALL => ntp_call(args[0], args[1], args[2]),
         SETUP => setup_call(args[0], args[1], args[2], args[3], args[4], args[5]),
         WATCHDOG => watchdog_call(args[0], args[1], args[2], args[3]),
+        SD_FILES => crate::sd_files::syscall(args),
         _ => -1,
     };
     value as u64

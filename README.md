@@ -2,7 +2,7 @@
 
 A purpose-built, bare-metal kernel written in Rust (no Linux, `no_std`) for the Raspberry Pi 4 (BCM2711, AArch64) that implements a complete DNS server appliance.
 
-**Version**: `0.5.<n>`, defined once in `version/src/lib.rs` (this tree is `0.5.47`). Major stays 0 and minor stays 5. The patch starts at 0 and increases by one for each later pull request. Bump the `release!()` literal when opening a pull request. The boot banner, the telnet log, `/status`, and the firmware page print the same string.
+**Version**: `0.5.<n>`, defined once in `version/src/lib.rs` (this tree is `0.5.48`). Major stays 0 and minor stays 5. The patch starts at 0 and increases by one for each later pull request. Bump the `release!()` literal when opening a pull request. The boot banner, the telnet log, `/status`, and the firmware page print the same string.
 
 **Current Status**: QEMU virt image serves local DNS, forwards other names, answers HTTP, can take a DHCP lease, and stores records on a FAT32 virtio-blk disk. The DNS resolver runs at EL0. The kernel is linked in the upper half. Board code lives in `kernel/src/board/{virt,pi4,pi5}` and is selected with a Cargo feature (`board-virt` is the default). A separate Pi 4 image is linked at `0xFFFF000000080000` and the firmware still loads that raw file at physical `0x80000`. That image boots and runs on Raspberry Pi 4B hardware. QEMU 9.0 or newer can also boot it on `-M raspi4b` (UART, MMU, four cores, SD). That machine has no GENET. A Pi 5 image is linked at `0xFFFF000000200000` and named `kernel_2712.img`. QEMU has no Pi 5 machine, and that image has not been run on hardware. Its RP1 Ethernet is not driven.
 
@@ -156,9 +156,12 @@ The user program puts the number in `x8`, arguments in `x0`–`x5`, and reads th
 | 85 | `ntp(op, ptr, len)` | op 0 copies the NTP view. Op 1 installs one sample, NTP task only. Op 2 is `ntp(2, deadline_ms)` and holds that task until `time_ms` reaches the deadline |
 | 86 | `setup(op, ...)` | first-boot password setup. Op 0 returns 1 while setup is active. Op 1 stores the password. HTTP task only for op 1. A build without `first-boot-setup` returns `-1` |
 | 87 | `watchdog(op, ...)` | op 0 copies the view, watchdog task only. Ops 1–4 send, poll, publish, and park. Op 5 copies status. Op 6 queues a normal reboot |
+| 88 | `sd_files(op, ...)` | HTTP task only. Op 0 copies inventory lines `category name size` at an offset. Op 1 deletes a category mask and returns the count removed, or `-16` while the card is busy |
 | other | | `-1` |
 
 Errors: `-1` unknown number, `-2` bad pointer, `-3` bad fd, `-4` bad argument, `-5` I/O, `-6` too many fds or threads, `-7` the config text does not fit, `-11` try again. Packet and config buffers are at most 4096 bytes. Each task has 24 fds. `tcp_recv`'s fourth argument is `1` to return `-11` instead of sleeping. Telnet listens on guest port 23. `run-local.sh` forwards host port 2323 (`TELNET_HOST_PORT`).
+
+`GET /sd` lists FAT root files by category (scratch, orphan caches, old log archives, protected, unknown) with sizes. `?format=json` or `Accept: application/json` returns the same inventory as JSON. `POST /sd/clean` deletes one reclaimable category group after CSRF and confirmation: `confirm=clean` for scratch and orphan caches, `confirm=logs` for old log archives. Cleanup returns 409 while firmware, a block-list save or download, a table load, or the static-address revert window is active. Crash logs stay on `POST /crash/clear`.
 
 `POST /block` edits `BLOCK.JSN` when `op` is `add`, `enable`, `note`, `remove`, or `settings`. `op=fetch` does not write that file. With no `url` it downloads every enabled list. With `url` it downloads that list. Both need the csrf field, the same token as the other block forms. `GET /block` does not download. The page has one Download now button for every enabled and disabled row, named by that row's URL, and one button that downloads every list that is on. A missing or disabled list is refused. A second click while a download is queued or running does not start another fetch. `/status` adds `block_fetch` and a `fetch` field on each `block_urls` row (`idle`, `queued`, or `running`).
 
