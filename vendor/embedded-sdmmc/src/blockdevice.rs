@@ -53,6 +53,11 @@ pub trait BlockDevice {
     fn write(&self, blocks: &[Block], start_block_idx: BlockIdx) -> Result<(), Self::Error>;
     /// Determine how many blocks this device can hold.
     fn num_blocks(&self) -> Result<BlockCount, Self::Error>;
+    /// Report that a long block operation is still making progress.
+    ///
+    /// The default is a no-op. A kernel can refresh a watchdog here without
+    /// treating every read or write as progress.
+    fn progress(&self) {}
 }
 
 impl Block {

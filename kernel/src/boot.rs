@@ -421,8 +421,9 @@ fn pet() {
 
 /// Refresh the watchdog without changing the recorded boot stage.
 /// Pi 4 calls this around the HDMI re-bring-up, which can run for the
-/// HPD timeout. Other boards do not take that path.
-#[cfg(feature = "board-pi4")]
+/// HPD timeout. The FAT free path also calls it after each flushed
+/// sector so a long delete cannot starve the 15 s countdown. A hung
+/// transfer never reaches this call, so a real stall still resets.
 pub fn keepalive() {
     pet();
 }

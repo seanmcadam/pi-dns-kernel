@@ -439,6 +439,10 @@ impl BlockDevice for DiskDev {
         })
     }
 
+    fn progress(&self) {
+        crate::boot::keepalive();
+    }
+
     fn num_blocks(&self) -> Result<BlockCount, Self::Error> {
         let card = CARD.lock();
         let card = card.as_ref().ok_or("no card")?;
