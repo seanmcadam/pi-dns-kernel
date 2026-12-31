@@ -19,12 +19,15 @@ pub mod pool;
 pub mod random;
 pub mod redirect;
 pub mod sd_files;
+pub mod status;
 pub mod table;
 
-pub const URL_MAX: usize = 8;
-/// Lists named in `BLOCK.JSN`. Status rows stay at [`URL_MAX`].
-/// The same number as `config::BLOCK_LIST_MAX`: a few dozen subscriptions.
+/// Lists named in `BLOCK.JSN`. The same number as `config::BLOCK_LIST_MAX`:
+/// a few dozen subscriptions.
 pub const LIST_CAP: usize = 64;
+/// Status rows and the kernel row table. Same as [`LIST_CAP`]: `/status`
+/// reports every enabled list the blocker can load.
+pub const URL_MAX: usize = LIST_CAP;
 /// Bytes of the blocker's config handoff. One syscall buffer is 2 KiB.
 /// A full list set is larger than that, so the read is offset and length.
 pub const HANDOFF_MAX: usize = 24 * 1024;
@@ -868,7 +871,7 @@ not a domain line
         assert_eq!(&a[8..], b".LST");
         assert!(a[..8].iter().all(|byte| byte.is_ascii_hexdigit()));
         assert_eq!(a.len(), 12);
-        const { assert!(URL_MAX <= 8) };
+        const { assert!(URL_MAX == LIST_CAP) };
         const { assert!(LIST_MAX_BYTES == 16 * 1024 * 1024) };
         const { assert!(LIST_MAX_ENTRIES == 1_000_000) };
     }

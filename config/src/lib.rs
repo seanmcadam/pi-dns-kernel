@@ -174,6 +174,11 @@ pub const BLOCK_SCHEMA_VERSION: u64 = 2;
 /// for a few dozen subscriptions. The millions of names stay in the
 /// downloaded files, not in this document. Same number as `blocklist::LIST_CAP`.
 pub const BLOCK_LIST_MAX: usize = 64;
+/// Packed status-row error text. Same ceiling the blocker notes.
+pub const BLOCK_ERR_LEN: usize = 48;
+/// Syscall 80 op 4 blob: 48-byte header plus one max-length row per list.
+/// The old 2048-byte buffers held eight max-length rows.
+pub const BLOCK_STATS_MAX: usize = 48 + BLOCK_LIST_MAX * (36 + BLOCK_URL_LEN + BLOCK_ERR_LEN);
 /// Operator note on one list. Empty when the list is migrated.
 pub const BLOCK_NOTE_LEN: usize = 80;
 /// Pretty `BLOCK.JSN` ceiling. A full set of 64 lists, max-length ASCII
@@ -3320,6 +3325,48 @@ mod tests {
         assert_eq!(err.text(), "lists: out of bounds (max 64)");
         let kept = merge_block_urls(&current, &shown, &shown).unwrap();
         assert_eq!(kept.len(), BLOCK_LIST_MAX);
+    }
+
+    #[test]
+    fn merge_never_drops_unshown_urls() {
+        let owned: Vec<String> = (0..50)
+            .map(|index| alloc::format!("https://example.com/list{index:02}"))
+            .collect();
+        let current: Vec<BlockListIn> = owned
+            .iter()
+            .map(|url| BlockListIn {
+                url,
+                note: "kept",
+                enabled: true,
+            })
+            .collect();
+        let shown: Vec<&str> = owned
+            .iter()
+            .take(BLOCK_URL_MAX)
+            .map(String::as_str)
+            .collect();
+        let posted = shown.clone();
+        let merged = merge_block_urls(&current, &shown, &posted).unwrap();
+        assert_eq!(merged.len(), 50);
+        for url in &owned {
+            assert!(
+                merged.iter().any(|list| list.url == *url),
+                "dropped unshown {url}"
+            );
+        }
+        let posted_drop: Vec<&str> = shown.iter().copied().skip(1).collect();
+        let dropped = merge_block_urls(&current, &shown, &posted_drop).unwrap();
+        assert_eq!(dropped.len(), 49);
+        assert!(!dropped.iter().any(|list| list.url == owned[0]));
+        for url in owned.iter().skip(1) {
+            assert!(dropped.iter().any(|list| list.url == *url), "{url}");
+        }
+        assert_eq!(
+            BLOCK_STATS_MAX,
+            48 + BLOCK_LIST_MAX * (36 + BLOCK_URL_LEN + BLOCK_ERR_LEN)
+        );
+        assert!(BLOCK_STATS_MAX > 2048);
+        const { assert!(BLOCK_URL_MAX == 8) };
     }
 
     fn add(url: &str, note: &str, enabled: bool) -> BlockEdit {

@@ -453,7 +453,7 @@ fn publish(cfg: &Cfg) -> Option<[u32; NLIST]> {
         }
     }
     if active > 0 && ready == 0 && boot_image {
-        let shown = active.min(blocklist::URL_MAX) as u64;
+        let shown = active.min(blocklist::LIST_CAP) as u64;
         let _ = block(14, shown, 0, 0, 0, 0);
         return Some(counts);
     }
@@ -473,7 +473,7 @@ fn publish(cfg: &Cfg) -> Option<[u32; NLIST]> {
             }
         }
     }
-    let shown = active.min(blocklist::URL_MAX) as u64;
+    let shown = active.min(blocklist::LIST_CAP) as u64;
     let tail = if cfg.enabled { shown } else { 0 };
     let _ = block(14, tail, 0, 0, 0, 0);
     Some(counts)
@@ -664,7 +664,7 @@ fn note_from_files(cfg: &Cfg) {
         if i >= NLIST || !list.enabled {
             continue;
         }
-        if slot >= blocklist::URL_MAX {
+        if slot >= blocklist::LIST_CAP {
             break;
         }
         let url = list.url.as_str();
@@ -704,7 +704,7 @@ fn note_lists(
         if i >= NLIST || !list.enabled {
             continue;
         }
-        if slot >= blocklist::URL_MAX {
+        if slot >= blocklist::LIST_CAP {
             break;
         }
         let url = list.url.as_str();

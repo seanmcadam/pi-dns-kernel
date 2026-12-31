@@ -438,7 +438,8 @@ fn lookup_user(ptr: u64, len: u64) -> i64 {
 }
 
 fn write_stats(ptr: u64, cap: u64) -> i64 {
-    let mut buf = [0u8; 2048];
+    // Heap, not a stack array: a full set of lists is larger than 2 KiB.
+    let mut buf = alloc::vec![0u8; blocklist::status::BLOB_MAX];
     let n = fill_stats(&mut buf);
     copy_out(ptr, cap, &buf[..n])
 }
@@ -478,25 +479,19 @@ fn fill_stats(out: &mut [u8]) -> usize {
         if row.url_len == 0 {
             continue;
         }
-        if n + 36 > out.len() {
-            break;
-        }
-        out[n..n + 12].copy_from_slice(&row.name);
-        out[n + 12] = row.url_len;
-        out[n + 13] = row.err_len;
-        out[n + 16..n + 20].copy_from_slice(&row.entries.to_le_bytes());
-        out[n + 20..n + 28].copy_from_slice(&row.mtime.to_le_bytes());
-        out[n + 28..n + 36].copy_from_slice(&row.next.to_le_bytes());
-        n += 36;
         let ul = row.url_len as usize;
-        if n + ul + row.err_len as usize > out.len() {
+        let el = row.err_len as usize;
+        let packed = blocklist::status::Row {
+            name: &row.name,
+            url: &row.url[..ul],
+            err: &row.err[..el],
+            entries: row.entries,
+            mtime: row.mtime,
+            next: row.next,
+        };
+        if !blocklist::status::append_row(out, &mut n, &packed) {
             break;
         }
-        out[n..n + ul].copy_from_slice(&row.url[..ul]);
-        n += ul;
-        let el = row.err_len as usize;
-        out[n..n + el].copy_from_slice(&row.err[..el]);
-        n += el;
         count += 1;
     }
     out[40] = count;
