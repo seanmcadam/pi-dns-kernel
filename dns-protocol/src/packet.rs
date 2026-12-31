@@ -128,3 +128,56 @@ pub enum RData {
     TXT(String),
     Unknown(Vec<u8>),
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_packet_defaults_are_a_recursive_query() {
+        let packet = DnsPacket::new(0x1111);
+        assert_eq!(packet.header.id, 0x1111);
+        assert!(!packet.header.qr);
+        assert_eq!(packet.header.opcode, 0);
+        assert!(!packet.header.aa);
+        assert!(!packet.header.tc);
+        assert!(packet.header.rd);
+        assert!(!packet.header.ra);
+        assert_eq!(packet.header.z, 0);
+        assert_eq!(packet.header.rcode, 0);
+        assert_eq!(packet.header.qdcount, 0);
+        assert_eq!(packet.header.ancount, 0);
+        assert_eq!(packet.header.nscount, 0);
+        assert_eq!(packet.header.arcount, 0);
+        assert!(packet.questions.is_empty());
+        assert!(packet.answers.is_empty());
+        assert!(packet.authority.is_empty());
+        assert!(packet.additional.is_empty());
+    }
+
+    #[test]
+    fn query_type_from_u16_covers_every_known_value_and_rejects_others() {
+        assert_eq!(QueryType::from_u16(1), Some(QueryType::A));
+        assert_eq!(QueryType::from_u16(2), Some(QueryType::NS));
+        assert_eq!(QueryType::from_u16(5), Some(QueryType::CNAME));
+        assert_eq!(QueryType::from_u16(6), Some(QueryType::SOA));
+        assert_eq!(QueryType::from_u16(12), Some(QueryType::PTR));
+        assert_eq!(QueryType::from_u16(15), Some(QueryType::MX));
+        assert_eq!(QueryType::from_u16(16), Some(QueryType::TXT));
+        assert_eq!(QueryType::from_u16(28), Some(QueryType::AAAA));
+        assert_eq!(QueryType::from_u16(255), Some(QueryType::ANY));
+        assert_eq!(QueryType::from_u16(0), None);
+        assert_eq!(QueryType::from_u16(41), None);
+        assert_eq!(QueryType::from_u16(256), None);
+        assert_eq!(RecordType::from_u16(1), Some(RecordType::A));
+    }
+
+    #[test]
+    fn query_class_from_u16_accepts_in_only() {
+        assert_eq!(QueryClass::from_u16(1), Some(QueryClass::IN));
+        assert_eq!(QueryClass::from_u16(0), None);
+        assert_eq!(QueryClass::from_u16(3), None);
+        assert_eq!(QueryClass::from_u16(255), None);
+        assert_eq!(RecordClass::from_u16(1), Some(RecordClass::IN));
+    }
+}
