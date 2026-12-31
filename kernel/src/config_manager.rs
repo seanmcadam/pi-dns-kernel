@@ -617,7 +617,16 @@ pub fn check_config_text(which: u8, text: &str) -> Result<(), String> {
 /// Validate the whole document, then replace the file. Nothing is written
 /// when validation fails. `Ok(true)` means the NIC or the HTTP port changed
 /// and a reboot is required before that part takes effect.
+fn refuse_clean() -> Result<(), String> {
+    if crate::sd_files::cleaning() {
+        Err(String::from("busy"))
+    } else {
+        Ok(())
+    }
+}
+
 pub fn store_config_file(which: u8, text: &str) -> Result<bool, String> {
+    refuse_clean()?;
     if text.len() > config::UPLOAD_MAX {
         return Err(String::from("upload exceeds 4096 bytes"));
     }
@@ -749,6 +758,9 @@ pub fn csrf_bytes() -> [u8; 16] {
 /// Arm the static-address watchdog. A later boot that never installs an
 /// address copies `CONFIG.BAK` back. DHCP is left to its own fallback.
 pub fn arm_net_pending() -> bool {
+    if crate::sd_files::cleaning() {
+        return false;
+    }
     let static_mode = CURRENT
         .lock()
         .as_ref()
@@ -773,6 +785,9 @@ pub fn net_look() -> bool {
 
 /// Called from the main loop. One card look until a pending file is seen.
 pub fn poll_net_pending() {
+    if crate::sd_files::cleaning() {
+        return;
+    }
     let look = NET_LOOK.load(Ordering::Acquire);
     if look == 2 {
         return;
@@ -876,6 +891,7 @@ pub fn probe_interval_secs() -> u64 {
 /// `cache_size` changed, so the DNS task must restart before the new pool is
 /// reserved. The reap interval is read on each pass and does not need a restart.
 pub fn set_dns_cache(slots: u64, reap_secs: u64) -> Result<bool, String> {
+    refuse_clean()?;
     if slots < config::CACHE_MIN || slots > config::CACHE_MAX {
         return Err(alloc::format!(
             "dns.cache_size: out of bounds ({}..={})",
@@ -936,6 +952,7 @@ pub fn vnc_password() -> String {
 /// Persist the display object and queue a supervisor start or stop. The
 /// caller may hold an FD lock. This does not take the supervisor lock.
 pub fn set_display(vnc: u64, port: u64, password: &str, hdmi: u64) -> Result<(), String> {
+    refuse_clean()?;
     if vnc > 1 {
         return Err(String::from("display.vnc: out of bounds (0..=1)"));
     }
@@ -992,6 +1009,7 @@ pub fn set_display(vnc: u64, port: u64, password: &str, hdmi: u64) -> Result<(),
 /// A repeated start still queues, so a process that gave up can be asked again.
 /// The poll loop applies the command. This does not take the supervisor lock.
 pub fn request_vnc(on: bool) -> Result<(), String> {
+    refuse_clean()?;
     let mut next = CURRENT.lock().clone().unwrap_or_else(default_config);
     next.display.vnc = on;
     let text = serialize_config(&next)?;
@@ -1245,6 +1263,7 @@ pub fn credentials_match(user: &[u8], pass: &[u8]) -> bool {
 /// The password is not logged.
 #[cfg(feature = "first-boot-setup")]
 pub fn commit_setup_password(password: &str) -> Result<(), String> {
+    refuse_clean()?;
     let mut next = {
         let current = CURRENT.lock();
         current.clone().unwrap_or_else(default_config)
@@ -1397,6 +1416,7 @@ fn append_ip(out: &mut [u8], mut used: usize, ip: [u8; 4]) -> Option<usize> {
 }
 
 pub fn add_record(name: &str, record_type: &str, value: &str, ttl: u32) -> Result<(), String> {
+    refuse_clean()?;
     let name = name.trim();
     let value = value.trim();
     if !valid_label(name) || !valid_label(value) {
@@ -1427,6 +1447,7 @@ pub fn add_record(name: &str, record_type: &str, value: &str, ttl: u32) -> Resul
 }
 
 pub fn remove_record(name: &str) -> Result<bool, String> {
+    refuse_clean()?;
     let name = name.trim();
     if name.is_empty() {
         return Err(String::from("invalid record"));
@@ -1449,6 +1470,7 @@ pub fn remove_record(name: &str) -> Result<bool, String> {
 }
 
 fn save_current() -> Result<(), String> {
+    refuse_clean()?;
     let config = CURRENT
         .lock()
         .clone()
@@ -1935,6 +1957,7 @@ pub fn read_block_file() -> Result<Option<String>, String> {
 /// `CONFIG.JSN` is not touched. Creating the file when it is missing does
 /// not delete `BLK.OLD`.
 pub fn store_block_text(text: &str) -> Result<(), String> {
+    refuse_clean()?;
     let pretty = match config::accept_block(text) {
         Ok(pretty) => pretty,
         Err(err) => {

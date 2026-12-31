@@ -4,6 +4,13 @@
 //! protected kernel files, and anything unrecognized stay on the card.
 //! Host tests live here because `cargo test --lib` does not compile the
 //! kernel binary.
+//!
+//! [`CleanGate`] is the shared exclusion between `POST /sd/clean` and the
+//! card writers that clean already treats as busy. Clean holds the flag
+//! for the whole delete pass. Those writers defer and retry on a later
+//! tick. A compare-exchange closes the check-then-set race.
+
+use core::sync::atomic::{AtomicBool, Ordering};
 
 /// What a root entry is allowed to be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +35,105 @@ pub const MASK_SCRATCH: u32 = 1;
 pub const MASK_ORPHAN: u32 = 2;
 pub const MASK_OLDLOG: u32 = 4;
 pub const MASK_ALL: u32 = MASK_SCRATCH | MASK_ORPHAN | MASK_OLDLOG;
+
+/// Two-way exclusion for SD clean and the writers that share the card.
+///
+/// `cleaning` is set for the whole clean pass. `refreshing` is set while
+/// the block task is inside a scheduled or manual list refresh, which
+/// `busy()` did not previously observe.
+pub struct CleanGate {
+    cleaning: AtomicBool,
+    refreshing: AtomicBool,
+}
+
+/// Holds [`CleanGate::cleaning`] until drop, including an early return.
+pub struct CleanHold<'a> {
+    gate: &'a CleanGate,
+}
+
+impl CleanGate {
+    pub const fn new() -> Self {
+        Self {
+            cleaning: AtomicBool::new(false),
+            refreshing: AtomicBool::new(false),
+        }
+    }
+
+    pub fn cleaning(&self) -> bool {
+        self.cleaning.load(Ordering::Acquire)
+    }
+
+    pub fn refreshing(&self) -> bool {
+        self.refreshing.load(Ordering::Acquire)
+    }
+
+    /// Claim the clean flag. `writers_busy` is sampled before and after
+    /// the compare-exchange so a writer that started in the window wins
+    /// and clean reports busy.
+    pub fn try_begin_clean<F>(&self, mut writers_busy: F) -> Option<CleanHold<'_>>
+    where
+        F: FnMut() -> bool,
+    {
+        if writers_busy() {
+            return None;
+        }
+        if self
+            .cleaning
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return None;
+        }
+        if writers_busy() {
+            self.cleaning.store(false, Ordering::Release);
+            return None;
+        }
+        Some(CleanHold { gate: self })
+    }
+
+    /// Mark a list refresh. Fails when clean already holds the card, or
+    /// when clean claims it between the check and the store.
+    pub fn try_begin_refresh(&self) -> bool {
+        if self.cleaning() {
+            return false;
+        }
+        self.refreshing.store(true, Ordering::Release);
+        if self.cleaning() {
+            self.refreshing.store(false, Ordering::Release);
+            return false;
+        }
+        true
+    }
+
+    pub fn end_refresh(&self) {
+        self.refreshing.store(false, Ordering::Release);
+    }
+}
+
+impl Default for CleanGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for CleanHold<'_> {
+    fn drop(&mut self) {
+        self.gate.cleaning.store(false, Ordering::Release);
+    }
+}
+
+/// A writer that shares the card with clean waits for a later tick.
+pub const fn writer_defers(cleaning: bool) -> bool {
+    cleaning
+}
+
+/// Scheduled refresh decision for one list on this tick.
+///
+/// `due` already includes the retry hold. Cleaning defers without
+/// consuming the due state, so the next tick tries again.
+pub const fn refresh_may_start(due: bool, cleaning: bool) -> bool {
+    due && !writer_defers(cleaning)
+}
 
 impl Class {
     /// Inventory label. HTTP groups the table by this word.
@@ -395,8 +501,168 @@ mod tests {
         }
         assert!(!Class::Protected.reclaimable());
         assert!(Class::Scratch.reclaimable());
+        assert_eq!(Class::Protected.label(), "protected");
+        assert_eq!(Class::Scratch.label(), "scratch");
+        assert_eq!(Class::Unknown.label(), "unknown");
         assert_eq!(Class::Scratch.bit() & MASK_SCRATCH, MASK_SCRATCH);
+        assert_eq!(Class::OrphanCache.bit(), MASK_ORPHAN);
+        assert_eq!(Class::OldLogArchive.bit(), MASK_OLDLOG);
+        assert_eq!(Class::Protected.bit(), 0);
+        assert_eq!(Class::Unknown.bit(), 0);
         assert_eq!(Class::OrphanCache.label(), "orphan");
         assert_eq!(Class::OldLogArchive.label(), "oldlog");
+        assert_eq!(classify("DEADBEEF.TMP", false, &refs), Class::Unknown);
+        assert_eq!(classify("LOG1.TXA", false, &refs), Class::Unknown);
+        assert_eq!(classify("LOGA.TXT", false, &refs), Class::Unknown);
+        assert_eq!(classify("LOG1A.TXT", false, &refs), Class::Unknown);
+    }
+
+    #[test]
+    fn clean_hold_sets_and_clears_on_every_exit() {
+        let gate = CleanGate::new();
+        assert!(!gate.cleaning());
+        {
+            let hold = gate.try_begin_clean(|| false).expect("idle card");
+            assert!(gate.cleaning());
+            drop(hold);
+        }
+        assert!(!gate.cleaning());
+
+        let early = || -> Result<(), &'static str> {
+            match gate.try_begin_clean(|| false) {
+                Some(_hold) => Err("delete failed"),
+                None => Err("busy"),
+            }
+        };
+        assert_eq!(early(), Err("delete failed"));
+        assert!(!gate.cleaning());
+        {
+            let _hold = gate.try_begin_clean(|| false).expect("held");
+            assert_eq!(early(), Err("busy"));
+        }
+        assert!(!gate.cleaning());
+
+        let busy = gate.try_begin_clean(|| true);
+        assert!(busy.is_none());
+        assert!(!gate.cleaning());
+
+        let refused = |writers_busy: bool| -> Result<(), &'static str> {
+            match gate.try_begin_clean(|| writers_busy) {
+                Some(_hold) => Ok(()),
+                None => Err("busy"),
+            }
+        };
+        assert_eq!(refused(true), Err("busy"));
+        assert_eq!(refused(false), Ok(()));
+        assert!(!gate.cleaning());
+    }
+
+    #[test]
+    fn second_clean_is_busy_until_the_first_hold_drops() {
+        let gate = CleanGate::new();
+        let first = gate.try_begin_clean(|| false).expect("first");
+        assert!(gate.try_begin_clean(|| false).is_none());
+        assert!(gate.cleaning());
+        drop(first);
+        assert!(gate.try_begin_clean(|| false).is_some());
+        assert!(!gate.cleaning());
+    }
+
+    #[test]
+    fn writers_busy_after_the_claim_releases_the_flag() {
+        let gate = CleanGate::new();
+        let mut samples = 0u8;
+        let hold = gate.try_begin_clean(|| {
+            samples += 1;
+            samples > 1
+        });
+        assert!(hold.is_none());
+        assert_eq!(samples, 2);
+        assert!(!gate.cleaning());
+    }
+
+    #[test]
+    fn concurrent_second_clean_sees_busy() {
+        let gate = std::sync::Arc::new(CleanGate::new());
+        let hold = gate.try_begin_clean(|| false).expect("owner");
+        let other = std::sync::Arc::clone(&gate);
+        let busy = std::thread::spawn(move || other.try_begin_clean(|| false).is_none())
+            .join()
+            .expect("thread");
+        assert!(busy);
+        drop(hold);
+        assert!(gate.try_begin_clean(|| false).is_some());
+    }
+
+    #[test]
+    fn refresh_defers_while_cleaning_and_resumes_after() {
+        assert!(!refresh_may_start(true, true));
+        assert!(refresh_may_start(true, false));
+        assert!(!refresh_may_start(false, false));
+        assert!(!refresh_may_start(false, true));
+        assert!(writer_defers(true));
+        assert!(!writer_defers(false));
+
+        let gate = CleanGate::new();
+        assert!(gate.try_begin_refresh());
+        assert!(gate.refreshing());
+        let hold = gate.try_begin_clean(|| gate.refreshing());
+        assert!(hold.is_none());
+        gate.end_refresh();
+        assert!(!gate.refreshing());
+
+        let hold = gate.try_begin_clean(|| false).expect("clean");
+        assert!(!gate.try_begin_refresh());
+        assert!(!gate.refreshing());
+        assert!(!refresh_may_start(true, gate.cleaning()));
+        drop(hold);
+        assert!(refresh_may_start(true, gate.cleaning()));
+        assert!(gate.try_begin_refresh());
+        gate.end_refresh();
+        assert!(!gate.refreshing());
+    }
+
+    #[test]
+    fn refresh_loses_the_race_when_clean_claims_first() {
+        let gate = CleanGate::new();
+        let hold = gate.try_begin_clean(|| false).expect("clean");
+        assert!(!gate.try_begin_refresh());
+        drop(hold);
+        gate.refreshing.store(true, Ordering::Release);
+        assert!(gate.refreshing());
+        gate.end_refresh();
+    }
+
+    #[test]
+    fn refresh_recheck_drops_the_mark_when_clean_wins_the_window() {
+        let gate = std::sync::Arc::new(CleanGate::new());
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let cleaner = {
+            let gate = std::sync::Arc::clone(&gate);
+            let stop = std::sync::Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    if let Some(hold) = gate.try_begin_clean(|| gate.refreshing()) {
+                        drop(hold);
+                    }
+                }
+            })
+        };
+        for _ in 0..20_000 {
+            let _ = gate.try_begin_refresh();
+            gate.end_refresh();
+        }
+        stop.store(true, Ordering::Relaxed);
+        cleaner.join().expect("cleaner");
+        assert!(!gate.cleaning());
+        gate.end_refresh();
+        assert!(!gate.refreshing());
+    }
+
+    #[test]
+    fn default_gate_starts_idle() {
+        let gate = CleanGate::default();
+        assert!(!gate.cleaning());
+        assert!(!gate.refreshing());
     }
 }

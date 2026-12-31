@@ -262,6 +262,9 @@ fn chunk(kind: u64, offset: u64, total: u64, ptr: u64, len: u64) -> i64 {
     if COPY.lock().is_some() {
         return -3;
     }
+    if offset == 0 && crate::sd_files::cleaning() {
+        return -3;
+    }
     let Some(kind) = upload_kind(kind) else {
         return -4;
     };
@@ -1332,7 +1335,7 @@ fn promote(force: bool) -> i64 {
     if pi5_promote() {
         return -14;
     }
-    if COPY.lock().is_some() || JOB.lock().is_some() {
+    if crate::sd_files::cleaning() || COPY.lock().is_some() || JOB.lock().is_some() {
         return -3;
     }
     let names = kernel_names();
@@ -1371,7 +1374,7 @@ fn rollback() -> i64 {
     if pi5_promote() {
         return -14;
     }
-    if COPY.lock().is_some() || JOB.lock().is_some() {
+    if crate::sd_files::cleaning() || COPY.lock().is_some() || JOB.lock().is_some() {
         return -3;
     }
     let bak = bak_name();

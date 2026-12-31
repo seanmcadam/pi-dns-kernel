@@ -227,7 +227,7 @@ const fn allow_mask(op: Op) -> u16 {
 /// and stays open so DNS op 3 and HTTP ops 4 and 22 keep working.
 pub const fn block_mutate(op: u64) -> Option<Op> {
     match op {
-        0 | 1 | 2 | 6 | 8 | 9 | 13 | 14 | 17 => Some(Op::BlockMutate),
+        0 | 1 | 2 | 6 | 8 | 9 | 13 | 14 | 17 | 24 => Some(Op::BlockMutate),
         19 => Some(Op::BlockPost),
         20 => Some(Op::BlockTake),
         21 => Some(Op::BlockFinish),
@@ -475,13 +475,13 @@ mod tests {
 
     #[test]
     fn block_writes_are_gated_and_reads_are_not() {
-        for op in [0, 1, 2, 6, 8, 9, 13, 14, 17] {
+        for op in [0, 1, 2, 6, 8, 9, 13, 14, 17, 24] {
             assert_eq!(block_mutate(op), Some(Op::BlockMutate), "op {op}");
         }
         assert_eq!(block_mutate(19), Some(Op::BlockPost));
         assert_eq!(block_mutate(20), Some(Op::BlockTake));
         assert_eq!(block_mutate(21), Some(Op::BlockFinish));
-        for op in [3, 4, 5, 7, 10, 11, 12, 15, 16, 18, 22, 99] {
+        for op in [3, 4, 5, 7, 10, 11, 12, 15, 16, 18, 22, 23, 99] {
             assert_eq!(block_mutate(op), None, "op {op}");
         }
         assert!(permit(BLOCK, Op::BlockMutate));

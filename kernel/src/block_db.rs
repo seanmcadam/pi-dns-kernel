@@ -18,6 +18,9 @@ use crate::boot_rec;
 const TMP: &str = "BLKDB.TMP";
 
 static BOOT: AtomicBool = AtomicBool::new(false);
+/// A publish arrived while SD clean held the card. `poll` arms the save
+/// after clean drops the flag.
+static DEFER: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy)]
 struct Job {
@@ -73,7 +76,12 @@ pub fn saving() -> bool {
 pub fn note_published() {
     BOOT.store(false, Ordering::Release);
     if !crate::config_manager::block_wants_table() {
+        DEFER.store(false, Ordering::Release);
         *JOB.lock() = Job::idle();
+        return;
+    }
+    if crate::sd_files::cleaning() {
+        DEFER.store(true, Ordering::Release);
         return;
     }
     arm();
@@ -81,6 +89,7 @@ pub fn note_published() {
 
 /// Forget a save and delete the card image. Used when the lists are dropped.
 pub fn cancel() {
+    DEFER.store(false, Ordering::Release);
     *JOB.lock() = Job::idle();
     BOOT.store(false, Ordering::Release);
     let _ = crate::fs::delete_file(TMP);
@@ -90,6 +99,14 @@ pub fn cancel() {
 /// One chunk of the save. The main loop calls this between DNS polls.
 pub fn poll() {
     crate::block_mem::table().reclaim();
+    if crate::sd_files::cleaning() {
+        return;
+    }
+    if DEFER.swap(false, Ordering::AcqRel) {
+        if crate::config_manager::block_wants_table() {
+            arm();
+        }
+    }
     let job = *JOB.lock();
     if !job.on {
         return;

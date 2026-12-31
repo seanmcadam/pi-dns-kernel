@@ -95,6 +95,21 @@ fn unix_now() -> i64 {
     block(11, 0, 0, 0, 0, 0)
 }
 
+/// Block op 23. Clean holds the card; this pass retries on the next tick.
+fn sd_cleaning() -> bool {
+    block(23, 0, 0, 0, 0, 0) == 1
+}
+
+/// Block op 24. Marks a list refresh so clean can see it. `false` means
+/// clean claimed the card first and this pass should wait.
+fn set_refreshing(on: bool) -> bool {
+    block(24, u64::from(on), 0, 0, 0, 0) == 1
+}
+
+fn refresh_may_start(due: bool) -> bool {
+    blocklist::sd_files::refresh_may_start(due, sd_cleaning())
+}
+
 const NLIST: usize = blocklist::LIST_CAP;
 
 struct Entry {
@@ -798,6 +813,9 @@ fn manual_download(
     if pending.phase != blocklist::download::PHASE_QUEUED {
         return false;
     }
+    if !refresh_may_start(true) {
+        return false;
+    }
     let pairs: Vec<(&str, bool)> = cfg
         .lists
         .iter()
@@ -808,7 +826,11 @@ fn manual_download(
     if !indexes.is_empty() && !net {
         return false;
     }
+    if !set_refreshing(true) {
+        return false;
+    }
     let Some(taken) = download_record(blocklist::download::OP_TAKE) else {
+        let _ = set_refreshing(false);
         return false;
     };
     blocklist::fetch_log::write_download_now(taken.all, &taken.url, log);
@@ -841,6 +863,7 @@ fn manual_download(
         }
     }
     let _ = block(blocklist::download::OP_FINISH, 0, 0, 0, 0, 0);
+    let _ = set_refreshing(false);
     changed
 }
 
@@ -851,6 +874,7 @@ pub extern "C" fn rust_main() -> ! {
     // A task that died mid-fetch leaves the slot running. Clearing that
     // here does not drop a request that is still queued.
     let _ = block(blocklist::download::OP_FINISH, 0, 0, 0, 0, 0);
+    let _ = set_refreshing(false);
     let _ = block(13, 1, 0, 0, 0, 0);
     let mut cfg = load_cfg();
     let mut applied: Option<u64> = None;
@@ -883,6 +907,11 @@ pub extern "C" fn rust_main() -> ! {
             // domain table here would unpublish names that did not change.
             cfg.refresh = loaded.refresh;
             cfg.allow = loaded.allow.clone();
+        }
+        if sd_cleaning() {
+            note_lists(&cfg, &counts, &errors, &next, &stamp);
+            sleep_ms(1000);
+            continue;
         }
         if blocklist::needs_table_reload(
             applied,
@@ -950,6 +979,9 @@ pub extern "C" fn rust_main() -> ! {
                 if !due || (next[i] != 0 && (unix <= 0 || unix < next[i])) || now < hold[i] {
                     continue;
                 }
+                if !refresh_may_start(true) || !set_refreshing(true) {
+                    continue;
+                }
                 if apply_refresh(
                     i,
                     url,
@@ -966,6 +998,7 @@ pub extern "C" fn rust_main() -> ! {
                 ) {
                     changed = true;
                 }
+                let _ = set_refreshing(false);
             }
             // A click during the pass waits until that fetch returns, then
             // runs once. It does not start a second fetch beside this one.
@@ -990,6 +1023,11 @@ pub extern "C" fn rust_main() -> ! {
             pending = true;
         }
         if pending {
+            if sd_cleaning() {
+                note_lists(&cfg, &counts, &errors, &next, &stamp);
+                sleep_ms(1000);
+                continue;
+            }
             let _ = block(13, 1, 0, 0, 0, 0);
             if let Some(next_counts) = publish(&cfg) {
                 counts = next_counts;

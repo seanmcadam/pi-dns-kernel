@@ -206,6 +206,11 @@ pub fn call(op: u64, args: [u64; 5]) -> i64 {
         blocklist::download::OP_TAKE => take_fetch(args[0], args[1]),
         blocklist::download::OP_FINISH => finish_fetch(),
         blocklist::download::OP_READ => read_fetch(args[0], args[1]),
+        // SD clean exclusion. Op 23 is a read of the clean flag. Op 24
+        // marks a list refresh so clean can see a download `busy()` did
+        // not previously cover.
+        23 => i64::from(crate::sd_files::cleaning()),
+        24 => i64::from(crate::sd_files::set_refreshing(args[0] != 0)),
         _ => -22,
     }
 }
@@ -239,6 +244,9 @@ fn post_fetch(kind: u64, ptr: u64, len: u64) -> i64 {
             Err(_) => return blocklist::download::BAD,
         }
     };
+    if crate::sd_files::cleaning() {
+        return blocklist::download::POST_BUSY;
+    }
     FETCH.lock().post(caller, all, url)
 }
 
@@ -246,6 +254,9 @@ fn take_fetch(ptr: u64, cap: u64) -> i64 {
     let need = blocklist::download::RECORD_MAX as u64;
     if cap < need || !crate::mmu::user_write_ok(ptr, need) {
         return -14;
+    }
+    if crate::sd_files::cleaning() {
+        return 0;
     }
     let mut tmp = [0u8; blocklist::download::RECORD_MAX];
     let rc = FETCH.lock().take(crate::percpu::slot(), &mut tmp);
@@ -597,6 +608,9 @@ fn write_file(name_ptr: u64, name_len: u64, buf: u64, len: u64, flags: u64) -> i
         return -22;
     };
     let name = name.trim_end_matches('\0');
+    if crate::sd_files::cleaning() {
+        return -16;
+    }
     if name != blocklist::TEMP_NAME && name != blocklist::INDEX_NAME && !name.ends_with(".NFO") {
         return -22;
     }
@@ -632,6 +646,9 @@ fn swing(from_ptr: u64, from_len: u64, to_ptr: u64, to_len: u64) -> i64 {
     };
     let from = from.trim_end_matches('\0');
     let to = to.trim_end_matches('\0');
+    if crate::sd_files::cleaning() {
+        return -16;
+    }
     if from != blocklist::TEMP_NAME {
         return -22;
     }
