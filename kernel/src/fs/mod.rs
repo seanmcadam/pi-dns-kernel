@@ -194,6 +194,12 @@ pub fn write_config(data: &str) -> Result<(), String> {
 /// Write `data` to a temp name, then swing the directory entry onto `name`.
 /// A power loss leaves either the previous file or `CFG.OLD` / `LOGC.OLD`.
 pub fn replace_file(name: &str, data: &[u8]) -> Result<(), FsError> {
+    if crate::sd_files::cleaning() {
+        return Err(FsError::Io {
+            op: "replace",
+            detail: String::from("busy"),
+        });
+    }
     let (tmp, old) = scratch(name).ok_or_else(|| FsError::Io {
         op: "replace",
         detail: String::from("unsupported name"),

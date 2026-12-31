@@ -6,12 +6,32 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use blocklist::sd_files::{self, Refs};
+use blocklist::sd_files::{self, CleanGate, Refs};
 
 const EBUSY: i64 = -16;
 const EINVAL: i64 = -4;
 const EIO: i64 = -5;
 const EFAULT: i64 = -2;
+
+/// Card exclusion shared with the writers `busy()` already watched.
+/// Clean holds `cleaning` for the whole delete pass. The block task
+/// sets `refreshing` around a list download.
+static GATE: CleanGate = CleanGate::new();
+
+/// True while `clean()` is deleting. Writers retry on a later tick.
+pub fn cleaning() -> bool {
+    GATE.cleaning()
+}
+
+/// Block task only. Marks a scheduled or manual list refresh.
+pub fn set_refreshing(on: bool) -> bool {
+    if on {
+        GATE.try_begin_refresh()
+    } else {
+        GATE.end_refresh();
+        true
+    }
+}
 
 /// HTTP-only. Op 0 copies inventory text at an offset. Op 1 deletes the
 /// categories in `mask` and returns the count removed.
@@ -26,12 +46,17 @@ pub fn syscall(args: [u64; 6]) -> i64 {
     }
 }
 
-fn busy() -> bool {
+fn writers_busy() -> bool {
     !crate::fw::idle()
         || crate::block_db::saving()
         || crate::block_tab::loading()
         || !crate::block_tab::fetch_idle()
         || crate::config_manager::net_look()
+        || GATE.refreshing()
+}
+
+fn busy() -> bool {
+    cleaning() || writers_busy()
 }
 
 fn inventory_copy(ptr: u64, cap: u64, offset: u64) -> i64 {
@@ -104,9 +129,9 @@ fn clean(mask: u32) -> i64 {
     if mask == 0 || mask & !sd_files::MASK_ALL != 0 {
         return EINVAL;
     }
-    if busy() {
+    let Some(_hold) = GATE.try_begin_clean(writers_busy) else {
         return EBUSY;
-    }
+    };
     let mut names: Vec<String> = Vec::new();
     let text = inventory_text();
     for line in text.lines() {
@@ -129,7 +154,7 @@ fn clean(mask: u32) -> i64 {
     }
     let mut deleted = 0i64;
     for name in names {
-        if busy() {
+        if writers_busy() {
             return EBUSY;
         }
         match delete_one(&name, mask) {
