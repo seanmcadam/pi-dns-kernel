@@ -1,5 +1,7 @@
 # Build artifacts
 target/
+lcov.info
+
 boot/kernel8.img
 boot/kernel8.asm
 qemu/*.txt
