@@ -1681,6 +1681,10 @@ static SCAN_LIVE: AtomicBool = AtomicBool::new(false);
 /// `HDMI_STATE`. A failed apply leaves this clear so the firmware probe
 /// stays the authority.
 static NATIVE_OK: AtomicBool = AtomicBool::new(false);
+/// One EDID mailbox refresh per transition to a driving console.
+/// `publish_native_status` and post-boot recovery success can both fire
+/// on the same takeover; the second call must not read EDID again.
+static DIAG_REFRESHED: AtomicBool = AtomicBool::new(false);
 
 struct ScanEarly {
     line: [[u8; 80]; 3],
@@ -2736,8 +2740,11 @@ fn refresh_live_status() {
 }
 
 /// Re-read EDID into `hdmi_diag` after a successful bring-up. GET tags
-/// only. Does not rewrite the boot log lines.
+/// only. Does not rewrite the boot log lines. Runs once per transition.
 fn refresh_diag_after_success() {
+    if DIAG_REFRESHED.swap(true, Ordering::AcqRel) {
+        return;
+    }
     crate::boot::keepalive();
     let (code, fw_w, fw_h) = read_phys_size();
     let (fw_width, fw_height) = if code == REQ_OK {
