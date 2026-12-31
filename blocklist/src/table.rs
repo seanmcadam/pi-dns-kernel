@@ -11,7 +11,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering
 
 use crate::compact::{
     self, half_bytes, live_append, live_contains_half, live_count_half, live_generation,
-    live_install, live_open, live_publish, live_published_half, live_seal, Published,
+    live_install, live_open, live_publish, live_published_half, live_rebuild_progress, live_seal,
+    Published, STAGE_SEALED,
 };
 use crate::pool::Pool;
 
@@ -308,7 +309,6 @@ impl LiveTable {
     /// halves instead of keeping an empty 40-byte table.
     pub fn finish_publish(&self) -> bool {
         let idx = self.inactive();
-        self.shrink_open();
         let Some(half) = self.half_slice(idx) else {
             return false;
         };
@@ -316,6 +316,15 @@ impl LiveTable {
         if gen == 0 || gen.is_multiple_of(2) {
             return false;
         }
+        // An append or mid-sort half is not a table. Publishing it used to
+        // swap in an odd generation, and a zero count unloaded the live list.
+        if live_rebuild_progress(half, 0).0 != STAGE_SEALED {
+            return false;
+        }
+        self.shrink_open();
+        let Some(half) = self.half_slice(idx) else {
+            return false;
+        };
         if sealed_count(half) == 0 {
             self.unload();
             return true;
@@ -324,6 +333,12 @@ impl LiveTable {
             return false;
         };
         live_publish(half);
+        let Some(half) = self.half_slice(idx) else {
+            return false;
+        };
+        if live_generation(half) == 0 || !live_generation(half).is_multiple_of(2) {
+            return false;
+        }
         self.swap_to(idx);
         true
     }
@@ -524,6 +539,24 @@ mod tests {
         table.reclaim();
     }
 
+    fn hash_normalized(name: &str) -> u64 {
+        let mut buf = [0u8; 253];
+        let len = crate::normalize_into(name, &mut buf).expect(name);
+        let text = core::str::from_utf8(&buf[..len]).expect("normalized");
+        name_hash(text)
+    }
+
+    fn max_name() -> std::string::String {
+        // 63 + 63 + 63 + 61 plus three dots is the 253-octet DNS limit.
+        std::format!(
+            "{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(61)
+        )
+    }
+
     #[test]
     fn empty_table_fails_open_and_uses_no_half() {
         let (_buf, table) = table(64 * 1024);
@@ -686,5 +719,368 @@ mod tests {
         assert!(stored > 0);
         assert!(table.lookup(name_hash("keep.example")));
         assert_eq!(table.count(), 1);
+    }
+
+    #[test]
+    fn unbound_table_is_not_ready_and_fails_open() {
+        let table = LiveTable::empty();
+        assert!(!table.ready());
+        assert!(!table.begin(1));
+        assert!(!table.lookup(name_hash("ads.example")));
+        assert_eq!(table.count(), 0);
+        assert!(table.published_copy(|_| ()).is_none());
+        assert!(table.published_meta().is_none());
+        assert!(table.open_half().is_none());
+        assert!(!table.grow_inactive());
+        assert!(!table.ensure_slots(8));
+        assert!(!table.append(1));
+        assert!(table.seal_step(1));
+        assert!(!table.finish_publish());
+        assert!(!table.install_open(0));
+        assert!(table.boot_body_mut().is_none());
+        table.unload();
+        assert_eq!(table.pool_size(), 0);
+    }
+
+    #[test]
+    fn single_entry_lookup_and_published_meta() {
+        let (_buf, table) = table(64 * 1024);
+        assert!(table.ready());
+        assert!(table.pool_size() > 0);
+        fill(&table, &["one.example"]);
+        assert!(table.lookup(name_hash("one.example")));
+        assert!(!table.lookup(name_hash("two.example")));
+        assert_eq!(table.count(), 1);
+        let meta = table.published_meta().expect("published");
+        assert_eq!(meta.2, 1);
+        let hashes = table
+            .published_copy(|cur| cur.hashes.to_vec())
+            .expect("copy");
+        assert_eq!(hashes, std::vec![name_hash("one.example")]);
+        assert!(table.active_half_len() >= compact::HALF_HEAD);
+        assert!(table.allocated() > 0);
+    }
+
+    #[test]
+    fn duplicates_collapse_and_zero_hash_matches_one() {
+        let (_buf, table) = table(64 * 1024);
+        assert!(table.begin(4));
+        assert!(table.append(name_hash("dup.example")));
+        assert!(table.append(name_hash("dup.example")));
+        assert!(table.append(0));
+        assert!(table.append(1));
+        assert!(table.publish_open());
+        assert_eq!(table.count(), 2);
+        assert!(table.lookup(name_hash("dup.example")));
+        assert!(table.lookup(0));
+        assert!(table.lookup(1));
+        assert!(!table.lookup(2));
+    }
+
+    #[test]
+    fn mixed_case_and_trailing_dot_share_one_hash() {
+        let (_buf, table) = table(64 * 1024);
+        let stored = hash_normalized("Ads.Example.COM.");
+        assert_eq!(stored, hash_normalized("ads.example.com"));
+        fill(&table, &["ads.example.com"]);
+        assert!(table.lookup(stored));
+        assert!(table.lookup(hash_normalized("ADS.EXAMPLE.COM")));
+        assert!(!table.lookup(hash_normalized("cdn.ads.example.com")));
+        assert!(!table.lookup(hash_normalized("example.com")));
+    }
+
+    #[test]
+    fn suffix_and_wildcard_text_are_not_table_hits() {
+        let (_buf, table) = table(64 * 1024);
+        fill(&table, &["example.com"]);
+        assert!(table.lookup(hash_normalized("example.com")));
+        assert!(!table.lookup(hash_normalized("a.example.com")));
+        assert!(!table.lookup(hash_normalized("notexample.com")));
+        assert!(crate::normalize_into("*.example.com", &mut [0u8; 253]).is_none());
+        assert!(crate::normalize_into("||example.com^", &mut [0u8; 253]).is_none());
+    }
+
+    #[test]
+    fn max_length_name_round_trips_and_longer_is_rejected() {
+        let (_buf, table) = table(64 * 1024);
+        let name = max_name();
+        assert_eq!(name.len(), 253);
+        let hash = hash_normalized(&name);
+        fill(&table, &[name.as_str()]);
+        assert!(table.lookup(hash));
+        assert_eq!(table.count(), 1);
+        let too_long = std::format!("{name}e");
+        assert_eq!(too_long.len(), 254);
+        assert!(crate::normalize_into(&too_long, &mut [0u8; 253]).is_none());
+        let long_label = std::format!("{}.example", "a".repeat(64));
+        assert!(crate::normalize_into(&long_label, &mut [0u8; 253]).is_none());
+    }
+
+    #[test]
+    fn reload_replaces_the_published_set() {
+        let (_buf, table) = table(64 * 1024);
+        fill(&table, &["old.example", "keep.example"]);
+        fill(&table, &["new.example"]);
+        assert!(!table.lookup(name_hash("old.example")));
+        assert!(!table.lookup(name_hash("keep.example")));
+        assert!(table.lookup(name_hash("new.example")));
+        assert_eq!(table.count(), 1);
+        table.unload();
+        table.reclaim();
+        assert_eq!(table.count(), 0);
+        fill(&table, &["again.example"]);
+        assert!(table.lookup(name_hash("again.example")));
+    }
+
+    #[test]
+    fn begin_reuses_a_half_that_already_fits_and_ensure_slots_grows() {
+        let (_buf, table) = table(64 * 1024);
+        assert!(table.begin(8));
+        let first = table.open_half().expect("open").len();
+        assert!(table.begin(1));
+        assert_eq!(table.open_half().expect("reuse").len(), first);
+        assert!(table.ensure_slots(1));
+        assert!(table.ensure_slots(200));
+        assert!(table.open_half().expect("grown").len() > first);
+        assert!(table.append(name_hash("grown.example")));
+        assert!(table.publish_open());
+        assert!(table.lookup(name_hash("grown.example")));
+    }
+
+    #[test]
+    fn seal_step_is_resumable_and_open_half_tracks_the_rebuild() {
+        let (_buf, table) = table(64 * 1024);
+        fill(&table, &["live.example"]);
+        assert!(table.begin(32));
+        for i in 0..20 {
+            let name = std::format!("s{i}.example");
+            assert!(table.append(name_hash(&name)));
+        }
+        assert!(table.open_half().is_some());
+        assert!(table.lookup(name_hash("live.example")));
+        let mut steps = 0;
+        while !table.seal_step(1) {
+            steps += 1;
+            assert!(steps < 10_000);
+            assert!(table.lookup(name_hash("live.example")));
+        }
+        assert!(steps > 0);
+        assert!(table.finish_publish());
+        assert!(!table.lookup(name_hash("live.example")));
+        assert!(table.lookup(name_hash("s0.example")));
+        assert_eq!(table.count(), 20);
+    }
+
+    #[test]
+    fn finish_publish_before_seal_does_not_drop_the_live_list() {
+        let (_buf, table) = table(64 * 1024);
+        fill(&table, &["live.example"]);
+        assert!(table.begin(2));
+        assert!(table.append(name_hash("next.example")));
+        assert!(!table.finish_publish());
+        assert!(table.lookup(name_hash("live.example")));
+        assert!(!table.lookup(name_hash("next.example")));
+        assert_eq!(table.count(), 1);
+        assert!(table.begin(1));
+        assert!(!table.finish_publish());
+        assert!(table.lookup(name_hash("live.example")));
+        assert_eq!(table.count(), 1);
+        assert!(table.append(name_hash("next.example")));
+        assert!(table.publish_open());
+        assert!(table.lookup(name_hash("next.example")));
+        assert!(!table.lookup(name_hash("live.example")));
+    }
+
+    #[test]
+    fn install_open_zero_unloads_and_bad_counts_fail() {
+        let (_buf, table) = table(64 * 1024);
+        fill(&table, &["saved.example"]);
+        assert!(!table.install_open(1));
+        assert!(table.boot_prepare(0));
+        assert!(table.install_open(0));
+        table.reclaim();
+        assert_eq!(table.count(), 0);
+        assert!(!table.lookup(name_hash("saved.example")));
+        assert!(table.boot_prepare(2));
+        assert!(!table.install_open(10_000));
+        assert_eq!(table.count(), 0);
+    }
+
+    #[test]
+    fn capacity_and_count_overflow_leave_the_published_half() {
+        let (_buf, table) = table(4096);
+        fill(&table, &["keep.example"]);
+        assert!(!table.begin(usize::MAX));
+        assert!(!table.boot_prepare(u64::MAX));
+        assert!(table.lookup(name_hash("keep.example")));
+        assert_eq!(table.count(), 1);
+        assert!(!table.ensure_slots(usize::MAX));
+        assert!(table.lookup(name_hash("keep.example")));
+    }
+
+    #[test]
+    fn tiny_pool_stays_ready_and_refuses_a_rebuild() {
+        let mut buf = [0u8; 8];
+        let table = LiveTable::empty();
+        unsafe {
+            table.init(buf.as_mut_ptr(), buf.as_mut_ptr().add(buf.len()));
+        }
+        assert!(table.ready());
+        assert_eq!(table.pool_size(), 0);
+        assert!(!table.begin(1));
+        assert_eq!(table.count(), 0);
+    }
+
+    #[test]
+    fn readers_block_reclaim_and_begin_until_the_lookup_finishes() {
+        let (_buf, table) = table(64 * 1024);
+        fill(&table, &["held.example"]);
+        table.published_copy(|_| {
+            assert!(!table.reclaim());
+            assert!(!table.begin(2));
+            assert!(table.lookup(name_hash("held.example")));
+        });
+        assert!(table.reclaim());
+        assert!(table.begin(2));
+    }
+
+    #[test]
+    fn concurrent_publish_waits_for_an_in_flight_lookup() {
+        let buf = std::vec![0u8; 64 * 1024].into_boxed_slice();
+        let start = buf.as_ptr() as usize;
+        let table = std::sync::Arc::new(LiveTable::empty());
+        unsafe {
+            table.init(start as *mut u8, (start + buf.len()) as *mut u8);
+        }
+        fill(&table, &["old.example"]);
+        assert!(table.begin(1));
+        assert!(table.append(name_hash("new.example")));
+        let reader = table.clone();
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = started.clone();
+        let handle = std::thread::spawn(move || {
+            reader.published_copy(|_| {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            });
+        });
+        while !started.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        assert!(table.publish_open());
+        handle.join().expect("reader");
+        table.reclaim();
+        assert!(table.lookup(name_hash("new.example")));
+        assert!(!table.lookup(name_hash("old.example")));
+        drop(buf);
+    }
+
+    #[test]
+    fn pool_lock_serializes_size_and_used() {
+        let (_buf, table) = table(64 * 1024);
+        fill(&table, &["lock.example"]);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..200 {
+                        assert!(table.pool_size() > 0);
+                        let _ = table.pool_used();
+                        let _ = table.lookup(name_hash("lock.example"));
+                    }
+                });
+            }
+        });
+        assert!(table.lookup(name_hash("lock.example")));
+    }
+
+    #[test]
+    fn append_after_a_full_seal_does_not_corrupt_the_published_half() {
+        let (_buf, table) = table(4096);
+        fill(&table, &["keep.example"]);
+        assert!(table.begin(1));
+        assert!(table.append(name_hash("late.example")));
+        while !table.seal_step(compact::SEAL_OPS) {}
+        let appended = table.append(name_hash("later.example"));
+        assert!(table.lookup(name_hash("keep.example")));
+        assert!(!appended);
+        assert_eq!(table.count(), 1);
+        assert!(table.lookup(name_hash("keep.example")));
+    }
+
+    #[test]
+    fn publish_open_repeats_seal_when_one_budget_is_not_enough() {
+        let (_buf, table) = table(2 * 1024 * 1024);
+        assert!(table.begin(20_000));
+        let mut i = 0u64;
+        while i < 20_000 {
+            assert!(table.append(i + 1));
+            i += 1;
+        }
+        assert!(!table.seal_step(1));
+        assert!(table.publish_open());
+        assert_eq!(table.count(), 20_000);
+        assert!(table.lookup(1));
+        assert!(table.lookup(20_000));
+    }
+
+    #[test]
+    fn finish_publish_without_an_open_half_fails() {
+        let (_buf, table) = table(64 * 1024);
+        assert!(!table.finish_publish());
+        fill(&table, &["one.example"]);
+        assert!(!table.finish_publish());
+        assert!(table.lookup(name_hash("one.example")));
+        assert!(!table.grow_inactive());
+        assert!(!table.ensure_slots(8));
+        table.unload();
+        table.reclaim();
+        assert!(!table.finish_publish());
+    }
+
+    #[test]
+    fn shrink_oom_keeps_the_sealed_names() {
+        let (_buf, table) = table(12 * 1024);
+        assert!(table.begin(400));
+        let mut i = 0u64;
+        while i < 200 {
+            if !table.append(i + 1) {
+                break;
+            }
+            i += 1;
+        }
+        assert!(i > 0);
+        while !table.seal_step(compact::SEAL_OPS) {}
+        assert!(table.finish_publish());
+        assert_eq!(table.count(), i);
+        assert!(table.lookup(1));
+    }
+
+    #[test]
+    fn boot_helpers_fail_before_prepare_and_when_unready() {
+        let unbound = LiveTable::empty();
+        assert!(!unbound.boot_prepare(1));
+        assert!(!unbound.install_open(1));
+        assert!(unbound.boot_body_mut().is_none());
+        let (_buf, table) = table(64 * 1024);
+        assert!(!table.install_open(1));
+        assert!(table.boot_prepare(1));
+        assert!(table.boot_body_mut().is_some());
+        assert!(table.grow_inactive());
+        assert!(table.ensure_slots(1));
+    }
+
+    #[test]
+    fn shrink_keeps_every_unique_hash_after_duplicates() {
+        let (_buf, table) = table(64 * 1024);
+        assert!(table.begin(64));
+        for _ in 0..40 {
+            assert!(table.append(name_hash("same.example")));
+        }
+        assert!(table.append(name_hash("other.example")));
+        assert!(table.publish_open());
+        assert_eq!(table.count(), 2);
+        assert!(table.lookup(name_hash("same.example")));
+        assert!(table.lookup(name_hash("other.example")));
+        assert!(table.active_half_len() < compact::half_bytes(64).unwrap());
     }
 }

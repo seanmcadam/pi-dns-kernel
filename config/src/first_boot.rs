@@ -417,4 +417,172 @@ mod tests {
             Err(SubmitError::Inactive)
         );
     }
+
+    #[test]
+    fn error_text_covers_every_variant() {
+        assert_eq!(PasswordError::Empty.text(), "password: empty");
+        assert_eq!(PasswordError::TooShort.text(), "password: too short");
+        assert_eq!(PasswordError::TooLong.text(), "password: too long");
+        assert_eq!(
+            PasswordError::NotPrintable.text(),
+            "password: out of bounds"
+        );
+        assert_eq!(
+            PasswordError::IsAdmin.text(),
+            "password: admin is not allowed"
+        );
+        assert_eq!(
+            PasswordError::ReusesToken.text(),
+            "password: must not reuse the setup token"
+        );
+        assert_eq!(SubmitError::Inactive.text(), "setup is not active");
+        assert_eq!(SubmitError::BadToken.text(), "setup token rejected");
+        assert_eq!(
+            SubmitError::Password(PasswordError::Empty).text(),
+            "password: empty"
+        );
+        assert_eq!(
+            SubmitError::Password(PasswordError::TooLong).text(),
+            "password: too long"
+        );
+        assert_eq!(
+            SubmitError::Password(PasswordError::NotPrintable).text(),
+            "password: out of bounds"
+        );
+    }
+
+    #[test]
+    fn password_boundaries_and_printable_range() {
+        let token = b"00112233445566778899aabbccddeeff";
+        let min = "a".repeat(PASSWORD_MIN);
+        let max = "b".repeat(SECRET_MAX);
+        assert!(validate_password(&min, token).is_ok());
+        assert!(validate_password(&max, token).is_ok());
+        assert_eq!(
+            validate_password(&"c".repeat(PASSWORD_MIN - 1), token),
+            Err(PasswordError::TooShort)
+        );
+        assert_eq!(validate_password(" spaceok", token), Ok(()));
+        assert_eq!(validate_password("tilde~~1", token), Ok(()));
+        assert_eq!(
+            validate_password("del\u{7f}pass", token),
+            Err(PasswordError::NotPrintable)
+        );
+        assert_eq!(
+            validate_password("tab\tpass", token),
+            Err(PasswordError::NotPrintable)
+        );
+        assert!(!token_matches(token, b""));
+        assert!(!token_matches(b"", token));
+    }
+
+    #[test]
+    fn store_password_rejects_bad_documents_and_inserts_a_missing_field() {
+        let too_long = "p".repeat(AUTH_SECRET_MAX + 1);
+        let err = store_password(&sample(), &too_long).unwrap_err();
+        assert_eq!(err.path, "http.password");
+        assert_eq!(err.message, "out of bounds");
+        let max = "q".repeat(SECRET_MAX);
+        assert!(store_password(&sample(), &max).is_ok());
+        let over_schema = "q".repeat(SECRET_MAX + 1);
+        let err = store_password(&sample(), &over_schema).unwrap_err();
+        assert_eq!(err.path, "http.password");
+        assert_eq!(err.message, "out of bounds");
+
+        let err = store_password("{", "correct1").unwrap_err();
+        assert_eq!(err.message, "malformed json");
+        let err = store_password("[]", "correct1").unwrap_err();
+        assert_eq!(err.path, "$");
+        assert_eq!(err.message, "expected object");
+        let err = store_password("{\"version\":1}", "correct1").unwrap_err();
+        assert_eq!(err.path, "http");
+        assert_eq!(err.message, "missing field");
+        let err = store_password(
+            r#"{"version":1,"network":{"mode":"dhcp","ip":"10.0.2.15","netmask":"255.255.255.0","gateway":"10.0.2.2","timeout_ms":3000},"dns":{"cache_size":1024,"cache_reap_interval_secs":5,"upstreams":["8.8.8.8"],"blocklist":[],"records":[]},"http":"nope","display":{"vnc":0,"vnc_port":5900,"vnc_password":"","hdmi":0}}"#,
+            "correct1",
+        )
+        .unwrap_err();
+        assert_eq!(err.path, "http");
+        assert_eq!(err.message, "expected object");
+
+        let without = sample().replace(",\"password\":\"admin\"", "");
+        let stored = store_password(&without, "inserted1").unwrap();
+        assert!(stored.contains("\"password\": \"inserted1\""));
+        crate::accept_main(&stored).unwrap();
+
+        let err = store_password(&sample(), "").unwrap_err();
+        assert_eq!(err.path, "http.password");
+        assert_eq!(err.message, "out of bounds");
+    }
+
+    #[test]
+    fn posted_setup_missing_keys_and_malformed_forms() {
+        let (token, password) = posted_setup("").unwrap();
+        assert_eq!(token, "");
+        assert_eq!(password, "");
+        let (token, password) = posted_setup("token=abc").unwrap();
+        assert_eq!(token, "abc");
+        assert_eq!(password, "");
+        let (token, password) = posted_setup("password=hello+world").unwrap();
+        assert_eq!(token, "");
+        assert_eq!(password, "hello world");
+        let err = posted_setup("token=%ZZ&password=ok").unwrap_err();
+        assert_eq!(err.message, "malformed form");
+        let err = posted_setup("token=%2&password=ok").unwrap_err();
+        assert_eq!(err.message, "malformed form");
+        let long = std::format!("password={}", "a".repeat(crate::UPLOAD_MAX + 1));
+        let err = posted_setup(&long).unwrap_err();
+        assert!(err.message.contains("upload exceeds"));
+    }
+
+    #[test]
+    fn default_document_rejects_an_overlong_password() {
+        let err = default_document(&"z".repeat(AUTH_SECRET_MAX + 1)).unwrap_err();
+        assert_eq!(err.path, "http.password");
+        assert!(default_document(&"y".repeat(SECRET_MAX)).is_ok());
+    }
+
+    #[test]
+    fn routes_cover_setup_gone_and_inactive_html() {
+        assert_eq!(route(false, "/setup", false), Route::SetupGone);
+        assert_eq!(route(false, "/config", true), Route::Admin);
+        assert_eq!(route(true, "/", true), Route::RedirectSetup);
+        assert_eq!(route(true, "/", false), Route::RefuseSetup);
+    }
+
+    #[test]
+    fn submit_reports_empty_long_and_unprintable_passwords() {
+        let raw = [0x11u8; TOKEN_BYTES];
+        let mut session = Session::begin(&raw);
+        let token = session.token().to_vec();
+        assert_eq!(
+            session.submit(&token, ""),
+            Err(SubmitError::Password(PasswordError::Empty))
+        );
+        let long = "a".repeat(SECRET_MAX + 1);
+        assert_eq!(
+            session.submit(&token, &long),
+            Err(SubmitError::Password(PasswordError::TooLong))
+        );
+        assert_eq!(
+            session.submit(&token, "bad\npass"),
+            Err(SubmitError::Password(PasswordError::NotPrintable))
+        );
+        assert!(session.is_active());
+        session.submit(&token, "correct1").unwrap();
+        assert!(!session.is_active());
+    }
+
+    #[test]
+    fn needs_setup_reads_the_stored_password_when_enabled() {
+        assert!(password_configured("correct-horse"));
+        assert!(!password_configured(""));
+        if enabled() {
+            assert!(needs_setup(true, ""));
+            assert!(!needs_setup(true, "correct-horse"));
+        } else {
+            assert!(!needs_setup(true, ""));
+            assert!(!enabled());
+        }
+    }
 }

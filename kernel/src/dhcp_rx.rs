@@ -355,7 +355,9 @@ pub fn verdict(frame: &[u8], mac: &[u8; 6]) -> Verdict {
     if !boot_reply(frame) {
         return Verdict::Ignore;
     }
-    if frame[70..76] == *mac {
+    let ihl = (frame[14] & 0x0f) as usize * 4;
+    let chaddr = 14 + ihl + 8 + 28;
+    if frame[chaddr..chaddr + 6] == *mac {
         note_ntp(frame);
         Verdict::Pass
     } else {
@@ -809,6 +811,281 @@ mod tests {
         assert!(!omit_slirp_dns([172, 18, 50, 10], [172, 18, 3, 137]));
     }
 
+    fn offer() -> ([u8; FRAME_MAX], usize) {
+        let mut frame = [0u8; FRAME_MAX];
+        let n = write_offer(&mut frame, &PHOTO_MAC, &PHOTO_MAC, 0x1111_2222);
+        assert_eq!(n, 316);
+        (frame, n)
+    }
+
+    fn with_options(options: &[u8]) -> [u8; FRAME_MAX] {
+        let (mut frame, _) = offer();
+        for byte in &mut frame[42 + 240..] {
+            *byte = 0;
+        }
+        frame[42 + 240..42 + 240 + options.len()].copy_from_slice(options);
+        frame
+    }
+
+    #[test]
+    fn truncated_and_malformed_frames_are_ignored() {
+        let (frame, n) = offer();
+        assert_eq!(verdict(&[], &PHOTO_MAC), Verdict::Ignore);
+        assert_eq!(verdict(&frame[..20], &PHOTO_MAC), Verdict::Ignore);
+        assert_eq!(verdict(&frame[..281], &PHOTO_MAC), Verdict::Ignore);
+        assert_eq!(verdict(&frame[..n - 1], &PHOTO_MAC), Verdict::Pass);
+        let mut bad = frame;
+        bad[12] = 0x86;
+        bad[13] = 0xdd;
+        assert_eq!(verdict(&bad[..n], &PHOTO_MAC), Verdict::Ignore);
+        bad = frame;
+        bad[14] = 0x65;
+        assert_eq!(verdict(&bad[..n], &PHOTO_MAC), Verdict::Ignore);
+        bad = frame;
+        bad[14] = 0x44;
+        assert_eq!(verdict(&bad[..n], &PHOTO_MAC), Verdict::Ignore);
+        bad = frame;
+        bad[23] = 6;
+        assert_eq!(verdict(&bad[..n], &PHOTO_MAC), Verdict::Ignore);
+        bad = frame;
+        bad[34] = 0;
+        bad[35] = 68;
+        assert_eq!(verdict(&bad[..n], &PHOTO_MAC), Verdict::Ignore);
+        bad = frame;
+        bad[42] = 1;
+        assert_eq!(verdict(&bad[..n], &PHOTO_MAC), Verdict::Ignore);
+        bad = frame;
+        bad[42 + 236] = 0;
+        assert_eq!(verdict(&bad[..n], &PHOTO_MAC), Verdict::Ignore);
+        let mut small = [0u8; 16];
+        assert_eq!(write_offer(&mut small, &PHOTO_MAC, &PHOTO_MAC, 1), 0);
+        assert_eq!(
+            write_gateway_arp(
+                &mut small,
+                &PHOTO_MAC,
+                [1, 2, 3, 4],
+                &VRRP_MAC,
+                [1, 2, 3, 1]
+            ),
+            0
+        );
+        assert_eq!(
+            write_gateway_request(&mut small, &PHOTO_MAC, [1, 2, 3, 4], [1, 2, 3, 1]),
+            0
+        );
+    }
+
+    #[test]
+    fn ipv4_header_options_still_classify_the_bootreply() {
+        let (frame, n) = offer();
+        let mut wide = [0u8; FRAME_MAX];
+        wide[..14].copy_from_slice(&frame[..14]);
+        wide[14..34].copy_from_slice(&frame[14..34]);
+        wide[14] = 0x46;
+        wide[16] = 0x01;
+        wide[17] = 0x32;
+        wide[38..38 + (n - 34)].copy_from_slice(&frame[34..n]);
+        let wide_len = n + 4;
+        assert_eq!(verdict(&wide[..wide_len], &PHOTO_MAC), Verdict::Pass);
+        assert_eq!(verdict(&wide[..40], &PHOTO_MAC), Verdict::Ignore);
+        assert_eq!(verdict(&wide[..285], &PHOTO_MAC), Verdict::Ignore);
+        assert_eq!(verdict(&wide[..286], &PHOTO_MAC), Verdict::Pass);
+        wide[74] ^= 1;
+        assert_eq!(verdict(&wide[..wide_len], &PHOTO_MAC), Verdict::DropChaddr);
+    }
+
+    #[test]
+    fn wrong_xid_still_passes_when_chaddr_matches() {
+        let mut frame = [0u8; FRAME_MAX];
+        let n = write_offer(&mut frame, &PHOTO_MAC, &PHOTO_MAC, 0);
+        assert_eq!(verdict(&frame[..n], &PHOTO_MAC), Verdict::Pass);
+        let n = write_offer(&mut frame, &PHOTO_MAC, &PHOTO_MAC, u32::MAX);
+        assert_eq!(&frame[46..50], &[0xff, 0xff, 0xff, 0xff]);
+        assert_eq!(verdict(&frame[..n], &PHOTO_MAC), Verdict::Pass);
+        frame[42] = 3;
+        assert_eq!(verdict(&frame[..n], &PHOTO_MAC), Verdict::Ignore);
+    }
+
+    #[test]
+    fn option_overflow_pad_duplicate_and_missing_dns() {
+        let mut out = [[0u8; 4]; 4];
+        let (frame, n) = offer();
+        assert_eq!(dns_from_bootreply(&frame[..n], &mut out), 1);
+        assert_eq!(out[0], [192, 168, 1, 1]);
+        assert_eq!(dns_from_bootreply(&frame[..n], &mut []), 0);
+        assert_eq!(dns_from_bootreply(&frame[..40], &mut out), 0);
+
+        let missing = with_options(&[53, 1, 2, 255]);
+        assert_eq!(dns_from_bootreply(&missing, &mut out), 0);
+
+        let padded = with_options(&[0, 0, 53, 1, 5, 6, 8, 0, 0, 0, 0, 1, 2, 3, 4, 255]);
+        assert_eq!(dns_from_bootreply(&padded, &mut out), 1);
+        assert_eq!(out[0], [1, 2, 3, 4]);
+
+        let dup = with_options(&[6, 4, 8, 8, 8, 8, 6, 4, 1, 1, 1, 1, 255]);
+        assert_eq!(dns_from_bootreply(&dup, &mut out), 2);
+        assert_eq!(out[0], [8, 8, 8, 8]);
+        assert_eq!(out[1], [1, 1, 1, 1]);
+
+        let zeros = with_options(&[6, 8, 0, 0, 0, 0, 9, 9, 9, 9, 255]);
+        assert_eq!(dns_from_bootreply(&zeros, &mut out), 1);
+        assert_eq!(out[0], [9, 9, 9, 9]);
+
+        let overflow = with_options(&[6, 40, 1, 2, 3, 4]);
+        assert_eq!(dns_from_bootreply(&overflow[..42 + 240 + 6], &mut out), 0);
+
+        let truncated_len = with_options(&[6]);
+        assert_eq!(
+            dns_from_bootreply(&truncated_len[..42 + 240 + 1], &mut out),
+            0
+        );
+
+        let mut cap = [[0u8; 4]; 1];
+        let many = with_options(&[6, 8, 1, 1, 1, 1, 2, 2, 2, 2, 255]);
+        assert_eq!(dns_from_bootreply(&many, &mut cap), 1);
+        assert_eq!(cap[0], [1, 1, 1, 1]);
+    }
+
+    #[test]
+    fn staged_offer_ntp_and_inject_helpers() {
+        assert!(take_len().is_none());
+        arm(&PHOTO_MAC);
+        let n = take_len().expect("armed") as usize;
+        assert!(n >= 316);
+        let mut buf = [0u8; FRAME_MAX];
+        assert_eq!(copy_out(&mut buf), n);
+        assert_eq!(verdict(&buf[..n], &PHOTO_MAC), Verdict::Pass);
+        assert!(take_len().is_none());
+        let mut tiny = [0u8; 8];
+        assert_eq!(copy_out(&mut tiny), 8);
+
+        let _ = take_arp_len();
+        let _ = arp_pending();
+        assert!(!stage_gateway_arp(
+            &PHOTO_MAC,
+            [172, 18, 3, 137],
+            [255, 255, 255, 0],
+            &[0; 6],
+            [172, 18, 3, 1]
+        ));
+        assert!(!stage_gateway_arp(
+            &PHOTO_MAC,
+            [172, 18, 3, 137],
+            [255, 255, 255, 0],
+            &[0x01, 0x00, 0x5e, 0x00, 0x00, 0x01],
+            [172, 18, 3, 1]
+        ));
+        assert!(!stage_gateway_arp(
+            &PHOTO_MAC,
+            [172, 18, 3, 137],
+            [255, 255, 255, 0],
+            &VRRP_MAC,
+            [172, 18, 3, 137]
+        ));
+        assert!(!stage_gateway_arp(
+            &PHOTO_MAC,
+            [172, 18, 3, 137],
+            [0, 0, 0, 0],
+            &VRRP_MAC,
+            [172, 18, 3, 1]
+        ));
+        assert!(stage_gateway_arp(
+            &PHOTO_MAC,
+            [172, 18, 3, 137],
+            [255, 255, 255, 0],
+            &VRRP_MAC,
+            [172, 18, 3, 1]
+        ));
+        assert!(arp_pending());
+        assert!(take_arp_len().is_some());
+        assert!(!arp_pending());
+        assert!(take_arp_len().is_none());
+        let first = log_inject();
+        let second = log_inject();
+        assert_ne!(first, second);
+        assert!(!log_inject());
+
+        note_reply_mac([0; 6]);
+        note_reply_mac([0x01, 0x02, 0x03, 0x04, 0x05, 0x06]);
+        let kept = reply_mac();
+        note_reply_mac([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
+        assert_eq!(reply_mac(), Some([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]));
+        let _ = kept;
+
+        let ntp_frame = with_options(&[42, 8, 10, 0, 2, 1, 0, 0, 0, 0, 9, 9, 9, 9, 255]);
+        note_ntp(&ntp_frame);
+        let mut servers = [[0u8; 4]; 4];
+        let got = copy_ntp(&mut servers);
+        assert!(got >= 1);
+        assert_eq!(servers[0], [10, 0, 2, 1]);
+        let mut one = [[0u8; 4]; 1];
+        assert_eq!(copy_ntp(&mut one), 1);
+        clear_ntp();
+        assert_eq!(copy_ntp(&mut servers), 0);
+        note_ntp(&ntp_frame);
+        assert!(copy_ntp(&mut servers) >= 1);
+        clear_ntp();
+    }
+
+    #[test]
+    fn lease_gateway_covers_fallback_server_and_first_host() {
+        let qemu = [10, 0, 2, 2];
+        assert_eq!(
+            lease_gateway(
+                [10, 0, 2, 15],
+                [255, 255, 255, 0],
+                None,
+                [10, 0, 2, 3],
+                qemu
+            ),
+            qemu
+        );
+        assert_eq!(
+            lease_gateway(
+                [192, 168, 9, 1],
+                [255, 255, 255, 0],
+                None,
+                [192, 168, 9, 254],
+                qemu
+            ),
+            [192, 168, 9, 254]
+        );
+        assert_eq!(
+            lease_gateway(
+                [192, 168, 9, 1],
+                [255, 255, 255, 0],
+                None,
+                [192, 168, 9, 1],
+                qemu
+            ),
+            [192, 168, 9, 1]
+        );
+        assert_eq!(
+            lease_gateway(
+                [192, 168, 9, 20],
+                [255, 255, 255, 0],
+                None,
+                [0, 0, 0, 0],
+                qemu
+            ),
+            [192, 168, 9, 1]
+        );
+        assert_eq!(
+            lease_gateway([192, 168, 9, 20], [0, 0, 0, 0], None, [8, 8, 8, 8], qemu),
+            [0, 0, 0, 1]
+        );
+        assert_eq!(
+            lease_gateway(
+                [10, 0, 0, 8],
+                [255, 255, 255, 0],
+                Some([10, 0, 0, 1]),
+                [10, 0, 0, 1],
+                qemu
+            ),
+            [10, 0, 0, 1]
+        );
+    }
+
     fn frame_with_dns(servers: &[[u8; 4]]) -> [u8; 384] {
         let mut frame = [0u8; 384];
         assert!(write_offer(&mut frame, &PHOTO_MAC, &PHOTO_MAC, 1) > 0);
@@ -827,6 +1104,21 @@ mod tests {
         o = put_opt(&mut frame, o, 6, &flat[..n]);
         frame[o] = 255;
         frame
+    }
+
+    #[test]
+    fn dhcp_type_helper_skips_pad_and_rejects_short_frames() {
+        assert_eq!(dhcp_type(&[]), None);
+        let (frame, n) = offer();
+        assert_eq!(dhcp_type(&frame[..n]), Some(2));
+        let padded = with_options(&[0, 0, 53, 1, 5, 255]);
+        assert_eq!(dhcp_type(&padded), Some(5));
+        let ended = with_options(&[255, 53, 1, 5]);
+        assert_eq!(dhcp_type(&ended), None);
+        let missing = with_options(&[54, 4, 1, 2, 3, 4, 255]);
+        assert_eq!(dhcp_type(&missing), None);
+        let truncated = with_options(&[53]);
+        assert_eq!(dhcp_type(&truncated[..42 + 240 + 1]), None);
     }
 
     fn dhcp_type(frame: &[u8]) -> Option<u8> {
