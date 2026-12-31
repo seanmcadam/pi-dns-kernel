@@ -72,6 +72,9 @@ mod volume_mgr;
 #[doc(inline)]
 pub use volume_mgr::VolumeManager;
 
+#[cfg(test)]
+mod host_coverage;
+
 #[cfg(all(feature = "defmt-log", feature = "log"))]
 compile_error!("Cannot enable both log and defmt-log");
 
