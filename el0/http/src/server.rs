@@ -721,13 +721,21 @@ struct Listed {
     error: String,
 }
 
-fn block_snapshot() -> (String, Option<Vec<Listed>>) {
-    let mut buf = [0u8; 2048];
+fn read_block_blob() -> Option<Vec<u8>> {
+    let mut buf = alloc::vec![0u8; config::BLOCK_STATS_MAX];
     let n = sys(BLOCK, 4, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0, 0);
     if n < 48 {
-        return (String::from("<p>Block status unavailable</p>"), None);
+        return None;
     }
-    let n = n as usize;
+    buf.truncate(n as usize);
+    Some(buf)
+}
+
+fn block_snapshot() -> (String, Option<Vec<Listed>>) {
+    let Some(buf) = read_block_blob() else {
+        return (String::from("<p>Block status unavailable</p>"), None);
+    };
+    let n = buf.len();
     let state_text = block_state_name(buf[0]);
     let (stage, percent) = block_progress(&buf);
     let state_line = if stage.is_empty() {
@@ -2409,8 +2417,8 @@ function fill(d) {{
     }}
     state = state + " " + d.block_stage + " " + pct + "%";
   }}
-  var lines = state + " domains " + d.block_domains + " blocked " + d.block_queries + " mem " + d.block_used + "/" + d.block_size;
   var urls = d.block_urls || [];
+  var lines = state + " domains " + d.block_domains + " blocked " + d.block_queries + " mem " + d.block_used + "/" + d.block_size + " lists " + urls.length;
   for (var i = 0; i < urls.length; i++) {{
     var u = urls[i];
     lines += "\\n" + u.url + " entries " + u.entries + " mtime " + u.mtime + " next " + u.next;
@@ -2468,12 +2476,7 @@ setInterval(function() {{ load(); loadPanel(); }}, 5000);
 }
 
 fn block_stats() -> Option<Vec<u8>> {
-    let mut buf = [0u8; 2048];
-    let n = sys(80, 4, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0, 0);
-    if n < 48 {
-        return None;
-    }
-    Some(buf[..n as usize].to_vec())
+    read_block_blob()
 }
 
 fn json_escape(bytes: &[u8]) -> String {
