@@ -434,5 +434,200 @@ mod tests {
         assert!(timeout_covers_interval(60, 30));
         assert!(!timeout_covers_interval(60, 31));
         assert!(timeout_covers_interval(900, 30));
+        assert!(timeout_covers_interval(INTERVAL_MIN * 2, INTERVAL_MIN));
+        assert!(!timeout_covers_interval(INTERVAL_MAX, INTERVAL_MAX));
+        assert!(timeout_covers_interval(u64::MAX, u64::MAX));
+        assert!(!timeout_covers_interval(TIMEOUT_MIN, INTERVAL_MAX));
+        assert_eq!(INTERVAL_MIN, 5);
+        assert_eq!(INTERVAL_MAX, 300);
+        assert_eq!(TIMEOUT_MIN, 60);
+        assert_eq!(TIMEOUT_MAX, 86_400);
+        assert_eq!(GRACE_MIN, 30);
+        assert_eq!(GRACE_MAX, 600);
+        assert_eq!(IDENT, 0x5744);
+    }
+
+    #[test]
+    fn empty_view_status_and_default_machine() {
+        let view = View::empty();
+        assert!(!view.enabled);
+        assert_eq!(view.interval_secs, INTERVAL_DEFAULT as u32);
+        assert_eq!(view.timeout_secs, TIMEOUT_DEFAULT as u32);
+        assert_eq!(view.boot_grace_secs, GRACE_DEFAULT as u32);
+        assert_eq!(view.target, [0; 4]);
+        let status = Status::empty();
+        assert!(!status.enabled);
+        assert!(!status.ok);
+        assert!(!status.paused);
+        assert_eq!(status.last_reply_ms, 0);
+        let mut machine = Machine::default();
+        let tick = machine.step(&view, 0, false);
+        assert!(!tick.send);
+        assert!(!tick.reboot);
+    }
+
+    #[test]
+    fn view_and_status_reject_short_buffers() {
+        let view = enabled_view(9);
+        let mut short = [0u8; VIEW_LEN - 1];
+        assert!(!write_view(&mut short, &view));
+        assert!(read_view(&short).is_none());
+        assert!(read_view(&[]).is_none());
+        let mut raw = [0xffu8; VIEW_LEN + 4];
+        assert!(write_view(&mut raw, &view));
+        assert_eq!(read_view(&raw), Some(view));
+        let status = Status::empty();
+        let mut tiny = [0u8; STATUS_LEN - 1];
+        assert!(!write_status(&mut tiny, &status));
+        assert!(read_status(&tiny).is_none());
+        assert!(read_status(&[]).is_none());
+        let mut blob = [0xffu8; STATUS_LEN + 2];
+        assert!(write_status(&mut blob, &status));
+        assert_eq!(read_status(&blob), Some(status));
+    }
+
+    #[test]
+    fn grace_boundary_enables_the_first_ping() {
+        let mut machine = Machine::new();
+        let view = enabled_view(59_999);
+        let held = machine.step(&view, 59_999, false);
+        assert!(!held.send);
+        assert_eq!(held.park_ms, 60_000);
+        let start = machine.step(&view, 60_000, false);
+        assert!(start.send);
+        assert!(!start.reboot);
+    }
+
+    #[test]
+    fn waiting_and_unready_nic_park_inside_the_deadline() {
+        let mut machine = Machine::new();
+        let mut view = enabled_view(60_000);
+        let first = machine.step(&view, 60_000, false);
+        assert!(first.send);
+        let wait = machine.step(&view, 60_010, false);
+        assert!(!wait.send);
+        assert_eq!(wait.park_ms, 60_110);
+        view.net_ready = false;
+        let mut idle = Machine::new();
+        let parked = idle.step(&view, 60_000, false);
+        assert!(!parked.send);
+        assert_eq!(parked.park_ms, 60_200);
+    }
+
+    #[test]
+    fn disable_after_enable_stops_the_timer() {
+        let mut machine = Machine::new();
+        let mut view = enabled_view(60_000);
+        assert!(machine.step(&view, 60_000, false).send);
+        view.enabled = false;
+        let tick = machine.step(&view, 61_000, false);
+        assert!(!tick.send);
+        assert!(!tick.reboot);
+        assert!(!tick.ok);
+        view.enabled = true;
+        let again = machine.step(&view, 61_000, false);
+        assert!(again.send);
+    }
+
+    #[test]
+    fn sequence_wraps_from_max_back_to_one() {
+        let mut machine = Machine::new();
+        let mut view = enabled_view(60_000);
+        view.interval_secs = INTERVAL_MIN as u32;
+        view.timeout_secs = TIMEOUT_MAX as u32;
+        let mut now = 60_000u64;
+        let mut saw_one_after_wrap = false;
+        let mut last = 0u16;
+        for _ in 0..70_000 {
+            let tick = machine.step(&view, now, true);
+            if tick.send {
+                if last == u16::MAX && tick.seq == 1 {
+                    saw_one_after_wrap = true;
+                    break;
+                }
+                last = tick.seq;
+            }
+            now = now.saturating_add(u64::from(view.interval_secs) * 1_000);
+        }
+        assert!(saw_one_after_wrap, "seq did not wrap, last={last}");
+    }
+
+    #[test]
+    fn saturating_uptime_does_not_panic() {
+        let mut machine = Machine::new();
+        let mut view = enabled_view(u64::MAX - 10);
+        view.boot_grace_secs = 0;
+        view.timeout_secs = TIMEOUT_MAX as u32;
+        view.interval_secs = INTERVAL_MIN as u32;
+        let tick = machine.step(&view, u64::MAX - 10, false);
+        assert!(!tick.reboot || tick.park_ms == u64::MAX - 10);
+        let later = machine.step(&view, u64::MAX, true);
+        assert!(!later.send || later.park_ms >= u64::MAX - 10);
+    }
+
+    #[test]
+    fn json_bounds_reject_missing_empty_and_out_of_range_fields() {
+        let sample = crate::DEFAULT_MAIN_JSON;
+        let with = |body: &str| {
+            let mut text = std::string::String::from(sample);
+            text.pop();
+            text.push_str(",\"watchdog\":");
+            text.push_str(body);
+            text.push('}');
+            text
+        };
+        crate::check_watchdog(&crate::parse(sample).unwrap()).unwrap();
+        crate::check_watchdog(&crate::parse(&with("{}")).unwrap()).unwrap();
+        let empty_on = with(r#"{"enabled":1,"target":""}"#);
+        let err = crate::check_watchdog(&crate::parse(&empty_on).unwrap()).unwrap_err();
+        assert_eq!(err.path, "watchdog.target");
+        assert_eq!(err.message, "expected ipv4 address");
+        let bad_ip = with(r#"{"enabled":1,"target":"10.0.2.256"}"#);
+        assert!(crate::check_watchdog(&crate::parse(&bad_ip).unwrap()).is_err());
+        let host = with(r#"{"enabled":0,"target":"gateway.local"}"#);
+        assert!(crate::check_watchdog(&crate::parse(&host).unwrap()).is_err());
+        let ok_off = with(r#"{"enabled":0,"target":"10.0.2.2"}"#);
+        crate::check_watchdog(&crate::parse(&ok_off).unwrap()).unwrap();
+        let tight =
+            with(r#"{"enabled":1,"target":"10.0.2.2","interval_secs":40,"timeout_secs":60}"#);
+        let err = crate::check_watchdog(&crate::parse(&tight).unwrap()).unwrap_err();
+        assert_eq!(err.path, "watchdog.timeout_secs");
+        let min_ok = with(
+            r#"{"enabled":1,"target":"0.0.0.0","interval_secs":5,"timeout_secs":60,"boot_grace_secs":30}"#,
+        );
+        crate::check(&crate::parse(&min_ok).unwrap(), crate::main_fields()).unwrap();
+        crate::check_watchdog(&crate::parse(&min_ok).unwrap()).unwrap();
+        let over_interval = with(
+            r#"{"enabled":1,"target":"10.0.2.2","interval_secs":301,"timeout_secs":900,"boot_grace_secs":60}"#,
+        );
+        assert!(
+            crate::check(&crate::parse(&over_interval).unwrap(), crate::main_fields()).is_err()
+        );
+        let under_interval = with(
+            r#"{"enabled":1,"target":"10.0.2.2","interval_secs":4,"timeout_secs":900,"boot_grace_secs":60}"#,
+        );
+        assert!(crate::check(
+            &crate::parse(&under_interval).unwrap(),
+            crate::main_fields()
+        )
+        .is_err());
+        let over_timeout = with(
+            r#"{"enabled":1,"target":"10.0.2.2","interval_secs":30,"timeout_secs":86401,"boot_grace_secs":60}"#,
+        );
+        assert!(crate::check(&crate::parse(&over_timeout).unwrap(), crate::main_fields()).is_err());
+        let under_grace = with(
+            r#"{"enabled":1,"target":"10.0.2.2","interval_secs":30,"timeout_secs":900,"boot_grace_secs":29}"#,
+        );
+        assert!(crate::check(&crate::parse(&under_grace).unwrap(), crate::main_fields()).is_err());
+        let over_grace = with(
+            r#"{"enabled":1,"target":"10.0.2.2","interval_secs":30,"timeout_secs":900,"boot_grace_secs":601}"#,
+        );
+        assert!(crate::check(&crate::parse(&over_grace).unwrap(), crate::main_fields()).is_err());
+        let missing_enabled = with(r#"{"target":"10.0.2.2"}"#);
+        assert!(crate::check(
+            &crate::parse(&missing_enabled).unwrap(),
+            crate::main_fields()
+        )
+        .is_err());
     }
 }
