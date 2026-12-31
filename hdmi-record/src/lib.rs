@@ -350,6 +350,11 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shutdown_record_default_matches_new() {
+        assert_eq!(ShutdownRecord::default(), ShutdownRecord::new());
+    }
+
+    #[test]
     fn shutdown_record_encode_decode() {
         let mut rec = ShutdownRecord::new();
         rec.start();
