@@ -166,6 +166,29 @@ mod tests {
     }
 
     #[test]
+    fn split_target_keeps_the_first_question_mark() {
+        assert_eq!(split_target("/status?"), ("/status", ""));
+        assert_eq!(split_target("/status?a=1?b=2"), ("/status", "a=1?b=2"));
+        assert_eq!(split_target("?format=html"), ("", "format=html"));
+        assert_eq!(split_target(""), ("", ""));
+    }
+
+    #[test]
+    fn wants_html_reads_query_pairs_and_accept_tokens() {
+        assert!(!wants_html("format", None));
+        assert!(wants_html("format", Some("text/html")));
+        assert!(!wants_html("format=htmlx", None));
+        assert!(wants_html("x=1&format=html", None));
+        assert!(!wants_html("format=json&format=html", Some("text/html")));
+        assert!(wants_html("", Some("TEXT/HTML")));
+        assert!(wants_html("", Some("application/json, text/html;q=0.8")));
+        assert!(!wants_html("", Some("text/htmlx")));
+        assert!(!wants_html("other=html", None));
+        assert!(STATUS_SCRIPT.contains("prettyStatus"));
+        assert!(STATUS_SCRIPT.contains("renderUpstreams"));
+    }
+
+    #[test]
     fn listen_port_keeps_a_configured_port() {
         assert_eq!(listen_port(80), 80);
         assert_eq!(listen_port(8080), 8080);
