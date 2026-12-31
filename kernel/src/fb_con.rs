@@ -1300,7 +1300,7 @@ pub fn prepare_reboot() {
     report_shut(rsts_line.text(), false);
     if extra {
         READY.store(false, Ordering::Release);
-        HDMI_STATE.store(HDMI_RELEASED, Ordering::Relaxed);
+        store_hdmi_state(HDMI_RELEASED);
     }
     store_vclog_pre();
 }
@@ -1619,7 +1619,7 @@ fn finish_bring_up(warm_recovery_attempted: bool) -> bool {
         if let Some(fallback) = take_size(attempt) {
             let prev = HDMI_STATE.load(Ordering::Relaxed);
             let next = if fallback { HDMI_FALLBACK } else { HDMI_UP };
-            HDMI_STATE.store(next, Ordering::Relaxed);
+            store_hdmi_state(next);
             if hdmi_record::should_refresh_live_status(prev, next) {
                 refresh_live_status();
             }
@@ -1684,6 +1684,8 @@ static NATIVE_OK: AtomicBool = AtomicBool::new(false);
 /// One EDID mailbox refresh per transition to a driving console.
 /// `publish_native_status` and post-boot recovery success can both fire
 /// on the same takeover; the second call must not read EDID again.
+/// Cleared when `HDMI_STATE` leaves up/fallback so a later recovery can
+/// refresh `hdmi_diag` again.
 static DIAG_REFRESHED: AtomicBool = AtomicBool::new(false);
 
 struct ScanEarly {
@@ -2607,7 +2609,7 @@ fn publish_native_status(late: &hdmi_native::hdmi_native_apply::ScanSnap) {
         return;
     }
     let prev = HDMI_STATE.load(Ordering::Relaxed);
-    HDMI_STATE.store(HDMI_UP, Ordering::Relaxed);
+    store_hdmi_state(HDMI_UP);
     MODE_W.store(status.width, Ordering::Relaxed);
     MODE_H.store(status.height, Ordering::Relaxed);
     if hdmi_record::should_refresh_live_status(prev, HDMI_UP) {
@@ -2726,6 +2728,15 @@ fn record_regs(draw: bool) -> crate::hdmi_hw::Snap {
     set_regs(format_snap(&snap).text());
     set_port(crate::hdmi_hw::port_text());
     snap
+}
+
+/// Store `HDMI_STATE`. Leaving up/fallback clears the EDID refresh gate
+/// so the next driving transition can read the mailbox again.
+fn store_hdmi_state(next: u32) {
+    let prev = HDMI_STATE.swap(next, Ordering::Relaxed);
+    if hdmi_record::display_driving(prev) && !hdmi_record::display_driving(next) {
+        DIAG_REFRESHED.store(false, Ordering::Release);
+    }
 }
 
 /// Read-only sample for `/status` after the console becomes driving.
