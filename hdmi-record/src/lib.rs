@@ -237,6 +237,114 @@ pub fn should_update_last_shut_from_hotplug(hot0: u32, hot1: u32, hi0: u32, hi1:
     hpd(hot0) || hpd(hot1) || hpd(hi0) || hpd(hi1)
 }
 
+/// `/status` `hdmi_state` words. Same values the kernel stores.
+pub const STATUS_NONE: u32 = 0;
+pub const STATUS_UP: u32 = 1;
+pub const STATUS_FALLBACK: u32 = 2;
+pub const STATUS_RELEASED: u32 = 3;
+
+/// What `/status` should do with `hdmi_diag` after a bring-up result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiagAction {
+    Keep,
+    Clear,
+    Replace,
+}
+
+/// A programmed console is driving a display. `fallback` still has a picture.
+pub fn display_driving(state: u32) -> bool {
+    state == STATUS_UP || state == STATUS_FALLBACK
+}
+
+/// `hdmi0`, `hdmi1`, `hdmi0+hdmi1`, or `none` from a port mask.
+pub fn port_from_mask(mask: u8) -> &'static str {
+    match mask {
+        1 => "hdmi0",
+        2 => "hdmi1",
+        3 => "hdmi0+hdmi1",
+        _ => "none",
+    }
+}
+
+/// Known `/status` port names. Anything else, including empty, is `none`.
+pub fn canonical_port(sampled: &str) -> &'static str {
+    match sampled {
+        "hdmi0" => "hdmi0",
+        "hdmi1" => "hdmi1",
+        "hdmi0+hdmi1" => "hdmi0+hdmi1",
+        _ => "none",
+    }
+}
+
+/// Parse the `p=` field of an `hdmi_regs` / `hdmi_last_shut` line.
+/// Empty, `none`, `p=-`, and truncated lines are `none`.
+pub fn port_from_regs(regs: &str) -> &'static str {
+    let Some(rest) = regs.strip_prefix("p=") else {
+        return "none";
+    };
+    let token = rest.split(' ').next().unwrap_or("");
+    match token {
+        "0" => "hdmi0",
+        "1" => "hdmi1",
+        "01" | "10" => "hdmi0+hdmi1",
+        _ => "none",
+    }
+}
+
+/// `hdmi_port` is the port driving the display. No picture reports `none`,
+/// even when a snapshot still names the last attempted port.
+pub fn report_hdmi_port(state: u32, sampled: &str) -> &'static str {
+    if display_driving(state) {
+        canonical_port(sampled)
+    } else {
+        "none"
+    }
+}
+
+/// A stored register line is usable when it has the `p=` prefix and both
+/// hot-plug labels. Empty, `none`, and truncated text are not.
+pub fn regs_snapshot_valid(text: &str) -> bool {
+    if text.is_empty() || text == "none" {
+        return false;
+    }
+    text.starts_with("p=") && text.contains(" h0=") && text.contains(" h1=")
+}
+
+/// `/status` `hdmi_regs`. Empty or `none` stay `none`. A driving display
+/// with an invalid stored line also reports `none` so a truncated sample
+/// is not treated as live.
+pub fn report_hdmi_regs(state: u32, stored: &str) -> &str {
+    if stored.is_empty() || stored == "none" {
+        return "none";
+    }
+    if display_driving(state) && !regs_snapshot_valid(stored) {
+        return "none";
+    }
+    stored
+}
+
+fn diag_line_usable(line: &str) -> bool {
+    !line.is_empty() && line != "none"
+}
+
+/// On success, replace `hdmi_diag` with a fresh EDID line, or clear an
+/// old failure / empty value when no fresh line is available. Failure
+/// leaves the previous diag alone.
+pub fn diag_after_success(success: bool, _current: &str, fresh: Option<&str>) -> DiagAction {
+    if !success {
+        return DiagAction::Keep;
+    }
+    match fresh {
+        Some(line) if diag_line_usable(line) => DiagAction::Replace,
+        _ => DiagAction::Clear,
+    }
+}
+
+/// Sample regs, port, and diag when the console first becomes driving.
+pub fn should_refresh_live_status(prev_state: u32, new_state: u32) -> bool {
+    !display_driving(prev_state) && display_driving(new_state)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -557,5 +665,161 @@ mod tests {
             0xFFFF_FFFF,
             0xFFFF_FFFF
         ));
+    }
+}
+
+#[cfg(test)]
+mod status_report_tests {
+    use super::*;
+
+    const LIVE_P0: &str = "p=0 h0=00000001 h1=00000000 phy0=00000030 pwr0=00000400";
+    const LIVE_P1: &str = "p=1 h0=00000000 h1=00000001 phy0=00000030 pwr0=00000400 phy1=00000030 pwr1=00000010 pv0=00048000 pv1=00107001";
+    const HANDOVER: &str =
+        "p=- h0=00000000 h1=00000000 phy0=0000000f pwr0=000007ff phy1=0000000f pwr1=000007ff";
+    const EDID1: &str = "edid hdmi1 read=1 hdr=ok csum=ok pref=1920x1080@60 fw=1920x1080";
+    const EDID_MISS: &str = "edid hdmi1 read=0 hdr=miss csum=miss pref=none fw=miss";
+
+    #[test]
+    fn cold_up_reports_port0_and_keeps_live_regs() {
+        assert!(should_refresh_live_status(STATUS_NONE, STATUS_UP));
+        assert_eq!(report_hdmi_port(STATUS_UP, "hdmi0"), "hdmi0");
+        assert_eq!(port_from_regs(LIVE_P0), "hdmi0");
+        assert_eq!(report_hdmi_regs(STATUS_UP, LIVE_P0), LIVE_P0);
+        assert_eq!(
+            diag_after_success(true, "none", Some(EDID1)),
+            DiagAction::Replace
+        );
+    }
+
+    #[test]
+    fn cold_up_reports_port1() {
+        assert_eq!(report_hdmi_port(STATUS_UP, "hdmi1"), "hdmi1");
+        assert_eq!(port_from_mask(2), "hdmi1");
+        assert_eq!(port_from_regs(LIVE_P1), "hdmi1");
+        assert_eq!(report_hdmi_regs(STATUS_UP, LIVE_P1), LIVE_P1);
+    }
+
+    #[test]
+    fn warm_adopt_up_uses_live_port_not_handover_snapshot() {
+        // After a firmware warm handover the first sample is p=- / port none.
+        assert_eq!(report_hdmi_port(STATUS_NONE, "none"), "none");
+        assert_eq!(port_from_regs(HANDOVER), "none");
+        assert!(should_refresh_live_status(STATUS_NONE, STATUS_UP));
+        // The adopt path then samples the live HDMI1 picture.
+        assert_eq!(report_hdmi_port(STATUS_UP, "hdmi1"), "hdmi1");
+        assert_eq!(report_hdmi_regs(STATUS_UP, LIVE_P1), LIVE_P1);
+        assert_eq!(
+            diag_after_success(true, "none", Some(EDID1)),
+            DiagAction::Replace
+        );
+        assert_eq!(
+            diag_after_success(true, EDID_MISS, Some(EDID1)),
+            DiagAction::Replace
+        );
+    }
+
+    #[test]
+    fn warm_handover_then_lost_reports_no_port() {
+        assert!(!should_refresh_live_status(STATUS_NONE, STATUS_NONE));
+        assert_eq!(report_hdmi_port(STATUS_NONE, "hdmi1"), "none");
+        assert_eq!(report_hdmi_port(STATUS_NONE, "hdmi0"), "none");
+        assert_eq!(
+            diag_after_success(false, EDID_MISS, Some(EDID1)),
+            DiagAction::Keep
+        );
+        // Last stored regs can stay for diagnosis while the display is down.
+        assert_eq!(report_hdmi_regs(STATUS_NONE, HANDOVER), HANDOVER);
+    }
+
+    #[test]
+    fn no_display_hides_last_attempted_port() {
+        assert_eq!(report_hdmi_port(STATUS_NONE, "hdmi1"), "none");
+        assert_eq!(report_hdmi_port(STATUS_RELEASED, "hdmi1"), "none");
+        assert_eq!(report_hdmi_port(STATUS_NONE, "hdmi0+hdmi1"), "none");
+        assert!(!display_driving(STATUS_NONE));
+        assert!(!display_driving(STATUS_RELEASED));
+    }
+
+    #[test]
+    fn recovery_success_refreshes_port_regs_and_diag() {
+        assert!(should_refresh_live_status(STATUS_NONE, STATUS_UP));
+        assert_eq!(report_hdmi_port(STATUS_UP, port_from_mask(2)), "hdmi1");
+        assert_eq!(report_hdmi_port(STATUS_UP, port_from_mask(1)), "hdmi0");
+        assert_eq!(
+            diag_after_success(true, EDID_MISS, Some(EDID1)),
+            DiagAction::Replace
+        );
+        assert_eq!(report_hdmi_regs(STATUS_UP, LIVE_P1), LIVE_P1);
+    }
+
+    #[test]
+    fn recovery_failure_keeps_diag_and_hides_port() {
+        assert!(!should_refresh_live_status(STATUS_NONE, STATUS_NONE));
+        assert_eq!(diag_after_success(false, EDID_MISS, None), DiagAction::Keep);
+        assert_eq!(report_hdmi_port(STATUS_NONE, "hdmi1"), "none");
+        assert_eq!(report_hdmi_regs(STATUS_NONE, LIVE_P1), LIVE_P1);
+    }
+
+    #[test]
+    fn fallback_still_reports_the_driving_port() {
+        assert!(display_driving(STATUS_FALLBACK));
+        assert!(should_refresh_live_status(STATUS_NONE, STATUS_FALLBACK));
+        assert_eq!(report_hdmi_port(STATUS_FALLBACK, "hdmi0"), "hdmi0");
+        assert!(!should_refresh_live_status(STATUS_UP, STATUS_FALLBACK));
+        assert!(!should_refresh_live_status(STATUS_UP, STATUS_UP));
+    }
+
+    #[test]
+    fn both_ports_and_unknown_masks() {
+        assert_eq!(port_from_mask(3), "hdmi0+hdmi1");
+        assert_eq!(port_from_mask(0), "none");
+        assert_eq!(port_from_mask(4), "none");
+        assert_eq!(canonical_port("hdmi0+hdmi1"), "hdmi0+hdmi1");
+        assert_eq!(report_hdmi_port(STATUS_UP, "hdmi0+hdmi1"), "hdmi0+hdmi1");
+        assert_eq!(port_from_regs("p=01 h0=1 h1=1"), "hdmi0+hdmi1");
+        assert_eq!(port_from_regs("p=10 h0=1 h1=1"), "hdmi0+hdmi1");
+    }
+
+    #[test]
+    fn empty_or_invalid_snapshots_report_none() {
+        assert_eq!(canonical_port(""), "none");
+        assert_eq!(canonical_port("none"), "none");
+        assert_eq!(canonical_port("HDMI1"), "none");
+        assert_eq!(canonical_port("hdmi2"), "none");
+        assert_eq!(report_hdmi_port(STATUS_UP, ""), "none");
+        assert_eq!(report_hdmi_port(STATUS_UP, "none"), "none");
+        assert_eq!(report_hdmi_port(STATUS_UP, "p=1"), "none");
+        assert!(!regs_snapshot_valid(""));
+        assert!(!regs_snapshot_valid("none"));
+        assert!(!regs_snapshot_valid("p="));
+        assert!(!regs_snapshot_valid("h0=00000000 h1=00000000"));
+        assert!(!regs_snapshot_valid("p=1 h0=00000000"));
+        assert_eq!(port_from_regs(""), "none");
+        assert_eq!(port_from_regs("none"), "none");
+        assert_eq!(port_from_regs("p=- h0=00000000 h1=00000000"), "none");
+        assert_eq!(port_from_regs("p=2 h0=0 h1=0"), "none");
+        assert_eq!(port_from_regs("p="), "none");
+        assert_eq!(report_hdmi_regs(STATUS_UP, ""), "none");
+        assert_eq!(report_hdmi_regs(STATUS_NONE, ""), "none");
+        assert_eq!(report_hdmi_regs(STATUS_UP, "none"), "none");
+        assert_eq!(report_hdmi_regs(STATUS_UP, "truncated"), "none");
+        assert_eq!(report_hdmi_regs(STATUS_NONE, "none"), "none");
+        assert!(regs_snapshot_valid(LIVE_P0));
+        assert!(regs_snapshot_valid(HANDOVER));
+    }
+
+    #[test]
+    fn success_clears_diag_when_fresh_line_is_missing() {
+        assert_eq!(diag_after_success(true, EDID_MISS, None), DiagAction::Clear);
+        assert_eq!(
+            diag_after_success(true, EDID_MISS, Some("")),
+            DiagAction::Clear
+        );
+        assert_eq!(
+            diag_after_success(true, "none", Some("none")),
+            DiagAction::Clear
+        );
+        assert_eq!(diag_after_success(true, "", None), DiagAction::Clear);
+        assert_eq!(diag_after_success(false, "none", None), DiagAction::Keep);
     }
 }

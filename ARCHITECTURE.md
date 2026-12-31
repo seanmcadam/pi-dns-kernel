@@ -234,8 +234,13 @@ Syscall 69 and `GET /status` publish:
 - `hdmi_mode`: `WxH` or `0x0`
 - `hdmi_recoveries`: successful Pi 4 post-boot HDMI recoveries after
   boot finished with `hdmi_state` `none`.
-- `hdmi_diag`, `hdmi_port`
-- `hdmi_regs` and `hdmi_last_shut`: `h0`/`h1`, `phy0`/`pwr0`, `phy1`/`pwr1`, `pv0`/`pv1`, `hvs`, `hsm`, `pm`, `dvp4`, `dvp8`
+- `hdmi_diag`: EDID summary. Refreshed when the console becomes `up` or
+  `fallback`, so a warm handover does not keep `none` or an old miss.
+- `hdmi_port`: `hdmi0`, `hdmi1`, `hdmi0+hdmi1`, or `none`. The port
+  driving the display while `hdmi_state` is `up` or `fallback`. `none`
+  when no display is up, even if a snapshot named a last attempted port.
+- `hdmi_regs` and `hdmi_last_shut`: `h0`/`h1`, `phy0`/`pwr0`, `phy1`/`pwr1`, `pv0`/`pv1`, `hvs`, `hsm`, `pm`, `dvp4`, `dvp8`.
+  `hdmi_regs` is sampled again when the console becomes driving.
 
 `hdmi_last_shut` is the line stored in `HDMISHUT.TXT` before any optional HDMI write. `GET /vclog` is the whole firmware message log as text, one `vclog -m` line per entry, then the assert log (`vclog -a`) when that ring is present. The rings are copied into a 256 KiB buffer as soon as the MMU is on. `/status` `vclog` is the first line. `vclog_bytes` is the rendered length. `vclog_status` is `ok`, `wrapped`, `truncated`, or `miss`, plus the `/chosen/log` start and size, the bytes copied, and the used ring size. `VCLOG.TXT` is the boot copy. `VCLOGPRE.TXT` is a second read just before the watchdog. A miss names the reason. `vclog` (raspberrypi/utils) takes the table from `/chosen/log` and, through `/dev/vcio`, the property tag `GET_VC_MEMORY` (`0x00010006`). Linux `rpi-6.12.y` has no VC_LOG tag. `RPI_FIRMWARE_VCHIQ_INIT` (`0x00048010`) only enables VCHIQ. The kernel asks for that memory tag, then reads the device-tree pair, and loads the `VLOG` / `MESS` table with volatile reads. An address already in RAM is used as-is. The legacy alias is `bus & 0x3fffffff`. With no device-tree pair it searches the start and the top of the VC window for `VLOG`. Virt and Pi 5 report `none`. Boot and the reboot path also log the raw replies for `GET_DISPLAY_SETTINGS` (`0x00040014`), the framebuffer GET tags, and EDID block 0 (`0x00030020` and `0x00030023`). Those tags do not set a mode. Cold boot and the firmware bring-up also read `GET_EDID_BLOCK_DISPLAY` (`0x00030023`) for HDMI0 (display id 2) and HDMI1 (display id 7), and `GET_PHYSICAL_WIDTH_HEIGHT` (`0x00040003`). Each line is `edid hdmi<n> read=<0|1> hdr=<ok|bad|miss> csum=<ok|bad|miss> pref=<w>x<h>@<hz>|none fw=<w>x<h>|miss`. The read does not set a mode. The lines are posted after the log task starts so `/logs` and `LOG.TXT` keep them. `hdmi_diag` is the HDMI1 line when that read returned a block.
 
@@ -367,7 +372,7 @@ A 15 second watchdog is armed at the start of `kernel_main`, after one bounded f
 
 ## Version, build, and tests
 
-The version is `0.6.<n>` (this tree is `0.6.7`). Major stays 0 and minor is 6 for this line. The patch starts at 0 and increases by one for each later pull request. Minor bumps happen at the owner's request. The only literal is `release!()` in `version/src/lib.rs`. The boot banner, the telnet preface, `/status`, the firmware page, and `.bootid` all read it. Bump that literal, and the copies in `scripts/test-integration.sh`, when opening a pull request.
+The version is `0.6.<n>` (this tree is `0.6.8`). Major stays 0 and minor is 6 for this line. The patch starts at 0 and increases by one for each later pull request. Minor bumps happen at the owner's request. The only literal is `release!()` in `version/src/lib.rs`. The boot banner, the telnet preface, `/status`, the firmware page, and `.bootid` all read it. Bump that literal, and the copies in `scripts/test-integration.sh`, when opening a pull request.
 
 Host tests are `RUSTFLAGS="-D warnings" cargo test --lib`. That does not compile the kernel binary. `cargo test --bin kernel8` is not a supported check. Release checks are `cargo check --release --target aarch64-unknown-none` three ways: virt with default features, Pi 4 with `board-pi4,dhcp-default`, and Pi 5 with `board-pi5`. `RUSTFLAGS="-D warnings"` replaces the flags in `.cargo/config.toml`, so the check has to pass with that variable set.
 

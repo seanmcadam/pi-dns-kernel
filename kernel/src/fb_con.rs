@@ -305,25 +305,34 @@ pub fn copy_last_shut(out: &mut [u8]) -> usize {
 }
 
 /// This boot's read-only HDMI register dump. Empty until the console has
-/// tried to come up. The caller prints `none`.
+/// tried to come up. The caller prints `none`. When the console is
+/// driving, an invalid stored line is reported as `none`.
 pub fn copy_regs(out: &mut [u8]) -> usize {
-    copy_text(
-        out,
+    let mut stored = [0u8; REGS_CAP];
+    let n = copy_text(
+        &mut stored,
         addr_of!(REGS).cast::<u8>(),
         REGS_LEN.load(Ordering::Acquire) as usize,
         REGS_CAP,
-    )
+    );
+    let stored = core::str::from_utf8(&stored[..n]).unwrap_or("");
+    let report = hdmi_record::report_hdmi_regs(HDMI_STATE.load(Ordering::Relaxed), stored);
+    copy_bytes(out, report.as_bytes())
 }
 
-/// `hdmi0`, `hdmi1`, `hdmi0+hdmi1`, or `none`. Empty until the console
-/// has sampled hot-plug. The caller prints `none`.
+/// Port driving the display: `hdmi0`, `hdmi1`, `hdmi0+hdmi1`, or `none`.
+/// `none` whenever no display is up, even if a snapshot named a port.
 pub fn copy_port(out: &mut [u8]) -> usize {
-    copy_text(
-        out,
+    let mut stored = [0u8; PORT_CAP];
+    let n = copy_text(
+        &mut stored,
         addr_of!(PORT).cast::<u8>(),
         PORT_LEN.load(Ordering::Acquire) as usize,
         PORT_CAP,
-    )
+    );
+    let stored = core::str::from_utf8(&stored[..n]).unwrap_or("");
+    let report = hdmi_record::report_hdmi_port(HDMI_STATE.load(Ordering::Relaxed), stored);
+    copy_bytes(out, report.as_bytes())
 }
 
 /// First line of the firmware log, or a short reason it could not be
@@ -1608,10 +1617,12 @@ fn finish_bring_up(warm_recovery_attempted: bool) -> bool {
             save_line(msg.text());
         }
         if let Some(fallback) = take_size(attempt) {
-            HDMI_STATE.store(
-                if fallback { HDMI_FALLBACK } else { HDMI_UP },
-                Ordering::Relaxed,
-            );
+            let prev = HDMI_STATE.load(Ordering::Relaxed);
+            let next = if fallback { HDMI_FALLBACK } else { HDMI_UP };
+            HDMI_STATE.store(next, Ordering::Relaxed);
+            if hdmi_record::should_refresh_live_status(prev, next) {
+                refresh_live_status();
+            }
             return true;
         }
         match display_console::hdmi_step(false, misses) {
@@ -1751,6 +1762,7 @@ fn poll_post_boot_hdmi() {
     if next.recoveries > recoveries_before {
         HDMI_RECOVERIES.store(next.recoveries, Ordering::Relaxed);
         record_regs(false);
+        refresh_diag_after_success();
         save_line("hdmi post recover ok");
         return;
     }
@@ -2590,9 +2602,13 @@ fn publish_native_status(late: &hdmi_native::hdmi_native_apply::ScanSnap) {
     if status.state != HDMI_UP || HDMI_STATE.load(Ordering::Relaxed) != HDMI_NONE {
         return;
     }
+    let prev = HDMI_STATE.load(Ordering::Relaxed);
     HDMI_STATE.store(HDMI_UP, Ordering::Relaxed);
     MODE_W.store(status.width, Ordering::Relaxed);
     MODE_H.store(status.height, Ordering::Relaxed);
+    if hdmi_record::should_refresh_live_status(prev, HDMI_UP) {
+        refresh_live_status();
+    }
 }
 
 fn zero_frame(pa: u64, bytes: u64) {
@@ -2706,6 +2722,68 @@ fn record_regs(draw: bool) -> crate::hdmi_hw::Snap {
     set_regs(format_snap(&snap).text());
     set_port(crate::hdmi_hw::port_text());
     snap
+}
+
+/// Read-only sample for `/status` after the console becomes driving.
+/// Does not log and does not change the shutdown port mask.
+fn refresh_live_status() {
+    let snap = crate::hdmi_hw::snapshot_status();
+    set_regs(format_snap(&snap).text());
+    set_port(hdmi_record::port_from_mask(crate::hdmi_hw::active_ports(
+        &snap,
+    )));
+    refresh_diag_after_success();
+}
+
+/// Re-read EDID into `hdmi_diag` after a successful bring-up. GET tags
+/// only. Does not rewrite the boot log lines.
+fn refresh_diag_after_success() {
+    crate::boot::keepalive();
+    let (code, fw_w, fw_h) = read_phys_size();
+    let (fw_width, fw_height) = if code == REQ_OK {
+        (Some(fw_w), Some(fw_h))
+    } else {
+        (None, None)
+    };
+    let ports: [(&str, u32); 2] = [
+        ("hdmi0", crate::hdmi_hw::FW_HDMI0),
+        ("hdmi1", crate::hdmi_hw::FW_HDMI1),
+    ];
+    let mut lines = [[0u8; 80]; 2];
+    let mut lens = [0usize; 2];
+    let mut reads = [false; 2];
+    let mut i = 0;
+    while i < 2 {
+        crate::boot::keepalive();
+        let report = read_port_edid(ports[i].1);
+        reads[i] = report.is_some();
+        lens[i] = edid::format_boot_line(
+            &mut lines[i],
+            &edid::BootView {
+                port: ports[i].0,
+                report,
+                fw_width,
+                fw_height,
+            },
+        );
+        i += 1;
+    }
+    let which = edid::diag_line(reads[0], reads[1]);
+    let fresh = core::str::from_utf8(&lines[which][..lens[which]]).ok();
+    let mut current_buf = [0u8; DIAG_CAP];
+    let current_n = copy_diag(&mut current_buf);
+    let current = core::str::from_utf8(&current_buf[..current_n]).unwrap_or("");
+    match hdmi_record::diag_after_success(true, current, fresh) {
+        hdmi_record::DiagAction::Replace => {
+            if let Some(text) = fresh {
+                set_diag(text);
+            }
+        }
+        hdmi_record::DiagAction::Clear => {
+            DIAG_LEN.store(0, Ordering::Release);
+        }
+        hdmi_record::DiagAction::Keep => {}
+    }
 }
 
 fn log_bases(draw: bool) {
@@ -2879,6 +2957,12 @@ fn copy_text(out: &mut [u8], src: *const u8, n: usize, cap: usize) -> usize {
     unsafe {
         core::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), n);
     }
+    n
+}
+
+fn copy_bytes(out: &mut [u8], text: &[u8]) -> usize {
+    let n = text.len().min(out.len());
+    out[..n].copy_from_slice(&text[..n]);
     n
 }
 
