@@ -41,6 +41,13 @@ pub const MASK_ALL: u32 = MASK_SCRATCH | MASK_ORPHAN | MASK_OLDLOG;
 /// `cleaning` is set for the whole clean pass. `refreshing` is set while
 /// the block task is inside a scheduled or manual list refresh, which
 /// `busy()` did not previously observe.
+///
+/// This is a Dekker handshake: each side stores its own flag, then loads
+/// the other. A Release store followed by an Acquire load of a different
+/// location can reorder, so both sides can miss each other. The stores,
+/// the compare-exchange, and the loads of `cleaning` and `refreshing`
+/// therefore use [`Ordering::SeqCst`]. AArch64 `stlr`/`ldar` happen to be
+/// RCsc, but the exclusion must not depend on that.
 pub struct CleanGate {
     cleaning: AtomicBool,
     refreshing: AtomicBool,
@@ -60,11 +67,11 @@ impl CleanGate {
     }
 
     pub fn cleaning(&self) -> bool {
-        self.cleaning.load(Ordering::Acquire)
+        self.cleaning.load(Ordering::SeqCst)
     }
 
     pub fn refreshing(&self) -> bool {
-        self.refreshing.load(Ordering::Acquire)
+        self.refreshing.load(Ordering::SeqCst)
     }
 
     /// Claim the clean flag. `writers_busy` is sampled before and after
@@ -79,13 +86,13 @@ impl CleanGate {
         }
         if self
             .cleaning
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
         {
             return None;
         }
         if writers_busy() {
-            self.cleaning.store(false, Ordering::Release);
+            self.cleaning.store(false, Ordering::SeqCst);
             return None;
         }
         Some(CleanHold { gate: self })
@@ -97,16 +104,16 @@ impl CleanGate {
         if self.cleaning() {
             return false;
         }
-        self.refreshing.store(true, Ordering::Release);
+        self.refreshing.store(true, Ordering::SeqCst);
         if self.cleaning() {
-            self.refreshing.store(false, Ordering::Release);
+            self.refreshing.store(false, Ordering::SeqCst);
             return false;
         }
         true
     }
 
     pub fn end_refresh(&self) {
-        self.refreshing.store(false, Ordering::Release);
+        self.refreshing.store(false, Ordering::SeqCst);
     }
 }
 
@@ -118,7 +125,7 @@ impl Default for CleanGate {
 
 impl Drop for CleanHold<'_> {
     fn drop(&mut self) {
-        self.gate.cleaning.store(false, Ordering::Release);
+        self.gate.cleaning.store(false, Ordering::SeqCst);
     }
 }
 
