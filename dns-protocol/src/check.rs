@@ -12,13 +12,12 @@ use crate::parser::read_question;
 /// Lowercase ASCII and drop one trailing dot.
 pub fn normalize_name(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
-    for byte in name.bytes() {
-        let lower = if byte.is_ascii_uppercase() {
-            byte + 32
+    for ch in name.chars() {
+        if ch.is_ascii_uppercase() {
+            out.push(ch.to_ascii_lowercase());
         } else {
-            byte
-        };
-        out.push(lower as char);
+            out.push(ch);
+        }
     }
     if out.ends_with('.') {
         out.pop();
@@ -157,5 +156,69 @@ mod tests {
         raw[28] = 2;
         assert!(reply_question_matches(&raw, "example.com", 1, 2));
         assert!(!reply_question_matches(&raw, "example.com", 1, 1));
+    }
+
+    #[test]
+    fn normalize_name_lowercases_ascii_and_drops_one_trailing_dot() {
+        assert_eq!(normalize_name(""), "");
+        assert_eq!(normalize_name("."), "");
+        assert_eq!(normalize_name("EXAMPLE.COM"), "example.com");
+        assert_eq!(normalize_name("Example.COM."), "example.com");
+        assert_eq!(normalize_name("Example.COM.."), "example.com.");
+        assert_eq!(normalize_name("café.EXAMPLE"), "café.example");
+        assert_eq!(normalize_name("A"), "a");
+        assert_eq!(normalize_name("z"), "z");
+    }
+
+    #[test]
+    fn choose_upstream_id_scans_after_collisions_and_wraps() {
+        let draws = [
+            0x7ffe, 0x7ffe, 0x7ffe, 0x7ffe, 0x7ffe, 0x7ffe, 0x7ffe, 0x7ffe, 0x7ffe, 0x7ffe, 0x7ffe,
+            0x7ffe, 0x7ffe, 0x7ffe, 0x7ffe, 0x7ffe, 0x7ffe, 0x7ffe, 0x7ffe, 0x7ffe, 0x7ffe, 0x7ffe,
+            0x7ffe, 0x7ffe, 0x7ffe, 0x7ffe, 0x7ffe, 0x7ffe, 0x7ffe, 0x7ffe, 0x7ffe, 0x7ffe, 0x7ffe,
+        ];
+        let mut i = 0usize;
+        let id = choose_upstream_id(
+            || {
+                let drawn = draws[i];
+                i += 1;
+                drawn
+            },
+            |id| id == 0x7ffe,
+        );
+        assert_eq!(id, 0x7fff);
+
+        let wrapped = choose_upstream_id(|| 0x7fff, |id| id == 0x7fff);
+        assert_eq!(wrapped, 0x0000);
+
+        let start = choose_upstream_id(|| 0x00aa, |_| true);
+        assert_eq!(start, 0x00aa);
+    }
+
+    #[test]
+    fn reply_question_matches_rejects_unreadable_questions() {
+        let mut raw = [0u8; 16];
+        raw[2] = 0x80;
+        raw[5] = 1;
+        raw[12] = 3;
+        raw[13] = b'a';
+        assert!(!reply_question_matches(&raw, "a", 1, 1));
+
+        let looped = [
+            0x12, 0x34, 0x80, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x0C,
+            0x00, 0x01, 0x00, 0x01,
+        ];
+        assert!(!reply_question_matches(&looped, "example.com", 1, 1));
+
+        assert!(!reply_question_matches(&[0x80], "example.com", 1, 1));
+        let mut query = response("example.com", QueryType::A);
+        query[2] &= !0x80;
+        assert!(!reply_question_matches(&query, "example.com", 1, 1));
+
+        let mut missing_type = vec![
+            0x12, 0x34, 0x80, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        missing_type.extend_from_slice(&[1, b'a', 0]);
+        assert!(!reply_question_matches(&missing_type, "a", 1, 1));
     }
 }

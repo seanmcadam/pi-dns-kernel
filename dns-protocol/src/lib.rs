@@ -286,28 +286,24 @@ mod tests {
         let text_255 = "a".repeat(255);
         let bytes_255 = txt_answer(&text_255).to_bytes().expect("255-byte TXT");
         let parsed = DnsPacket::parse(&bytes_255).expect("parse 255-byte TXT");
-        match &parsed.answers[0].rdata {
-            RData::Unknown(rdata) => {
-                assert_eq!(rdata.len(), 256);
-                assert_eq!(rdata[0], 255);
-                assert_eq!(&rdata[1..], text_255.as_bytes());
-            }
-            other => panic!("expected Unknown TXT rdata, got {other:?}"),
-        }
+        let RData::Unknown(rdata) = &parsed.answers[0].rdata else {
+            panic!("expected Unknown TXT rdata");
+        };
+        assert_eq!(rdata.len(), 256);
+        assert_eq!(rdata[0], 255);
+        assert_eq!(&rdata[1..], text_255.as_bytes());
 
         let text_256 = "b".repeat(256);
         let bytes_256 = txt_answer(&text_256).to_bytes().expect("256-byte TXT");
         let parsed = DnsPacket::parse(&bytes_256).expect("parse 256-byte TXT");
-        match &parsed.answers[0].rdata {
-            RData::Unknown(rdata) => {
-                assert_eq!(rdata.len(), 258);
-                assert_eq!(rdata[0], 255);
-                assert_eq!(&rdata[1..256], &text_256.as_bytes()[..255]);
-                assert_eq!(rdata[256], 1);
-                assert_eq!(rdata[257], b'b');
-            }
-            other => panic!("expected Unknown TXT rdata, got {other:?}"),
-        }
+        let RData::Unknown(rdata) = &parsed.answers[0].rdata else {
+            panic!("expected Unknown TXT rdata");
+        };
+        assert_eq!(rdata.len(), 258);
+        assert_eq!(rdata[0], 255);
+        assert_eq!(&rdata[1..256], &text_256.as_bytes()[..255]);
+        assert_eq!(rdata[256], 1);
+        assert_eq!(rdata[257], b'b');
 
         let too_long = txt_answer(&"c".repeat(65536));
         assert!(matches!(too_long.to_bytes(), Err(BuildError::InvalidData)));
