@@ -916,7 +916,8 @@ impl FatVolume {
                         .read(&mut blocks, this_fat_block_num, "next_cluster")
                         .map_err(Error::DeviceError)?;
 
-                    while this_fat_ent_offset <= Block::LEN - 2 {
+                    while this_fat_ent_offset <= Block::LEN - 2 && current_cluster.0 < end_cluster.0
+                    {
                         let fat_entry = LittleEndian::read_u16(
                             &blocks[0][this_fat_ent_offset..=this_fat_ent_offset + 1],
                         );
@@ -947,7 +948,8 @@ impl FatVolume {
                         .read(&mut blocks, this_fat_block_num, "next_cluster")
                         .map_err(Error::DeviceError)?;
 
-                    while this_fat_ent_offset <= Block::LEN - 4 {
+                    while this_fat_ent_offset <= Block::LEN - 4 && current_cluster.0 < end_cluster.0
+                    {
                         let fat_entry = LittleEndian::read_u32(
                             &blocks[0][this_fat_ent_offset..=this_fat_ent_offset + 3],
                         ) & 0x0FFF_FFFF;
@@ -1040,7 +1042,9 @@ impl FatVolume {
             };
         debug!("Next free cluster is {:?}", self.next_free_cluster);
         if let Some(ref mut number_free_cluster) = self.free_clusters_count {
-            *number_free_cluster -= 1;
+            // FSInfo counts are advisory. A stale zero must not wrap on a
+            // successful allocation; the next close writes the hint back.
+            *number_free_cluster = number_free_cluster.saturating_sub(1);
         };
         if zero {
             let blocks = [Block::new()];
