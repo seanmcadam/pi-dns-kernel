@@ -2818,8 +2818,9 @@ document.getElementById("doc").textContent = JSON.stringify(JSON.parse(raw), nul
 /// `hdmi_diag` is the Pi 4 EDID summary for HDMI1 when that port returned
 /// a block, otherwise the HDMI0 line. `hdmi_last_shut` is the
 /// previous reboot's pre-write register dump. `hdmi_regs` is this boot's
-/// read-only dump. `hdmi_port` is `hdmi0`, `hdmi1`, `hdmi0+hdmi1`, or
-/// `none`. `vclog` is the first firmware-log line. `vclog_bytes` is the
+/// read-only dump, sampled again when the console becomes driving.
+/// `hdmi_port` is the driving port (`hdmi0`, `hdmi1`, `hdmi0+hdmi1`)
+/// while a display is up, otherwise `none`. `vclog` is the first firmware-log line. `vclog_bytes` is the
 /// rendered log `GET /vclog` returns. `vclog_status` says whether that
 /// copy wrapped or was truncated, and the `/chosen/log` size. Virt and
 /// Pi 5 report none, 0x0, zero recoveries, and `none`.

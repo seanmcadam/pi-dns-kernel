@@ -45,7 +45,9 @@ firmware domains 6 and 4 on. It then sends `NOTIFY_REBOOT`
 (`0x00030048`, no payload) and arms the watchdog the way Linux does:
 `PM_RSTS` masked with `0xfffffaaa`, `PM_WDOG` password plus 10,
 `PM_RSTC` password with `WRCFG` `0x20`. The default omits `hdmi_reset`. `/status`
-`hdmi_port` is `hdmi0`, `hdmi1`, `hdmi0+hdmi1`, or `none`.
+`hdmi_port` is `hdmi0`, `hdmi1`, `hdmi0+hdmi1`, or `none`. It names the
+port driving the display while `hdmi_state` is `up` or `fallback`, and
+`none` when no display is up.
 `hdmi_regs` and `hdmi_last_shut` label `h0`/`h1`, `phy0`/`pwr0`,
 `phy1`/`pwr1`, `pv0`/`pv1`, `hvs`, `hc0`, `hsm`, `pm`, `dvp4`, and
 `dvp8`. `/vclog` is the whole firmware message log, one line per entry,

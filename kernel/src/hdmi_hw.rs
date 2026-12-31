@@ -315,6 +315,27 @@ pub struct Ports {
 /// port, PHY, and valve words stayed at the zero they were initialized
 /// to. `dvp8` equal to 0 means both 108 MHz gates are open.
 pub fn snapshot() -> Snap {
+    let snap = read_snapshot();
+    let mask = active_ports(&snap);
+    PORT0_HI.store(use_hi_port(snap.hot, snap.hi), Ordering::Relaxed);
+    PORT1_HI.store(use_hi_port(snap.h1, snap.hi1), Ordering::Relaxed);
+    PORT_MASK.store(mask, Ordering::Relaxed);
+    USE_HI.store(
+        (mask & 1 != 0 && PORT0_HI.load(Ordering::Relaxed))
+            || (mask & 2 != 0 && PORT1_HI.load(Ordering::Relaxed)),
+        Ordering::Relaxed,
+    );
+    snap
+}
+
+/// Same reads as [`snapshot`], without updating the shutdown port mask.
+/// `/status` uses this so a diagnostic sample cannot change bring-up,
+/// recovery, or reboot behaviour.
+pub fn snapshot_status() -> Snap {
+    read_snapshot()
+}
+
+fn read_snapshot() -> Snap {
     let hsm = read(CM_HSMCTL);
     let hsd = read(CM_HSMDIV);
     let sw = read(LOW.dvp_clk + DVP_SW_INIT);
@@ -348,15 +369,6 @@ pub fn snapshot() -> Snap {
         aon: read(AON),
         pm,
     };
-    let mask = active_ports(&snap);
-    PORT0_HI.store(use_hi_port(snap.hot, snap.hi), Ordering::Relaxed);
-    PORT1_HI.store(use_hi_port(snap.h1, snap.hi1), Ordering::Relaxed);
-    PORT_MASK.store(mask, Ordering::Relaxed);
-    USE_HI.store(
-        (mask & 1 != 0 && PORT0_HI.load(Ordering::Relaxed))
-            || (mask & 2 != 0 && PORT1_HI.load(Ordering::Relaxed)),
-        Ordering::Relaxed,
-    );
     snap
 }
 
