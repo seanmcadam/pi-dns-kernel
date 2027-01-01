@@ -29,7 +29,7 @@ use fwupd::{self, Card, CommitError};
 
 /// Raw firmware chunks are 16 KiB. The hex form used by the small tests
 /// stays under the 4096 byte body limit at 1024 bytes of payload.
-const CHUNK: usize = 16 * 1024;
+const CHUNK: usize = fwupd::CHUNK_MAX as usize;
 /// Read-back work one syscall will do. Small files finish in one call.
 /// A multi-megabyte kernel takes several calls so `/status` keeps answering.
 const PUMP_BYTES: usize = 64 * 1024;
@@ -38,12 +38,14 @@ const PUMP_MS: u64 = 40;
 /// depend on how fast the browser opens the next status connection.
 const NUDGE_MS: u64 = 150;
 static LAST_NUDGE: AtomicU64 = AtomicU64::new(0);
-const TEST_MAX: u32 = 64 * 1024;
-const KERNEL_MAX: u32 = 8 * 1024 * 1024;
+const TEST_MAX: u32 = fwupd::TEST_MAX;
+const KERNEL_MAX: u32 = fwupd::KERNEL_MAX;
 const STATUS_LEN: usize = 224;
 
 const KIND_TEST: u64 = 1;
 const KIND_KERNEL: u64 = 2;
+const _: () = assert!(KIND_TEST == fwupd::KIND_TEST as u64);
+const _: () = assert!(KIND_KERNEL == fwupd::KIND_KERNEL as u64);
 const KIND_BOOT: u64 = 3;
 const KIND_JSON: u64 = 4;
 const KIND_LOG: u64 = 5;
@@ -265,102 +267,79 @@ fn chunk(kind: u64, offset: u64, total: u64, ptr: u64, len: u64) -> i64 {
     if offset == 0 && crate::sd_files::cleaning() {
         return -3;
     }
-    let Some(kind) = upload_kind(kind) else {
-        return -4;
+    let kind_u8 = match fwupd::chunk_limits(kind, offset, total, len) {
+        Ok(kind_u8) => kind_u8,
+        Err(-11) => {
+            note("too large");
+            publish(PH_IDLE, 0, 0);
+            return -11;
+        }
+        Err(code) => return code,
     };
-    if len == 0 || len > CHUNK as u64 || offset > u32::MAX as u64 || total > u32::MAX as u64 {
-        return -4;
-    }
-    let max = if kind == 1 { TEST_MAX } else { KERNEL_MAX };
-    if total == 0 || total > max as u64 {
-        note("too large");
-        publish(PH_IDLE, 0, 0);
-        return -11;
-    }
-    let offset = offset as u32;
-    let total = total as u32;
-    let len_n = len as u32;
     let mut data = [0u8; CHUNK];
     if !copy_in(ptr, &mut data[..len as usize]) {
         return -2;
     }
-    if offset == 0 {
-        let names = upload_names(kind);
-        io(|| {
-            let _ = crate::fs::delete_file(names.temp);
-            let _ = crate::fs::delete_file(kernel_names().temp);
-            let _ = crate::fs::delete_file("FWTEST.TMP");
-        });
-        match fwupd::Transfer::start(total) {
-            Ok(xfer) => {
-                *JOB.lock() = Some(Job {
-                    kind,
-                    xfer,
-                    phase: PH_RECV,
-                    verified: 0,
-                    verify: fwupd::Sha256::new(),
-                    head: [0; 64],
-                    expect: [0; 32],
-                });
-                publish(PH_RECV, 0, total);
-                note("receiving");
-            }
-            Err(_) => {
-                *JOB.lock() = None;
-                return -4;
-            }
-        }
-    }
-    enum Step {
-        Write,
-        Skip,
-        Reject,
-    }
-    let step = {
+    let offset_u = offset as u32;
+    let total_u = total as u32;
+    let len_n = len as u32;
+    let (view, dest_len) = {
         let slot = JOB.lock();
-        match slot.as_ref() {
-            Some(job) if job.kind == kind && job.xfer.total() == total && job.phase != PH_RECV => {
-                Step::Skip
-            }
-            Some(job)
-                if job.kind == kind
-                    && job.phase == PH_RECV
-                    && job.xfer.total() == total
-                    && job.xfer.got() == offset =>
-            {
-                Step::Write
-            }
-            Some(job)
-                if job.kind == kind
-                    && job.phase == PH_RECV
-                    && job.xfer.total() == total
-                    && offset < job.xfer.got()
-                    && offset.saturating_add(len_n) == job.xfer.got() =>
-            {
-                Step::Skip
-            }
-            // The job is gone because the rename already finished. A retry of
-            // the last chunk must not look like a fresh gap, and it must not
-            // append the bytes again. `finish` reports the staged state.
-            None if offset != 0
-                && offset.saturating_add(len_n) == total
-                && file_len_or_zero(upload_names(kind).dest) == total =>
-            {
-                Step::Skip
-            }
-            _ => Step::Reject,
-        }
+        let view = slot.as_ref().map(|job| fwupd::JobView {
+            kind: job.kind,
+            total: job.xfer.total(),
+            got: job.xfer.got(),
+            receiving: job.phase == PH_RECV,
+        });
+        // Same short-circuit as the old match arm: read the staged dest only
+        // when there is no job and this chunk would finish the file.
+        let dest_len =
+            if view.is_none() && offset_u != 0 && offset_u.saturating_add(len_n) == total_u {
+                file_len_or_zero(upload_names(kind_u8).dest)
+            } else {
+                0
+            };
+        (view, dest_len)
     };
-    match step {
-        Step::Reject => {
-            note("bad offset");
-            return -10;
+    match fwupd::chunk_gate(kind, offset, total, len, view, dest_len) {
+        Ok(fwupd::ChunkStep::Skip) => return 0,
+        Ok(fwupd::ChunkStep::Start) => {
+            let names = upload_names(kind_u8);
+            io(|| {
+                let _ = crate::fs::delete_file(names.temp);
+                let _ = crate::fs::delete_file(kernel_names().temp);
+                let _ = crate::fs::delete_file("FWTEST.TMP");
+            });
+            match fwupd::Transfer::start(total_u) {
+                Ok(xfer) => {
+                    *JOB.lock() = Some(Job {
+                        kind: kind_u8,
+                        xfer,
+                        phase: PH_RECV,
+                        verified: 0,
+                        verify: fwupd::Sha256::new(),
+                        head: [0; 64],
+                        expect: [0; 32],
+                    });
+                    publish(PH_RECV, 0, total_u);
+                    note("receiving");
+                }
+                Err(_) => {
+                    *JOB.lock() = None;
+                    return -4;
+                }
+            }
         }
-        Step::Skip => return 0,
-        Step::Write => {}
+        Ok(fwupd::ChunkStep::Write) => {}
+        Err(code) => {
+            if code == -10 {
+                note("bad offset");
+            }
+            return code;
+        }
     }
-    let names = upload_names(kind);
-    let wrote = io(|| crate::fs::write_named(names.temp, &data[..len as usize], offset != 0));
+    let names = upload_names(kind_u8);
+    let wrote = io(|| crate::fs::write_named(names.temp, &data[..len as usize], offset_u != 0));
     if wrote.is_err() {
         io(|| {
             let _ = crate::fs::delete_file(names.temp);
@@ -373,10 +352,16 @@ fn chunk(kind: u64, offset: u64, total: u64, ptr: u64, len: u64) -> i64 {
     let accepted = {
         let mut slot = JOB.lock();
         match slot.as_mut() {
-            Some(job) if job.kind == kind && job.phase == PH_RECV && job.xfer.got() == offset => {
-                job.xfer.accept(offset, &data[..len as usize]).is_ok()
+            Some(job)
+                if job.kind == kind_u8 && job.phase == PH_RECV && job.xfer.got() == offset_u =>
+            {
+                job.xfer.accept(offset_u, &data[..len as usize]).is_ok()
             }
-            Some(job) if job.kind == kind && job.xfer.got() == offset.saturating_add(len_n) => true,
+            Some(job)
+                if job.kind == kind_u8 && job.xfer.got() == offset_u.saturating_add(len_n) =>
+            {
+                true
+            }
             _ => false,
         }
     };
@@ -385,7 +370,7 @@ fn chunk(kind: u64, offset: u64, total: u64, ptr: u64, len: u64) -> i64 {
         return -10;
     }
     let got = JOB.lock().as_ref().map(|job| job.xfer.got()).unwrap_or(0);
-    publish(PH_RECV, got, total);
+    publish(PH_RECV, got, total_u);
     0
 }
 
@@ -973,11 +958,7 @@ fn points_at(text: &str, kernel: &str) -> bool {
 }
 
 fn upload_kind(kind: u64) -> Option<u8> {
-    match kind {
-        KIND_TEST => Some(1),
-        KIND_KERNEL => Some(2),
-        _ => None,
-    }
+    fwupd::upload_kind(kind)
 }
 
 fn upload_names(kind: u8) -> Names {
