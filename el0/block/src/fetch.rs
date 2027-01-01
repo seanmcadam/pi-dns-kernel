@@ -14,7 +14,6 @@
 
 use alloc::boxed::Box;
 use alloc::vec;
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use embedded_io::{ErrorType, Read, Write};
 use embedded_tls::blocking::{
@@ -31,6 +30,7 @@ use crate::syscall::{
     sys, time_ms, BLOCK, RANDOM, TCP_CONNECT, TCP_RECV, TCP_SEND, UDP_BIND, UDP_RECV, UDP_SEND,
     YIELD,
 };
+use blocklist::fetch::{self, Body, ListUrl, Stop};
 
 const ISRG1: &[u8] = include_bytes!("../roots/isrgx1.der");
 const ISRG2: &[u8] = include_bytes!("../roots/isrgx2.der");
@@ -346,65 +346,6 @@ impl Write for Sock {
     }
 }
 
-struct Url<'a> {
-    https: bool,
-    host: &'a str,
-    port: u16,
-    path: &'a str,
-}
-
-fn parse_url(url: &str) -> Result<Url<'_>, &'static str> {
-    let (https, rest) = if let Some(rest) = url.strip_prefix("https://") {
-        (true, rest)
-    } else if let Some(rest) = url.strip_prefix("http://") {
-        (false, rest)
-    } else {
-        return Err("url");
-    };
-    let (authority, path) = match rest.split_once('/') {
-        Some((host, path)) => (host, path),
-        None => (rest, ""),
-    };
-    if authority.is_empty() || authority.len() > 63 {
-        return Err("host");
-    }
-    let (host, port) = if let Some((host, port)) = authority.rsplit_once(':') {
-        let port: u16 = port.parse().map_err(|_| "port")?;
-        if port == 0 {
-            return Err("port");
-        }
-        (host, port)
-    } else {
-        (authority, if https { 443 } else { 80 })
-    };
-    if host.is_empty() {
-        return Err("host");
-    }
-    let path = if path.is_empty() { "/" } else { path };
-    Ok(Url {
-        https,
-        host,
-        port,
-        path,
-    })
-}
-
-fn ipv4(text: &str) -> Option<[u8; 4]> {
-    let mut ip = [0u8; 4];
-    let mut n = 0;
-    for part in text.split('.') {
-        if n == 4 {
-            return None;
-        }
-        if part.is_empty() || (part.len() > 1 && part.starts_with('0')) {
-            return None;
-        }
-        ip[n] = part.parse().ok()?;
-        n += 1;
-    }
-    if n == 4 { Some(ip) } else { None }
-}
-
 const RESOLVE_BUDGET_MS: u64 = 8_000;
 const QUERY_MS: u64 = 2_000;
 const CNAME_HOPS: usize = 4;
@@ -416,7 +357,7 @@ enum Found {
 }
 
 fn resolve(host: &str, dns: &[[u8; 4]]) -> Result<[u8; 4], &'static str> {
-    if let Some(ip) = ipv4(host) {
+    if let Some(ip) = fetch::ipv4(host) {
         return Ok(ip);
     }
     ensure_dns();
@@ -537,165 +478,6 @@ fn connect(ip: [u8; 4], port: u16) -> Result<i64, &'static str> {
     }
 }
 
-enum Stop {
-    /// TLS close_notify. The bytes already received may be the whole body.
-    Clean,
-    /// Timeout or a broken record. A partial body must not be published.
-    Fail,
-}
-
-enum Body {
-    Done,
-    Redirect(alloc::string::String),
-}
-
-/// GitHub's raw redirect carries about 5 KiB of response headers.
-const HEADER_MAX: usize = 8192;
-
-fn http_body(
-    mut read: impl FnMut(&mut [u8]) -> Result<usize, Stop>,
-    mut emit: impl FnMut(&[u8]) -> Result<(), &'static str>,
-) -> Result<Body, &'static str> {
-    let mut raw = Vec::new();
-    let mut buf = [0u8; 1024];
-    loop {
-        let n = match read(&mut buf) {
-            Ok(0) | Err(Stop::Clean) | Err(Stop::Fail) => return Err("http"),
-            Ok(n) => n,
-        };
-        if raw.len() + n > HEADER_MAX {
-            return Err("http");
-        }
-        raw.extend_from_slice(&buf[..n]);
-        let Some(split) = raw.windows(4).position(|window| window == b"\r\n\r\n") else {
-            continue;
-        };
-        let headers = raw[..split].to_vec();
-        let first = raw[split + 4..].to_vec();
-        return match blocklist::http::status_kind(&headers) {
-            blocklist::http::StatusKind::Redirect => {
-                let loc = blocklist::http::header_value(&headers, "location").ok_or("redirect")?;
-                let text = core::str::from_utf8(loc).map_err(|_| "redirect")?;
-                Ok(Body::Redirect(alloc::string::String::from(text)))
-            }
-            blocklist::http::StatusKind::Other => Err("http"),
-            blocklist::http::StatusKind::Ok => {
-                if blocklist::http::chunked(&headers)? {
-                    read_chunked(&first, &mut read, &mut emit)
-                } else {
-                    read_plain(
-                        &first,
-                        blocklist::content_length(&headers),
-                        &mut read,
-                        &mut emit,
-                    )
-                }
-            }
-        };
-    }
-}
-
-fn read_plain(
-    first: &[u8],
-    expect: Option<usize>,
-    read: &mut impl FnMut(&mut [u8]) -> Result<usize, Stop>,
-    emit: &mut impl FnMut(&[u8]) -> Result<(), &'static str>,
-) -> Result<Body, &'static str> {
-    let mut got = 0usize;
-    let mut take = first;
-    if let Some(max) = expect {
-        take = &take[..take.len().min(max)];
-    }
-    if !take.is_empty() {
-        emit(take)?;
-        got = take.len();
-    }
-    let mut buf = [0u8; 1024];
-    loop {
-        if expect.is_some_and(|max| got >= max) {
-            return Ok(Body::Done);
-        }
-        match read(&mut buf) {
-            Ok(0) | Err(Stop::Clean) => {
-                return if blocklist::body_complete(expect, got, blocklist::ReadEnd::Clean) {
-                    Ok(Body::Done)
-                } else {
-                    Err("short")
-                };
-            }
-            Ok(n) => {
-                let mut take = n;
-                if let Some(max) = expect {
-                    take = take.min(max.saturating_sub(got));
-                }
-                if take > 0 {
-                    emit(&buf[..take])?;
-                    got += take;
-                }
-            }
-            Err(Stop::Fail) => return Err("io"),
-        }
-    }
-}
-
-fn read_chunked(
-    first: &[u8],
-    read: &mut impl FnMut(&mut [u8]) -> Result<usize, Stop>,
-    emit: &mut impl FnMut(&[u8]) -> Result<(), &'static str>,
-) -> Result<Body, &'static str> {
-    let mut dec = blocklist::http::Chunked::new();
-    if !first.is_empty() && dec.push(first, &mut *emit)? {
-        return Ok(Body::Done);
-    }
-    let mut buf = [0u8; 1024];
-    loop {
-        match read(&mut buf) {
-            Ok(0) | Err(Stop::Clean) => return Err("short"),
-            Err(Stop::Fail) => return Err("io"),
-            Ok(n) => {
-                if dec.push(&buf[..n], &mut *emit)? {
-                    return Ok(Body::Done);
-                }
-            }
-        }
-    }
-}
-
-fn push_port(out: &mut Vec<u8>, port: u16) {
-    let mut buf = [0u8; 5];
-    let mut n = port;
-    let mut i = buf.len();
-    loop {
-        i -= 1;
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    out.extend_from_slice(&buf[i..]);
-}
-
-fn request_bytes(url: &Url<'_>) -> Result<Vec<u8>, &'static str> {
-    let mut req = Vec::new();
-    req.extend_from_slice(b"GET ");
-    if url.path.starts_with('/') {
-        req.extend_from_slice(url.path.as_bytes());
-    } else {
-        req.extend_from_slice(b"/");
-        req.extend_from_slice(url.path.as_bytes());
-    }
-    req.extend_from_slice(b" HTTP/1.1\r\nHost: ");
-    req.extend_from_slice(url.host.as_bytes());
-    let usual = if url.https { 443 } else { 80 };
-    if url.port != usual {
-        req.push(b':');
-        push_port(&mut req, url.port);
-    }
-    req.extend_from_slice(b"\r\nUser-Agent: pi-dns\r\nConnection: close\r\n\r\n");
-    Ok(req)
-}
-
 pub fn download(
     url: &str,
     unix: i64,
@@ -712,7 +494,7 @@ pub fn download(
         // `parsed` borrows `current`. The block ends before a redirect
         // replaces `current` or `from_host`.
         let (outcome, host_now) = {
-            let parsed = parse_url(&current)?;
+            let parsed = fetch::parse_list_url(&current)?;
             https_only = https_only || parsed.https;
             if parsed.https && unix <= 0 {
                 return Err("clock");
@@ -741,7 +523,7 @@ pub fn download(
 }
 
 fn fetch_one(
-    parsed: &Url<'_>,
+    parsed: &ListUrl<'_>,
     unix: i64,
     dns: &[[u8; 4]],
     scope: blocklist::redirect::Scope,
@@ -758,14 +540,14 @@ fn fetch_one(
     let fd = connect(ip, parsed.port)?;
     let deadline = time_ms().saturating_add(IDLE_MS);
     let mut sock = Sock { fd, deadline };
-    let req = request_bytes(parsed)?;
+    let req = fetch::get_request(parsed);
     let result = if parsed.https {
         UNIX.store(unix, Ordering::Relaxed);
         load_extra();
         https_get(&mut sock, parsed.host, &req, emit)
     } else {
         sock.write_all(&req).map_err(|_| "io")?;
-        http_body(|buf| sock.read(buf).map_err(|_| Stop::Fail), emit)
+        fetch::http_body(|buf| sock.read(buf).map_err(|_| Stop::Fail), emit)
     };
     crate::syscall::close_tcp(fd);
     result
@@ -793,7 +575,7 @@ fn https_get(
         .map_err(|_| "tls")?;
     tls.write_all(req).map_err(|_| "tls")?;
     tls.flush().map_err(|_| "tls")?;
-    http_body(
+    fetch::http_body(
         |buf| match tls.read(buf) {
             Ok(n) => Ok(n),
             Err(TlsError::ConnectionClosed) => Err(Stop::Clean),
