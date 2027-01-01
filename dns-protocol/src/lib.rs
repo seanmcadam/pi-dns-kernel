@@ -12,11 +12,13 @@ mod builder;
 mod check;
 mod packet;
 mod parser;
+mod records;
 
 pub use builder::*;
 pub use check::{choose_upstream_id, normalize_name, reply_question_matches};
 pub use packet::*;
 pub use parser::*;
+pub use records::*;
 
 #[cfg(test)]
 mod tests {
