@@ -91,21 +91,8 @@ static GW_REFRESH_MS: AtomicU64 = AtomicU64::new(0);
 /// that stamp, so a quiet link would solicit the gateway every minute.
 const GATEWAY_HOLD_MS: u64 = 20_000;
 
-#[derive(Debug, Clone, Copy)]
-pub enum NetworkMode {
-    Static {
-        ip: [u8; 4],
-        netmask: [u8; 4],
-        gateway: [u8; 4],
-    },
-    /// Ask for an address, then use the fallback if no lease arrives in time.
-    Dhcp {
-        fallback_ip: [u8; 4],
-        fallback_netmask: [u8; 4],
-        fallback_gateway: [u8; 4],
-        timeout_ms: u64,
-    },
-}
+/// Same shape as [`config::apply::NetMode`]. The kernel keeps this name.
+pub type NetworkMode = config::apply::NetMode;
 
 #[derive(Debug)]
 pub enum NetworkError {

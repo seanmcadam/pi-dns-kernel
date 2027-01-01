@@ -20,6 +20,7 @@ extern crate alloc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+pub mod apply;
 pub mod first_boot;
 pub mod main_load;
 pub mod watchdog;
@@ -2561,6 +2562,39 @@ mod tests {
             .message
             .contains("exceeds 1"));
         assert_eq!(decode_form_value_max("%C3%A9", 2).unwrap(), "é");
+    }
+
+    /// Same cases as `http-server` `form_decoded`. The HTTP crate cannot
+    /// depend on `config` without changing `Cargo.lock`, so both copies
+    /// stay pinned to this table.
+    #[test]
+    fn form_decoder_matches_the_http_server_copy() {
+        assert_eq!(form_value("note=a+b", "note"), Some("a+b"));
+        assert_eq!(form_value("bare", "bare"), Some(""));
+        assert_eq!(form_value("a=1", "missing"), None);
+        assert_eq!(decode_form_value("").unwrap(), "");
+        assert_eq!(decode_form_value("a+b").unwrap(), "a b");
+        assert_eq!(decode_form_value("%2F").unwrap(), "/");
+        assert_eq!(decode_form_value("%2f").unwrap(), "/");
+        assert_eq!(decode_form_value("%C3%A9").unwrap(), "é");
+        assert_eq!(decode_form_value("%20x").unwrap(), " x");
+        assert_eq!(
+            decode_form_value("%").unwrap_err().message,
+            "malformed form"
+        );
+        assert!(decode_form_value("%2").is_err());
+        assert!(decode_form_value("%GG").is_err());
+        assert!(decode_form_value("%2G").is_err());
+        assert!(decode_form_value("%FF").is_err());
+        let too_long = "a".repeat(UPLOAD_MAX + 1);
+        assert_eq!(
+            decode_form_value(&too_long).unwrap_err().message,
+            "upload exceeds 4096 bytes"
+        );
+        assert_eq!(
+            decode_form_value(&"b".repeat(UPLOAD_MAX)).unwrap().len(),
+            UPLOAD_MAX
+        );
     }
 
     #[test]
