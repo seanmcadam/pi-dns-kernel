@@ -12,6 +12,7 @@ use alloc::vec::Vec;
 
 pub mod compact;
 pub mod download;
+pub mod fetch;
 pub mod fetch_log;
 pub mod gate;
 pub mod http;
