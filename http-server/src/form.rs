@@ -475,6 +475,35 @@ mod tests {
         assert_eq!(form_decoded(&exact, "note").unwrap().len(), UPLOAD_MAX);
     }
 
+    /// Same cases as `config` `form_decoder_matches_the_http_server_copy`.
+    /// `http-server` cannot depend on `config` without changing `Cargo.lock`.
+    #[test]
+    fn form_decoder_matches_the_config_copy() {
+        assert_eq!(raw_form_value("note=a+b", "note"), Some("a+b"));
+        assert_eq!(raw_form_value("bare", "bare"), Some(""));
+        assert_eq!(raw_form_value("a=1", "missing"), None);
+        assert_eq!(decode_form_value("").unwrap(), "");
+        assert_eq!(decode_form_value("a+b").unwrap(), "a b");
+        assert_eq!(decode_form_value("%2F").unwrap(), "/");
+        assert_eq!(decode_form_value("%2f").unwrap(), "/");
+        assert_eq!(decode_form_value("%C3%A9").unwrap(), "é");
+        assert_eq!(decode_form_value("%20x").unwrap(), " x");
+        assert_eq!(decode_form_value("%").unwrap_err(), "malformed form");
+        assert!(decode_form_value("%2").is_err());
+        assert!(decode_form_value("%GG").is_err());
+        assert!(decode_form_value("%2G").is_err());
+        assert!(decode_form_value("%FF").is_err());
+        let too_long = "a".repeat(UPLOAD_MAX + 1);
+        assert_eq!(
+            decode_form_value(&too_long).unwrap_err(),
+            "upload exceeds 4096 bytes"
+        );
+        assert_eq!(
+            decode_form_value(&"b".repeat(UPLOAD_MAX)).unwrap().len(),
+            UPLOAD_MAX
+        );
+    }
+
     #[test]
     fn form_flag_and_number_reject_values_outside_the_tokens() {
         assert_eq!(form_flag("enabled=0", "enabled"), Ok(false));
