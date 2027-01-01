@@ -8,8 +8,8 @@ use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 use dns_cache::DnsCache;
 use dns_protocol::{
     choose_upstream_id, error_response, forward_room, normalize_name, parse_ipv4_strict,
-    parse_rdata, parse_record_dump, reply_question_matches, servfail_from_query, DnsPacket,
-    QueryType, RData, RecordClass, RecordLine, RecordType, ResourceRecord, MAX_PENDING,
+    parse_rdata, parse_record_dump, push_forward, reply_question_matches, servfail_from_query,
+    DnsPacket, QueryType, RData, RecordClass, RecordLine, RecordType, ResourceRecord, MAX_PENDING,
 };
 
 use crate::fmt::{push_bytes, push_ip};
@@ -635,12 +635,12 @@ fn queue_forwards(queue: &mut Vec<(Vec<u8>, [u8; 4])>, more: Vec<(Vec<u8>, [u8; 
 }
 
 fn enqueue_forward(queue: &mut Vec<(Vec<u8>, [u8; 4])>, item: (Vec<u8>, [u8; 4])) -> bool {
-    if queue.len() >= MAX_PENDING {
+    if push_forward(queue, item) {
+        true
+    } else {
         FORWARD_DROPS.fetch_add(1, Ordering::Relaxed);
-        return false;
+        false
     }
-    queue.push(item);
-    true
 }
 
 fn mark_retry_sent(item: &mut PendingQuery, id: u16, upstream_idx: usize, now: u64) {

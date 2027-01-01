@@ -69,9 +69,6 @@ mod failover;
 #[path = "../../el0/dns/src/health.rs"]
 mod health;
 
-#[path = "../../el0/dns/src/ipv6.rs"]
-mod ipv6;
-
 #[path = "../../el0/dns/src/tcp.rs"]
 mod tcp;
 

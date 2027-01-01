@@ -47,10 +47,8 @@ pub fn parse_ipv4_strict(s: &str) -> Option<[u8; 4]> {
     }
 }
 
-/// Copy of `el0/dns/src/ipv6.rs` `parse_ipv6`. `dns-protocol` cannot depend
-/// on the EL0 DNS binary. Host tests pin the same accepted and rejected
-/// texts as that helper.
-fn parse_ipv6(text: &str) -> Option<[u8; 16]> {
+/// Parse a configured IPv6 address.
+pub fn parse_ipv6(text: &str) -> Option<[u8; 16]> {
     text.parse::<core::net::Ipv6Addr>()
         .ok()
         .map(|addr| addr.octets())
@@ -82,8 +80,8 @@ pub fn parse_record_dump(text: &str) -> Vec<RecordLine> {
 }
 
 /// Rdata text for a local record. `A` uses [`parse_ipv4_strict`]. `AAAA`
-/// uses the same IPv6 parser as `el0/dns/src/ipv6.rs`. `CNAME` and `PTR`
-/// keep the value as written. Any other kind is rejected.
+/// uses [`parse_ipv6`]. `CNAME` and `PTR` keep the value as written. Any
+/// other kind is rejected.
 pub fn parse_rdata(kind: &str, value: &str) -> Option<RData> {
     match kind {
         "A" => parse_ipv4_strict(value).map(RData::A),
@@ -97,6 +95,16 @@ pub fn parse_rdata(kind: &str, value: &str) -> Option<RData> {
 /// True while the pending-forward table still has a free slot.
 pub fn forward_room(pending: usize) -> bool {
     pending < MAX_PENDING
+}
+
+/// Push `item` when the forward queue still has a free slot. Returns
+/// false and leaves `queue` unchanged when it already holds `MAX_PENDING`.
+pub fn push_forward<T>(queue: &mut Vec<T>, item: T) -> bool {
+    if !forward_room(queue.len()) {
+        return false;
+    }
+    queue.push(item);
+    true
 }
 
 /// SERVFAIL built from the original query bytes. `None` when the query
@@ -308,9 +316,7 @@ mod tests {
     }
 
     #[test]
-    fn copied_ipv6_parser_matches_el0_cases() {
-        // Same texts as `el0/dns/src/ipv6.rs`. That helper stays there;
-        // this crate cannot depend on the EL0 binary.
+    fn parse_ipv6_accepts_configured_text() {
         assert_eq!(
             parse_ipv6("2001:db8::1"),
             Some([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
@@ -339,21 +345,26 @@ mod tests {
     }
 
     #[test]
-    fn forward_queue_holds_more_than_64_and_stops_at_the_cap() {
+    fn expired_forwards_beyond_64_all_enqueue_retries() {
         let mut queue = Vec::new();
         let count = 100usize;
         for index in 0..count {
-            assert!(forward_room(queue.len()));
-            queue.push(index);
+            assert!(push_forward(&mut queue, index));
         }
         assert_eq!(queue.len(), count);
         assert!(queue.len() > 64);
+        for (slot, item) in queue.iter().enumerate() {
+            assert_eq!(*item, slot);
+        }
+
         while queue.len() < MAX_PENDING {
-            assert!(forward_room(queue.len()));
-            queue.push(queue.len());
+            let next = queue.len();
+            assert!(push_forward(&mut queue, next));
         }
         assert_eq!(queue.len(), MAX_PENDING);
-        assert!(!forward_room(queue.len()));
+        assert!(!push_forward(&mut queue, 999));
+        assert_eq!(queue.len(), MAX_PENDING);
+        assert_eq!(queue.last().copied(), Some(MAX_PENDING - 1));
     }
 
     #[test]
