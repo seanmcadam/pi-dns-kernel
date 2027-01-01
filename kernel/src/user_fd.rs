@@ -85,6 +85,7 @@ use smoltcp::iface::SocketHandle;
 use smoltcp::socket::{tcp, udp};
 use smoltcp::wire::{IpAddress, IpEndpoint, Ipv4Address};
 
+use crate::fd_reap::{close_reap, pool_reclaim, port_from_counter, port_ok, TCP_IDLE_MS};
 use crate::net::service;
 
 const TIME_MS: u64 = 4;
@@ -209,9 +210,6 @@ const MAX_PACKET: usize = 4096;
 /// closes without sending stays out of `may_recv`, so the slot is put back
 /// into LISTEN on the next poll instead of waiting for the application.
 const LISTENERS: usize = service::TCP_LISTENERS;
-/// Hardware-timer budget for an idle HTTP recv or send, a listen slot that
-/// has left LISTEN, and a `Kind::Closing` socket whose peer never ACKs.
-const TCP_IDLE_MS: u64 = 5_000;
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -880,15 +878,6 @@ fn tcp_connect_job(id: usize, stack: &mut crate::net::NetworkStack) -> service::
     let _lock = FD_LOCK[task].lock();
     table_of(task)[fd] = Kind::Empty;
     service::Step::Done(EIO)
-}
-
-/// Ephemeral TCP source ports stay in `40000..=65535`. A `u32` counter
-/// modulo the range width wraps `65535` back to `40000` without pinning.
-const EPHEMERAL_BASE: u16 = 40000;
-const EPHEMERAL_SPAN: u32 = 65535 - 40000 + 1;
-
-fn port_from_counter(raw: u32) -> u16 {
-    EPHEMERAL_BASE + (raw % EPHEMERAL_SPAN) as u16
 }
 
 fn next_local_port() -> u16 {
@@ -1655,7 +1644,6 @@ static mut CLOSE_SINCE: [[u64; MAX_FD]; TASKS] = [[0; MAX_FD]; TASKS];
 /// `DNS_DOWN` is the first ms that descriptor was no longer a UDP socket.
 /// Zero means it is up, or it has never been bound. The supervisor reads
 /// both without `FD`.
-pub const DNS_GONE_MS: u64 = 5_000;
 static DNS_FD: AtomicU8 = AtomicU8::new(0xFF);
 static DNS_DOWN: AtomicU64 = AtomicU64::new(0);
 
@@ -1682,13 +1670,6 @@ fn watch_dns_socket(task: usize, table: &[Kind; MAX_FD]) {
     }
     let now = crate::timer::millis().max(1);
     let _ = DNS_DOWN.compare_exchange(0, now, Ordering::AcqRel, Ordering::Relaxed);
-}
-
-/// Bound once, then missing, for the whole budget. A task that has not
-/// bound yet does not start the clock.
-#[cfg(test)]
-fn dns_gone(bound: bool, present: bool, age_ms: u64) -> bool {
-    bound && !present && age_ms >= DNS_GONE_MS
 }
 
 pub fn http_listen_down_ms() -> u64 {
@@ -1851,20 +1832,6 @@ fn reap_clients(task: usize, table: &mut [Kind], stack: &mut crate::net::Network
     }
 }
 
-/// A closing socket is reaped once its send buffer has drained and the
-/// handshake is over. A peer that never ACKs used to pin the descriptor.
-/// `age_ms` is the hardware-timer age of the close. `hold` keeps a finished
-/// close until that budget so a test can fill the fd table.
-fn close_reap(send_queued: bool, connected: bool, age_ms: u64, hold: bool) -> bool {
-    if age_ms >= TCP_IDLE_MS {
-        return true;
-    }
-    if hold {
-        return false;
-    }
-    !send_queued && !connected
-}
-
 fn note_close_reaped(task: usize, index: usize, port: u16, forced: bool) {
     unsafe { CLOSE_SINCE[task][index] = 0 };
     if port != 80 {
@@ -1984,11 +1951,6 @@ fn trim_tcp_pool(stack: &mut crate::net::NetworkStack) {
     }
 }
 
-/// True when the oldest parked socket should go back to the heap.
-fn pool_reclaim(len: usize, floor: usize, oldest_age_ms: u64, idle_ms: u64) -> bool {
-    len > floor && oldest_age_ms >= idle_ms
-}
-
 fn take_udp(stack: &mut crate::net::NetworkStack) -> SocketHandle {
     unsafe {
         if UDP_POOL_N > 0 {
@@ -2039,14 +2001,6 @@ fn meta(n: usize) -> Vec<udp::PacketMetadata> {
         items.push(udp::PacketMetadata::EMPTY);
     }
     items
-}
-
-fn port_ok(port: u64) -> Option<u16> {
-    if port == 0 || port > 65535 {
-        None
-    } else {
-        Some(port as u16)
-    }
 }
 
 fn fd_index(fd: u64) -> Option<usize> {
@@ -3071,68 +3025,6 @@ fn display_set(vnc: u64, port: u64, pass_ptr: u64, pass_len: u64, hdmi: u64, err
             let _ = write_err(err, 160, &message);
             EINVAL
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{close_reap, pool_reclaim};
-
-    #[test]
-    fn a_drained_close_is_reaped_immediately() {
-        assert!(close_reap(false, false, 0, false));
-    }
-
-    #[test]
-    fn an_unacked_close_is_held_until_the_budget() {
-        assert!(!close_reap(true, false, 0, false));
-        assert!(!close_reap(true, false, 4_999, false));
-        assert!(close_reap(true, true, 5_000, false));
-    }
-
-    #[test]
-    fn a_held_close_fills_the_table_until_the_budget() {
-        assert!(!close_reap(false, false, 0, true));
-        assert!(!close_reap(false, false, 4_999, true));
-        assert!(close_reap(false, false, 5_000, true));
-    }
-
-    #[test]
-    fn idle_parked_sockets_drop_back_to_the_floor() {
-        assert!(!pool_reclaim(2, 2, 10_000, 5_000));
-        assert!(!pool_reclaim(8, 2, 4_999, 5_000));
-        assert!(pool_reclaim(8, 2, 5_000, 5_000));
-        assert!(pool_reclaim(3, 2, 5_000, 5_000));
-    }
-
-    #[test]
-    fn dns_socket_is_watched_only_after_it_binds() {
-        use super::dns_gone;
-        assert!(!dns_gone(false, false, 60_000));
-        assert!(!dns_gone(true, true, 60_000));
-        assert!(!dns_gone(true, false, 4_999));
-        assert!(dns_gone(true, false, 5_000));
-    }
-
-    #[test]
-    fn ephemeral_port_wraps_from_65535_without_pinning() {
-        use super::{port_from_counter, EPHEMERAL_SPAN};
-        // Counter value `EPHEMERAL_SPAN - 1` is the last port of the range.
-        let last = EPHEMERAL_SPAN - 1;
-        assert_eq!(port_from_counter(last), 65535);
-        assert_eq!(port_from_counter(last + 1), 40000);
-        assert_eq!(port_from_counter(last + 2), 40001);
-        assert_eq!(port_from_counter(last + 3), 40002);
-        assert_ne!(port_from_counter(last + 1), port_from_counter(last + 2));
-        let mut prev = port_from_counter(0);
-        assert_eq!(prev, 40000);
-        for raw in 1..EPHEMERAL_SPAN {
-            let port = port_from_counter(raw);
-            assert_eq!(port, prev + 1);
-            prev = port;
-        }
-        assert_eq!(prev, 65535);
-        assert_eq!(port_from_counter(EPHEMERAL_SPAN), 40000);
     }
 }
 

@@ -57,6 +57,16 @@ mod sdhci_cmd;
 #[path = "../../kernel/src/fd_scope.rs"]
 mod fd_scope;
 
+#[path = "../../kernel/src/eth_frame.rs"]
+mod eth_frame;
+
+#[path = "../../kernel/src/fd_reap.rs"]
+mod fd_reap;
+
+#[allow(unexpected_cfgs)]
+#[path = "../../kernel/src/net/rearm.rs"]
+mod rearm;
+
 #[path = "../../kernel/src/hdmi_decision.rs"]
 mod hdmi_decision;
 

@@ -4,6 +4,9 @@
 //! drops before the GIC end-of-interrupt. The poll stores `masked` clear and
 //! only then unmasks. A packet that arrives in that window runs the handler
 //! again and sets `masked`.
+//!
+//! Host `cargo test --lib` does not compile the kernel binary. `fault-log`
+//! includes this file so the host tests run.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -49,5 +52,15 @@ mod tests {
         let passes = until_clear(&masked, || {});
         assert_eq!(passes, 1);
         assert!(!masked.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_stuck_mask_stops_after_eight_unmasks() {
+        let masked = AtomicBool::new(true);
+        let passes = until_clear(&masked, || {
+            masked.store(true, Ordering::Release);
+        });
+        assert_eq!(passes, 8);
+        assert!(masked.load(Ordering::Relaxed));
     }
 }

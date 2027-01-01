@@ -675,7 +675,7 @@ fn bounce_stalled_http(now: u64) {
 /// the last published table while that task is down.
 fn bounce_stalled_dns(now: u64) {
     let since = crate::user_fd::dns_down_ms();
-    if since == 0 || now.saturating_sub(since) < crate::user_fd::DNS_GONE_MS {
+    if since == 0 || !crate::fd_reap::dns_gone(true, false, now.saturating_sub(since)) {
         return;
     }
     crate::user_fd::clear_dns_down();
