@@ -260,8 +260,9 @@ mod tests {
 
     #[test]
     fn content_length_is_an_ordinary_header() {
-        // Body limits and Content-Length checks live in el0/http. The parser
-        // stores the header text and whatever bytes followed the blank line.
+        // Body limits and Content-Length checks live in the form parsers.
+        // The request parser stores the header text and whatever bytes
+        // followed the blank line.
         let absent = parse_ok(b"POST / HTTP/1.1\r\n\r\nabc");
         assert_eq!(absent.get_header("Content-Length"), None);
         assert_eq!(absent.body, b"abc");
