@@ -41,7 +41,9 @@ pub enum ChunkStep {
     Skip,
 }
 
-fn upload_kind(kind: u64) -> Option<u8> {
+/// Map a firmware syscall kind to the upload kind. `1` is the test file
+/// and `2` is the kernel image. Any other value is rejected.
+pub fn upload_kind(kind: u64) -> Option<u8> {
     match kind {
         1 => Some(KIND_TEST),
         2 => Some(KIND_KERNEL),
@@ -155,6 +157,11 @@ mod tests {
 
     #[test]
     fn limits_map_kind_and_keep_check_order() {
+        assert_eq!(upload_kind(1), Some(KIND_TEST));
+        assert_eq!(upload_kind(2), Some(KIND_KERNEL));
+        assert_eq!(upload_kind(0), None);
+        assert_eq!(upload_kind(3), None);
+        assert_eq!(upload_kind(u64::MAX), None);
         assert_eq!(chunk_limits(1, 0, 16, 1), Ok(KIND_TEST));
         assert_eq!(chunk_limits(2, 0, 4096, 1), Ok(KIND_KERNEL));
         assert_eq!(chunk_limits(0, 0, 16, 1), Err(-4));

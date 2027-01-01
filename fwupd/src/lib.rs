@@ -12,8 +12,8 @@ pub mod sd_xfer;
 pub mod sdhs;
 
 pub use chunk::{
-    chunk_gate, chunk_limits, ChunkStep, JobView, CHUNK_MAX, KERNEL_MAX, KIND_KERNEL, KIND_TEST,
-    TEST_MAX,
+    chunk_gate, chunk_limits, upload_kind, ChunkStep, JobView, CHUNK_MAX, KERNEL_MAX, KIND_KERNEL,
+    KIND_TEST, TEST_MAX,
 };
 
 const K: [u32; 64] = [

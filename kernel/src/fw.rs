@@ -29,7 +29,7 @@ use fwupd::{self, Card, CommitError};
 
 /// Raw firmware chunks are 16 KiB. The hex form used by the small tests
 /// stays under the 4096 byte body limit at 1024 bytes of payload.
-const CHUNK: usize = 16 * 1024;
+const CHUNK: usize = fwupd::CHUNK_MAX as usize;
 /// Read-back work one syscall will do. Small files finish in one call.
 /// A multi-megabyte kernel takes several calls so `/status` keeps answering.
 const PUMP_BYTES: usize = 64 * 1024;
@@ -38,12 +38,14 @@ const PUMP_MS: u64 = 40;
 /// depend on how fast the browser opens the next status connection.
 const NUDGE_MS: u64 = 150;
 static LAST_NUDGE: AtomicU64 = AtomicU64::new(0);
-const TEST_MAX: u32 = 64 * 1024;
-const KERNEL_MAX: u32 = 8 * 1024 * 1024;
+const TEST_MAX: u32 = fwupd::TEST_MAX;
+const KERNEL_MAX: u32 = fwupd::KERNEL_MAX;
 const STATUS_LEN: usize = 224;
 
 const KIND_TEST: u64 = 1;
 const KIND_KERNEL: u64 = 2;
+const _: () = assert!(KIND_TEST == fwupd::KIND_TEST as u64);
+const _: () = assert!(KIND_KERNEL == fwupd::KIND_KERNEL as u64);
 const KIND_BOOT: u64 = 3;
 const KIND_JSON: u64 = 4;
 const KIND_LOG: u64 = 5;
@@ -956,11 +958,7 @@ fn points_at(text: &str, kernel: &str) -> bool {
 }
 
 fn upload_kind(kind: u64) -> Option<u8> {
-    match kind {
-        KIND_TEST => Some(1),
-        KIND_KERNEL => Some(2),
-        _ => None,
-    }
+    fwupd::upload_kind(kind)
 }
 
 fn upload_names(kind: u8) -> Names {
