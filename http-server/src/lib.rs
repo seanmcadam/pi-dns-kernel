@@ -9,12 +9,14 @@ extern crate alloc;
 mod auth;
 mod firmware;
 mod form;
+mod format;
 mod request;
 mod response;
 
 pub use auth::*;
 pub use firmware::*;
 pub use form::*;
+pub use format::*;
 pub use request::*;
 pub use response::*;
 

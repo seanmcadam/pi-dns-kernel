@@ -7,9 +7,10 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use http_server::{
-    body_limit, content_length, form_body, form_field, header_end, listen_port, log_download,
-    log_name, oversize_response, parse_basic_auth, parse_block_edit, HttpMethod, HttpRequest,
-    HttpResponse, HEADER_LIMIT,
+    block_progress, block_state_name, block_status_json, body_limit, content_length, form_body,
+    form_field, header_end, html_escape, listen_port, log_download, log_name, oversize_response,
+    parse_basic_auth, parse_block_edit, parse_sd_inventory, sd_inventory_html, sd_inventory_json,
+    HttpMethod, HttpRequest, HttpResponse, HEADER_LIMIT,
 };
 
 const _: () = assert!(http_server::BLOCK_DOC_MAX == config::BLOCK_DOC_MAX);
@@ -1779,142 +1780,16 @@ fn sd_inventory() -> String {
     body
 }
 
-struct SdRow {
-    category: String,
-    name: String,
-    size: u32,
-}
-
-fn sd_parse(text: &str) -> (bool, u32, Vec<SdRow>) {
-    let mut busy = false;
-    let mut crash = 0u32;
-    let mut rows = Vec::new();
-    for line in text.lines() {
-        let mut parts = line.split(' ');
-        let Some(first) = parts.next() else {
-            continue;
-        };
-        if first == "busy" {
-            busy = parts.next() == Some("1");
-            continue;
-        }
-        if first == "crash" {
-            let _ = parts.next();
-            crash = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
-            continue;
-        }
-        let Some(name) = parts.next() else {
-            continue;
-        };
-        let size = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
-        rows.push(SdRow {
-            category: String::from(first),
-            name: String::from(name),
-            size,
-        });
-    }
-    (busy, crash, rows)
-}
-
 fn sd_json(text: &str) -> HttpResponse {
-    let (busy, crash, rows) = sd_parse(text);
-    let mut files = String::from("[");
-    let mut scratch = 0u32;
-    let mut orphan = 0u32;
-    let mut oldlog = 0u32;
-    for (i, row) in rows.iter().enumerate() {
-        if i > 0 {
-            files.push(',');
-        }
-        files.push_str(&format!(
-            "{{\"category\":\"{}\",\"name\":\"{}\",\"size\":{}}}",
-            row.category, row.name, row.size
-        ));
-        match row.category.as_str() {
-            "scratch" => scratch = scratch.saturating_add(row.size),
-            "orphan" => orphan = orphan.saturating_add(row.size),
-            "oldlog" => oldlog = oldlog.saturating_add(row.size),
-            _ => {}
-        }
-    }
-    files.push(']');
-    let body = format!(
-        "{{\"busy\":{},\"crash_count\":{},\"files\":{},\"totals\":{{\"scratch\":{},\"orphan\":{},\"oldlog\":{}}}}}\n",
-        busy, crash, files, scratch, orphan, oldlog
-    );
+    let body = sd_inventory_json(&parse_sd_inventory(text));
     let mut response = HttpResponse::ok(&body);
     response.add_header("Content-Type", "application/json; charset=utf-8");
     response
 }
 
 fn sd_html(text: &str) -> HttpResponse {
-    let (busy, crash, rows) = sd_parse(text);
-    let token = csrf_token();
-    let banner = if busy {
-        "<p><strong>Cleanup is paused</strong> while firmware, the block list, or a network change is writing the card.</p>"
-    } else {
-        ""
-    };
-    let mut tables = String::new();
-    for (category, title) in [
-        ("scratch", "Scratch files"),
-        ("orphan", "Orphan block-list caches"),
-        ("oldlog", "Old log archives"),
-        ("protected", "Protected"),
-        ("unknown", "Unknown"),
-    ] {
-        tables.push_str(&sd_table(category, title, &rows));
-    }
-    let html = format!(
-        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>SD card files</title></head><body>\
-<h1>SD card files</h1>\
-{banner}\
-<p>Crash logs: {crash} file(s) in <code>CRASH/</code>. \
-<a href=\"/crash/list\">Crash list</a> · clear them from the <a href=\"/status\">status</a> page \
-(<code>POST /crash/clear</code>).</p>\
-{tables}\
-<h2>Clean scratch and orphan caches</h2>\
-<form method=\"POST\" action=\"/sd/clean\" onsubmit=\"return confirm('Delete scratch files and orphan caches?');\">\
-<input type=\"hidden\" name=\"csrf\" value=\"{token}\">\
-<label><input type=\"checkbox\" name=\"category\" value=\"scratch\" checked> Scratch</label> \
-<label><input type=\"checkbox\" name=\"category\" value=\"orphan\" checked> Orphan caches</label><br>\
-<label><input type=\"checkbox\" name=\"confirm\" value=\"clean\" required> Confirm clean</label> \
-<button type=\"submit\">Clean selected</button>\
-</form>\
-<h2>Clean old log archives</h2>\
-<form method=\"POST\" action=\"/sd/clean\" onsubmit=\"return confirm('Delete log archives above the configured count?');\">\
-<input type=\"hidden\" name=\"csrf\" value=\"{token}\">\
-<input type=\"hidden\" name=\"category\" value=\"oldlog\">\
-<label><input type=\"checkbox\" name=\"confirm\" value=\"logs\" required> Confirm delete old log archives</label> \
-<button type=\"submit\">Clean old log archives</button>\
-</form>\
-<p><a href=\"/\">Home</a></p>\
-</body></html>"
-    );
+    let html = sd_inventory_html(&parse_sd_inventory(text), &csrf_token());
     html_response(&html)
-}
-
-fn sd_table(category: &str, title: &str, rows: &[SdRow]) -> String {
-    let mut total = 0u32;
-    let mut body = String::new();
-    for row in rows {
-        if row.category != category {
-            continue;
-        }
-        total = total.saturating_add(row.size);
-        body.push_str(&format!(
-            "<tr><td>{}</td><td>{}</td></tr>",
-            html_escape(&row.name),
-            row.size
-        ));
-    }
-    if body.is_empty() {
-        return format!("<h2>{title}</h2><p>None. Total 0 bytes.</p>");
-    }
-    format!(
-        "<h2>{title}</h2><table><tr><th>Name</th><th>Size</th></tr>{body}\
-<tr><td>Total</td><td>{total}</td></tr></table>"
-    )
 }
 
 fn handle_crash_body(op: u64) -> HttpResponse {
@@ -2387,21 +2262,6 @@ fn block_stats() -> Option<Vec<u8>> {
     read_block_blob()
 }
 
-fn json_escape(bytes: &[u8]) -> String {
-    let mut out = String::new();
-    for byte in bytes {
-        match byte {
-            b'"' | b'\\' => {
-                out.push('\\');
-                out.push(*byte as char);
-            }
-            0x20..=0x7e => out.push(*byte as char),
-            _ => {}
-        }
-    }
-    out
-}
-
 fn block_fields() -> String {
     let Some(buf) = block_stats() else {
         return String::from(
@@ -2423,97 +2283,14 @@ fn blocklist_json() -> HttpResponse {
     response
 }
 
-fn block_state_name(state: u8) -> &'static str {
-    match state {
-        1 => "loading",
-        2 => "up",
-        _ => "down",
-    }
-}
-
-/// Codes match `blocklist::compact`. Reported words: 1 reading cached lists,
-/// 2 preparing to sort, 3 sorting, 4 removing duplicates, 5 finishing.
-/// Any other code is not a stage.
-fn block_stage_name(code: u8) -> &'static str {
-    match code {
-        1 => "reading cached lists",
-        2 => "preparing to sort",
-        3 => "sorting",
-        4 => "removing duplicates",
-        5 => "finishing",
-        _ => "",
-    }
-}
-
-/// Stage name and percent while `buf[0]` is loading. Both are empty once
-/// the rebuild has finished, even if the stage bytes were not cleared.
-fn block_progress(buf: &[u8]) -> (&'static str, u8) {
-    if buf.first().copied().unwrap_or(0) != 1 {
-        return ("", 0);
-    }
-    let name = block_stage_name(buf.get(1).copied().unwrap_or(0));
-    if name.is_empty() {
-        return ("", 0);
-    }
-    let percent = buf.get(2).copied().unwrap_or(0).min(100);
-    (name, percent)
-}
-
 fn block_json(buf: &[u8], fragment: bool) -> String {
-    let state = block_state_name(buf[0]);
-    let (stage, percent) = block_progress(buf);
-    let domains = u64::from_le_bytes(buf[8..16].try_into().unwrap_or([0; 8]));
-    let queries = u64::from_le_bytes(buf[16..24].try_into().unwrap_or([0; 8]));
-    let used = u64::from_le_bytes(buf[24..32].try_into().unwrap_or([0; 8]));
-    let size = u64::from_le_bytes(buf[32..40].try_into().unwrap_or([0; 8]));
-    let count = buf[40] as usize;
     let (phase, kind, requested) = fetch_slot();
-    let fetch_word = config::block_fetch_word(phase);
-    let mut urls = String::from("[");
-    let mut n = 48;
-    let mut seen = 0;
-    while seen < count && n + 36 <= buf.len() {
-        let name = json_escape(&buf[n..n + 12]);
-        let ul = buf[n + 12] as usize;
-        let el = buf[n + 13] as usize;
-        let entries = u32::from_le_bytes(buf[n + 16..n + 20].try_into().unwrap_or([0; 4]));
-        let mtime = i64::from_le_bytes(buf[n + 20..n + 28].try_into().unwrap_or([0; 8]));
-        let next = i64::from_le_bytes(buf[n + 28..n + 36].try_into().unwrap_or([0; 8]));
-        n += 36;
-        if n + ul + el > buf.len() {
-            break;
-        }
-        let raw_url = core::str::from_utf8(&buf[n..n + ul]).unwrap_or("");
-        let row_fetch = config::block_fetch_label(phase, kind, &requested, raw_url, true);
-        let url = json_escape(raw_url.as_bytes());
-        n += ul;
-        let err = json_escape(&buf[n..n + el]);
-        n += el;
-        if seen > 0 {
-            urls.push(',');
-        }
-        urls.push_str(&format!(
-            r#"{{"name":"{}","url":"{}","entries":{},"mtime":{},"next":{},"error":"{}","fetch":"{}"}}"#,
-            name.trim_end_matches('\u{0}'),
-            url,
-            entries,
-            mtime,
-            next,
-            err,
-            row_fetch
-        ));
-        seen += 1;
-    }
-    urls.push(']');
-    let body = format!(
-        r#""block_state":"{}","block_stage":"{}","block_percent":{},"block_domains":{},"block_queries":{},"block_used":{},"block_size":{},"block_urls":{},"block_fetch":"{}""#,
-        state, stage, percent, domains, queries, used, size, urls, fetch_word
-    );
-    if fragment {
-        body
-    } else {
-        format!("{{{body}}}")
-    }
+    block_status_json(
+        buf,
+        fragment,
+        config::block_fetch_word(phase),
+        |url| config::block_fetch_label(phase, kind, &requested, url, true),
+    )
 }
 
 fn heap_fields() -> String {
@@ -3054,20 +2831,6 @@ fn csrf_token() -> String {
 
 fn json_block(text: &str) -> String {
     format!("<pre>{}</pre>", html_escape(&config::indent_json(text)))
-}
-
-fn html_escape(text: &str) -> String {
-    let mut out = String::new();
-    for ch in text.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            _ => out.push(ch),
-        }
-    }
-    out
 }
 
 fn config_page() -> HttpResponse {
@@ -3743,45 +3506,6 @@ fn exit(code: u64) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::format;
-
-    #[test]
-    fn test_block_state_mapping_down() {
-        // State 0 should map to "down"
-        let buf = [0u8; 48];
-        let json = block_json(&buf, true);
-        assert!(json.contains(r#""block_state":"down""#));
-        assert!(json.contains(r#""block_stage":"""#));
-        assert!(json.contains(r#""block_percent":0"#));
-    }
-
-    #[test]
-    fn test_block_state_mapping_loading() {
-        // State 1 should map to "loading"
-        let mut buf = [0u8; 48];
-        buf[0] = 1;
-        buf[1] = 1;
-        buf[2] = 40;
-        let json = block_json(&buf, true);
-        assert!(json.contains(r#""block_state":"loading""#));
-        assert!(json.contains(r#""block_stage":"reading cached lists""#));
-        assert!(json.contains(r#""block_percent":40"#));
-    }
-
-    #[test]
-    fn test_block_state_mapping_up() {
-        // State 2 should map to "up" (not "busy"), and a leftover stage
-        // sample must not stay in the document.
-        let mut buf = [0u8; 48];
-        buf[0] = 2;
-        buf[1] = 2;
-        buf[2] = 37;
-        let json = block_json(&buf, true);
-        assert!(json.contains(r#""block_state":"up""#));
-        assert!(json.contains(r#""block_stage":"""#));
-        assert!(json.contains(r#""block_percent":0"#));
-        assert!(!json.contains("preparing to sort"));
-    }
 
     #[test]
     fn listen_uses_the_configured_http_port() {
@@ -3794,52 +3518,5 @@ mod tests {
         assert_eq!(active_http_port(), 80);
         ACTIVE_HTTP_PORT.store(80, Ordering::Release);
         assert_eq!(active_http_port(), 80);
-    }
-
-    #[test]
-    fn test_block_state_mapping_unknown() {
-        // State 3+ should map to "down"
-        let mut buf = [0u8; 48];
-        buf[0] = 3;
-        buf[1] = 4;
-        buf[2] = 10;
-        let json = block_json(&buf, true);
-        assert!(json.contains(r#""block_state":"down""#));
-        assert!(json.contains(r#""block_stage":"""#));
-        assert!(json.contains(r#""block_percent":0"#));
-    }
-
-    #[test]
-    fn test_block_stage_names() {
-        let mut buf = [0u8; 48];
-        buf[0] = 1;
-        let names = [
-            "",
-            "reading cached lists",
-            "preparing to sort",
-            "sorting",
-            "removing duplicates",
-            "finishing",
-        ];
-        let mut code = 0u8;
-        while (code as usize) < names.len() {
-            buf[1] = code;
-            buf[2] = 15;
-            let json = block_json(&buf, false);
-            if code == 0 {
-                assert!(json.contains(r#""block_stage":"""#));
-                assert!(json.contains(r#""block_percent":0"#));
-            } else {
-                let needle = format!(r#""block_stage":"{}""#, names[code as usize]);
-                assert!(json.contains(&needle));
-                assert!(json.contains(r#""block_percent":15"#));
-            }
-            code += 1;
-        }
-        buf[2] = 250;
-        buf[1] = 3;
-        let json = block_json(&buf, true);
-        assert!(json.contains(r#""block_stage":"sorting""#));
-        assert!(json.contains(r#""block_percent":100"#));
     }
 }
