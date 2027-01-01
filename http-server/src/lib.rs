@@ -7,10 +7,12 @@ extern crate std;
 extern crate alloc;
 
 mod auth;
+mod form;
 mod request;
 mod response;
 
 pub use auth::*;
+pub use form::*;
 pub use request::*;
 pub use response::*;
 

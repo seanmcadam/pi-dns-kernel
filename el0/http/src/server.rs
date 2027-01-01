@@ -6,7 +6,15 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU16, AtomicU32, Ordering};
-use http_server::{listen_port, parse_basic_auth, HttpMethod, HttpRequest, HttpResponse};
+use http_server::{
+    body_limit, content_length, form_body, form_field, header_end, listen_port, log_download,
+    log_name, oversize_response, parse_basic_auth, parse_block_edit, HttpMethod, HttpRequest,
+    HttpResponse, HEADER_LIMIT,
+};
+
+const _: () = assert!(http_server::BLOCK_DOC_MAX == config::BLOCK_DOC_MAX);
+const _: () = assert!(http_server::ADLISTS_TEXT_MAX == config::ADLISTS_TEXT_MAX);
+const _: () = assert!(http_server::UPLOAD_MAX == config::UPLOAD_MAX);
 
 #[path = "firmware.rs"]
 mod firmware;
@@ -121,10 +129,6 @@ fn handoff(conn: u32) -> bool {
     false
 }
 
-/// Headers stay inside this until `Authorization` has been checked.
-/// A caller that is not logged in cannot make a worker hold a large body.
-const HEADER_LIMIT: usize = 4096;
-
 /// Pause after a rejected login, before the 401 is sent. A correct password
 /// never reaches this. The wait yields on the kernel timer, so DNS, the NIC,
 /// and the other HTTP workers keep running. The listen socket budget already
@@ -134,7 +138,7 @@ const FAILED_LOGIN_DELAY_MS: u64 = 250;
 fn serve(conn: i64) {
     let mut buf: Vec<u8> = Vec::new();
     let header_len = loop {
-        if let Some(mark) = header_mark(&buf) {
+        if let Some(mark) = header_end(&buf) {
             break mark + 4;
         }
         if buf.len() >= HEADER_LIMIT {
@@ -166,7 +170,7 @@ fn serve(conn: i64) {
         return;
     }
     let (path, _) = http_server::split_target(&request.path);
-    let max = body_max(&request, path);
+    let max = body_limit(path, form_body(&request));
     let already = buf.len().saturating_sub(header_len);
     let body = if let Some(length) = content_length(&request) {
         if length > max {
@@ -202,10 +206,6 @@ fn serve(conn: i64) {
     send_response(conn, &response);
 }
 
-fn header_mark(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|mark| mark == b"\r\n\r\n")
-}
-
 fn recv_some(conn: i64, dst: &mut [u8]) -> i64 {
     if dst.is_empty() {
         return 0;
@@ -226,62 +226,6 @@ fn recv_some(conn: i64, dst: &mut [u8]) -> i64 {
         }
         return n;
     }
-}
-
-fn content_length(request: &HttpRequest) -> Option<usize> {
-    request
-        .get_header("Content-Length")
-        .and_then(|value| value.parse().ok())
-}
-
-/// Body ceiling after the caller is logged in.
-///
-/// A raw `BLOCK.JSN` upload is [`config::BLOCK_DOC_MAX`]. The larger
-/// allowance is only for a percent-encoded form, which is what the
-/// paste box submits. An `adlists.list` paste is the same idea on its
-/// own route: the raw file is [`config::ADLISTS_TEXT_MAX`], and the form
-/// is about three times that.
-fn body_max(request: &HttpRequest, path: &str) -> usize {
-    if path == "/firmware/chunk" {
-        16 * 1024
-    } else if path == "/config/file/block" {
-        if form_body(request) {
-            config::BLOCK_DOC_MAX * 3 + 256
-        } else {
-            config::BLOCK_DOC_MAX
-        }
-    } else if path == "/block/import" {
-        if form_body(request) {
-            config::ADLISTS_TEXT_MAX * 3 + 256
-        } else {
-            config::ADLISTS_TEXT_MAX
-        }
-    } else {
-        4096
-    }
-}
-
-fn form_body(request: &HttpRequest) -> bool {
-    request.get_header("Content-Type").is_some_and(|value| {
-        value
-            .to_ascii_lowercase()
-            .contains("application/x-www-form-urlencoded")
-    })
-}
-
-fn oversize_response(path: &str) -> HttpResponse {
-    let mut response = HttpResponse::new(400, "Bad Request");
-    if path == "/config/file/block" {
-        response.set_body(b"block config exceeds 32768 bytes");
-    } else if path == "/block/import" {
-        let message = alloc::format!("adlists: exceeds {} bytes", config::ADLISTS_TEXT_MAX);
-        response.set_body(message.as_bytes());
-    } else if path == "/firmware/chunk" {
-        response.set_body(b"firmware chunk exceeds 16384 bytes");
-    } else {
-        response.set_body(b"upload exceeds 4096 bytes");
-    }
-    response
 }
 
 #[cfg(first_boot_setup)]
@@ -327,7 +271,7 @@ fn read_body(
     header_len: usize,
     path: &str,
 ) -> Result<Vec<u8>, HttpResponse> {
-    let max = body_max(request, path);
+    let max = body_limit(path, form_body(request));
     let already = buf.len().saturating_sub(header_len);
     if let Some(length) = content_length(request) {
         if length > max {
@@ -1200,61 +1144,25 @@ fn fetch_slot() -> (u8, u8, String) {
 }
 
 fn block_edit(body: &str) -> Result<config::BlockEdit, String> {
-    match form_value(body, "op").unwrap_or("") {
-        "settings" => Ok(config::BlockEdit::Settings {
-            enabled: form_flag(body, "enabled")?,
-            refresh_secs: form_number(body, "refresh_secs")?,
-            allow: split_allow(&form_decoded(body, "allow")?),
-        }),
-        "add" => Ok(config::BlockEdit::Add {
-            url: form_decoded(body, "url")?,
-            note: form_decoded(body, "note")?,
-            enabled: match form_value(body, "enabled") {
-                Some(_) => form_flag(body, "enabled")?,
-                None => true,
-            },
-        }),
-        "remove" => Ok(config::BlockEdit::Remove {
-            url: form_decoded(body, "url")?,
-        }),
-        "note" => Ok(config::BlockEdit::Note {
-            url: form_decoded(body, "url")?,
-            note: form_decoded(body, "note")?,
-        }),
-        "enable" => Ok(config::BlockEdit::ListEnabled {
-            url: form_decoded(body, "url")?,
-            enabled: form_flag(body, "enabled")?,
-        }),
-        _ => Err(String::from("op")),
-    }
-}
-
-fn form_decoded(body: &str, key: &str) -> Result<String, String> {
-    let raw = form_value(body, key).unwrap_or("");
-    config::decode_form_value(raw).map_err(|err| err.text())
-}
-
-fn form_flag(body: &str, key: &str) -> Result<bool, String> {
-    match form_value(body, key).unwrap_or("") {
-        "0" => Ok(false),
-        "1" => Ok(true),
-        _ => Err(alloc::format!("{key} out of bounds")),
-    }
-}
-
-fn form_number(body: &str, key: &str) -> Result<u64, String> {
-    form_value(body, key)
-        .unwrap_or("")
-        .parse()
-        .map_err(|_| alloc::format!("{key} out of bounds"))
-}
-
-fn split_allow(text: &str) -> Vec<String> {
-    text.split(|ch: char| ch == '\n' || ch == '\r' || ch == ',')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .map(str::to_string)
-        .collect()
+    Ok(match parse_block_edit(body)? {
+        http_server::BlockEdit::Settings {
+            enabled,
+            refresh_secs,
+            allow,
+        } => config::BlockEdit::Settings {
+            enabled,
+            refresh_secs,
+            allow,
+        },
+        http_server::BlockEdit::Add { url, note, enabled } => {
+            config::BlockEdit::Add { url, note, enabled }
+        }
+        http_server::BlockEdit::Remove { url } => config::BlockEdit::Remove { url },
+        http_server::BlockEdit::Note { url, note } => config::BlockEdit::Note { url, note },
+        http_server::BlockEdit::ListEnabled { url, enabled } => {
+            config::BlockEdit::ListEnabled { url, enabled }
+        }
+    })
 }
 
 fn csrf_rejected() -> HttpResponse {
@@ -3571,23 +3479,9 @@ pub(super) fn html_response(body: &str) -> HttpResponse {
     response
 }
 
-/// Form value with the name and the value trimmed.
-///
-/// `config::form_value` matches the raw name and does not trim. The trim
-/// stays here so `confirm=crash`, `clear`, `promote`, and `reboot` still
-/// match spaces around the token. A pair with no `=` is ignored.
+/// Form value with the name and the value trimmed. Firmware posts use this.
 pub(super) fn form_value<'a>(body: &'a str, key: &str) -> Option<&'a str> {
-    for pair in body.split('&') {
-        let Some((name, value)) = pair.split_once('=') else {
-            continue;
-        };
-        if name.trim() != key {
-            continue;
-        }
-        let raw = config::form_value(body, name).unwrap_or(value);
-        return Some(raw.trim());
-    }
-    None
+    form_field(body, key)
 }
 
 struct Record {
@@ -3671,40 +3565,6 @@ fn send_bytes(conn: i64, bytes: &[u8]) -> bool {
     true
 }
 
-fn log_download<'a>(request: &'a HttpRequest) -> Option<&'a str> {
-    if request.method != HttpMethod::GET {
-        return None;
-    }
-    let (path, query) = http_server::split_target(&request.path);
-    if !query.split('&').any(|part| part == "download=1") {
-        return None;
-    }
-    log_disk_name(path)
-}
-
-fn log_disk_name(path: &str) -> Option<&str> {
-    let rest = path.strip_prefix("/logfiles/")?;
-    if rest.len() > 12 || rest.is_empty() || rest.contains('/') {
-        return None;
-    }
-    if rest == "LOG.TXT" {
-        return Some(rest);
-    }
-    let num = rest.strip_prefix("LOG")?.strip_suffix(".TXT")?;
-    if num.is_empty() || num.len() > 2 || num.starts_with('0') {
-        return None;
-    }
-    if !num.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    let n: u32 = num.parse().ok()?;
-    if (1..=16).contains(&n) {
-        Some(rest)
-    } else {
-        None
-    }
-}
-
 fn handle_log_files(request: &HttpRequest, path: &str, query: &str) -> HttpResponse {
     if request.method != HttpMethod::GET {
         return HttpResponse::new(405, "Method Not Allowed");
@@ -3715,7 +3575,7 @@ fn handle_log_files(request: &HttpRequest, path: &str, query: &str) -> HttpRespo
     if query.split('&').any(|part| part == "download=1") {
         return HttpResponse::not_found();
     }
-    match log_disk_name(path) {
+    match log_name(path) {
         Some(name) => log_file_view(name),
         None => HttpResponse::not_found(),
     }
@@ -3747,7 +3607,7 @@ fn log_file_index() -> HttpResponse {
             let Some(name) = parts.next() else {
                 continue;
             };
-            if log_disk_name(&format!("/logfiles/{name}")).is_none() {
+            if log_name(&format!("/logfiles/{name}")).is_none() {
                 continue;
             }
             let len = parts.next().unwrap_or("0");
