@@ -4,7 +4,10 @@
 
 use alloc::format;
 use alloc::string::{String, ToString};
-use http_server::{HttpMethod, HttpRequest, HttpResponse};
+use http_server::{
+    json_text, parse_fw_form, parse_fw_raw, parse_fw_read, parse_fw_sha, HttpMethod, HttpRequest,
+    HttpResponse,
+};
 
 use crate::syscall::{sys, FW};
 
@@ -58,7 +61,7 @@ pub(super) fn handle(request: &HttpRequest) -> HttpResponse {
     if request.path == "/firmware/rollback" {
         return rollback(request);
     }
-    if let Some((kind, offset)) = parse_read(&request.path) {
+    if let Some((kind, offset)) = parse_fw_read(&request.path) {
         return if request.method == HttpMethod::GET {
             read_file(kind, offset)
         } else {
@@ -318,68 +321,31 @@ fn chunk(request: &HttpRequest) -> HttpResponse {
     if let Some(response) = super::csrf_form_denied(body) {
         return response;
     }
-    let kind = match super::form_value(body, "kind") {
-        Some("test") => 1,
-        Some("kernel") => 2,
-        _ => return super::bad_request("kind must be test or kernel"),
-    };
-    let offset: u64 = match super::form_value(body, "offset").and_then(|text| text.parse().ok()) {
-        Some(value) => value,
-        None => return super::bad_request("offset required"),
-    };
-    let total: u64 = match super::form_value(body, "total").and_then(|text| text.parse().ok()) {
-        Some(value) => value,
-        None => return super::bad_request("total required"),
-    };
-    let data_hex = super::form_value(body, "data").unwrap_or("");
-    let mut data = [0u8; 1792];
-    let Some(n) = decode_hex(data_hex, &mut data) else {
-        return super::bad_request("data must be hex");
-    };
-    if n == 0 {
-        return super::bad_request("empty chunk");
+    match parse_fw_form(body) {
+        Ok((chunk, data)) => store_chunk(
+            chunk.kind as u64,
+            chunk.offset,
+            chunk.total,
+            &data,
+            chunk.final_,
+            chunk.sha_hex,
+        ),
+        Err(message) => super::bad_request(message),
     }
-    store_chunk(
-        kind,
-        offset,
-        total,
-        &data[..n],
-        super::form_value(body, "final") == Some("1"),
-        super::form_value(body, "sha256"),
-    )
 }
 
 fn chunk_raw(request: &HttpRequest) -> HttpResponse {
-    let kind = match request.get_header("X-Fw-Kind") {
-        Some("test") => 1,
-        Some("kernel") => 2,
-        _ => return super::bad_request("kind must be test or kernel"),
-    };
-    let offset: u64 = match request
-        .get_header("X-Fw-Offset")
-        .and_then(|text| text.parse().ok())
-    {
-        Some(value) => value,
-        None => return super::bad_request("offset required"),
-    };
-    let total: u64 = match request
-        .get_header("X-Fw-Total")
-        .and_then(|text| text.parse().ok())
-    {
-        Some(value) => value,
-        None => return super::bad_request("total required"),
-    };
-    if request.body.is_empty() {
-        return super::bad_request("empty chunk");
+    match parse_fw_raw(request) {
+        Ok(chunk) => store_chunk(
+            chunk.kind as u64,
+            chunk.offset,
+            chunk.total,
+            &request.body,
+            chunk.final_,
+            chunk.sha_hex,
+        ),
+        Err(message) => super::bad_request(message),
     }
-    store_chunk(
-        kind,
-        offset,
-        total,
-        &request.body,
-        request.get_header("X-Fw-Final") == Some("1"),
-        request.get_header("X-Fw-Sha256"),
-    )
 }
 
 fn store_chunk(
@@ -408,10 +374,10 @@ fn store_chunk(
         return response;
     }
     let rc = if let Some(hexed) = sha_hex {
-        let mut sha = [0u8; 32];
-        if decode_hex(hexed, &mut sha) != Some(32) {
-            return super::bad_request("sha256 must be 32 bytes of hex");
-        }
+        let sha = match parse_fw_sha(hexed) {
+            Ok(sha) => sha,
+            Err(message) => return super::bad_request(message),
+        };
         sys(FW, 2, kind, sha.as_ptr() as u64, 0, 0, 0)
     } else {
         sys(FW, 9, kind, 0, 0, 0, 0)
@@ -709,19 +675,6 @@ fn cstr(raw: &[u8]) -> &str {
     core::str::from_utf8(&raw[..end]).unwrap_or("")
 }
 
-fn json_text(text: &str) -> String {
-    let mut out = String::new();
-    for ch in text.chars() {
-        if ch.is_ascii_alphanumeric() || ch == ' ' || ch == '.' || ch == '-' || ch == '_' {
-            out.push(ch);
-        }
-    }
-    if out.is_empty() {
-        out.push_str("idle");
-    }
-    out
-}
-
 fn hex_encode(src: &[u8]) -> String {
     let mut out = String::new();
     let mut pair = [0u8; 2];
@@ -732,21 +685,3 @@ fn hex_encode(src: &[u8]) -> String {
     out
 }
 
-fn decode_hex(text: &str, out: &mut [u8]) -> Option<usize> {
-    minfmt::hex_decode(text.as_bytes(), out)
-}
-
-fn parse_read(path: &str) -> Option<(u64, u64)> {
-    let rest = path.strip_prefix("/firmware/read/")?;
-    let (kind, offset) = rest.split_once('/')?;
-    let kind = match kind {
-        "test" => 1,
-        "kernel" => 2,
-        "tryboot" => 3,
-        "live" => 6,
-        "bak" => 7,
-        _ => return None,
-    };
-    let offset = offset.parse().ok()?;
-    Some((kind, offset))
-}
