@@ -7,8 +7,9 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 use dns_cache::DnsCache;
 use dns_protocol::{
-    choose_upstream_id, normalize_name, reply_question_matches, DnsPacket, QueryType, RData,
-    RecordClass, RecordType, ResourceRecord,
+    choose_upstream_id, error_response, forward_room, normalize_name, parse_ipv4_strict,
+    parse_rdata, parse_record_dump, reply_question_matches, servfail_from_query, DnsPacket,
+    QueryType, RData, RecordClass, RecordLine, RecordType, ResourceRecord, MAX_PENDING,
 };
 
 use crate::fmt::{push_bytes, push_ip};
@@ -27,7 +28,7 @@ const UPSTREAM_WAIT_MS: u64 = 2_000;
 /// every new forward while the table is busy. 128 covers that mix with
 /// room for a slow resolver. Past this, the query gets SERVFAIL and
 /// `FORWARD_FULL` counts it. Local and cached names never take a slot.
-const MAX_PENDING: usize = 128;
+/// The cap itself lives in `dns_protocol::MAX_PENDING`.
 
 struct PendingQuery {
     client_id: u16,
@@ -69,13 +70,6 @@ struct ProbeJob {
     index: usize,
     ip: [u8; 4],
     query: [u8; crate::health::PROBE_LEN],
-}
-
-struct Record {
-    name: String,
-    kind: String,
-    value: String,
-    ttl: u32,
 }
 
 pub fn run() -> ! {
@@ -1052,16 +1046,6 @@ fn lookup_local(name: &str, qtype: QueryType) -> Option<ResourceRecord> {
     None
 }
 
-fn parse_rdata(kind: &str, value: &str) -> Option<RData> {
-    match kind {
-        "A" => parse_ip(value).map(RData::A),
-        "AAAA" => ipv6::parse_ipv6(value).map(RData::AAAA),
-        "CNAME" => Some(RData::CNAME(value.to_string())),
-        "PTR" => Some(RData::PTR(value.to_string())),
-        _ => None,
-    }
-}
-
 fn cached_response(
     cache: &mut DnsCache,
     name: &str,
@@ -1286,23 +1270,6 @@ fn clear_unsent(
     }
 }
 
-fn servfail_from_query(original: &[u8]) -> Option<Vec<u8>> {
-    let query = DnsPacket::parse(original).ok()?;
-    error_response(&query, 2)
-}
-
-fn error_response(query: &DnsPacket, rcode: u8) -> Option<Vec<u8>> {
-    let mut response = DnsPacket::new(query.header.id);
-    response.header.qr = true;
-    response.header.rd = query.header.rd;
-    response.header.ra = true;
-    response.header.rcode = rcode;
-    if let Some(question) = query.questions.first() {
-        response.questions.push(question.clone());
-    }
-    response.to_bytes().ok()
-}
-
 fn next_upstream_id(pending: &[PendingQuery]) -> u16 {
     choose_upstream_id(
         || random_sample(),
@@ -1389,32 +1356,11 @@ fn blocked(name: &str) -> bool {
     false
 }
 
-fn load_records() -> Vec<Record> {
+fn load_records() -> Vec<RecordLine> {
     let Some(text) = read_config(CONFIG_RECORDS) else {
         return Vec::new();
     };
-    parse_record_lines(&text)
-}
-
-fn parse_record_lines(text: &str) -> Vec<Record> {
-    let mut records = Vec::new();
-    for line in text.lines() {
-        let mut parts = line.split_whitespace();
-        let Some(name) = parts.next() else { continue };
-        let Some(kind) = parts.next() else { continue };
-        let Some(value) = parts.next() else { continue };
-        let ttl = parts
-            .next()
-            .and_then(|text| text.parse().ok())
-            .unwrap_or(300);
-        records.push(Record {
-            name: name.to_string(),
-            kind: kind.to_string(),
-            value: value.to_string(),
-            ttl,
-        });
-    }
-    records
+    parse_record_dump(&text)
 }
 
 fn load_upstreams() -> Vec<[u8; 4]> {
@@ -1423,31 +1369,11 @@ fn load_upstreams() -> Vec<[u8; 4]> {
     };
     let mut list = Vec::new();
     for line in text.lines() {
-        if let Some(ip) = parse_ip(line) {
+        if let Some(ip) = parse_ipv4_strict(line) {
             list.push(ip);
         }
     }
     list
-}
-
-#[path = "ipv6.rs"]
-mod ipv6;
-
-fn parse_ip(text: &str) -> Option<[u8; 4]> {
-    let mut parts = text.split('.');
-    let mut out = [0u8; 4];
-    for slot in &mut out {
-        let part = parts.next()?;
-        if part.is_empty() || part.len() > 3 || !part.bytes().all(|byte| byte.is_ascii_digit()) {
-            return None;
-        }
-        *slot = part.parse().ok()?;
-    }
-    if parts.next().is_some() {
-        None
-    } else {
-        Some(out)
-    }
 }
 
 fn read_config(num: u64) -> Option<String> {
@@ -1564,10 +1490,6 @@ fn note_state(up: bool, ip: [u8; 4]) {
     }
 }
 
-fn forward_room(pending: usize) -> bool {
-    pending < MAX_PENDING
-}
-
 fn publish_load(pending: usize) {
     let _ = sys(
         SET_DNS_LOAD,
@@ -1656,153 +1578,4 @@ fn log_line(text: &str) -> i64 {
     let bytes = text.as_bytes();
     let len = bytes.len().min(120);
     sys(LOG, bytes.as_ptr() as u64, len as u64, 0, 0, 0, 0)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::forward_room;
-
-    #[test]
-    fn forward_table_accepts_until_it_is_full() {
-        assert!(forward_room(0));
-        assert!(forward_room(super::MAX_PENDING - 1));
-        assert!(!forward_room(super::MAX_PENDING));
-        assert_eq!(super::MAX_PENDING, 128);
-    }
-
-    #[test]
-    fn local_a_records_parse_strict_ipv4_and_skip_malformed_values() {
-        assert_eq!(super::parse_ip("192.0.2.10"), Some([192, 0, 2, 10]));
-        assert_eq!(
-            super::parse_rdata("A", "192.0.2.10"),
-            Some(dns_protocol::RData::A([192, 0, 2, 10]))
-        );
-        assert_eq!(
-            super::parse_rdata("CNAME", "pi4.local"),
-            Some(dns_protocol::RData::CNAME("pi4.local".into()))
-        );
-        for bad in ["1.2.3", "1.2.3.4.5", "999.1.1.1", "not-an-ip", ""] {
-            assert!(super::parse_ip(bad).is_none(), "{bad:?}");
-            assert!(super::parse_rdata("A", bad).is_none(), "{bad:?}");
-        }
-        assert!(super::parse_rdata("A", "1.2.3").is_none());
-        assert_ne!(
-            super::parse_rdata("A", "1.2.3"),
-            Some(dns_protocol::RData::A([1, 2, 3, 0]))
-        );
-        assert_ne!(
-            super::parse_rdata("A", "not-an-ip"),
-            Some(dns_protocol::RData::A([0, 0, 0, 0]))
-        );
-    }
-
-    fn pending_query(sent_ms: u64, upstream_id: u16) -> super::PendingQuery {
-        let health = crate::health::Health::new(1);
-        let walk = crate::health::start_walk(&health, &[[8, 8, 8, 8]], 0).expect("walk");
-        super::PendingQuery {
-            client_id: 1,
-            upstream_id,
-            client_ip: [10, 0, 2, 2],
-            client_port: 53000,
-            tcp_fd: -1,
-            name: alloc::string::String::from("example.test"),
-            qtype: 1,
-            qclass: 1,
-            sent_ms,
-            upstream_idx: 0,
-            walk,
-            original: alloc::vec![0, 1, 2, 3],
-        }
-    }
-
-    #[test]
-    fn expired_forwards_beyond_64_all_enqueue_retries() {
-        let mut queue = alloc::vec::Vec::new();
-        let mut pending = alloc::vec::Vec::new();
-        let count = 100usize;
-        let mut index = 0usize;
-        while index < count {
-            pending.push(pending_query(1_000, index as u16 + 1));
-            index += 1;
-        }
-        let before_drops = super::FORWARD_DROPS.load(core::sync::atomic::Ordering::Relaxed);
-        index = 0;
-        while index < pending.len() {
-            let id = 0x1000 + index as u16;
-            let packet = pending[index].original.clone();
-            assert!(super::enqueue_forward(&mut queue, (packet, [8, 8, 8, 8])));
-            super::mark_retry_sent(&mut pending[index], id, 0, 3_000);
-            index += 1;
-        }
-        assert_eq!(queue.len(), count);
-        assert!(queue.len() > 64);
-        assert_eq!(
-            super::FORWARD_DROPS.load(core::sync::atomic::Ordering::Relaxed),
-            before_drops
-        );
-        for (slot, item) in pending.iter().enumerate() {
-            assert_eq!(item.upstream_id, 0x1000 + slot as u16);
-            assert_eq!(item.sent_ms, 3_000);
-        }
-
-        queue.clear();
-        index = 0;
-        while index < super::MAX_PENDING {
-            assert!(super::enqueue_forward(
-                &mut queue,
-                (alloc::vec![index as u8], [1, 1, 1, 1])
-            ));
-            index += 1;
-        }
-        assert_eq!(queue.len(), super::MAX_PENDING);
-        let mut leftover = pending_query(1_000, 7);
-        let drops_before = super::FORWARD_DROPS.load(core::sync::atomic::Ordering::Relaxed);
-        assert!(!super::enqueue_forward(
-            &mut queue,
-            (alloc::vec![9, 9], [8, 8, 4, 4])
-        ));
-        if queue.len() < super::MAX_PENDING {
-            super::mark_retry_sent(&mut leftover, 99, 1, 5_000);
-        }
-        assert_eq!(leftover.upstream_id, 7);
-        assert_eq!(leftover.sent_ms, 1_000);
-        assert_eq!(leftover.upstream_idx, 0);
-        assert_eq!(
-            super::FORWARD_DROPS.load(core::sync::atomic::Ordering::Relaxed),
-            drops_before + 1
-        );
-    }
-
-    #[test]
-    fn local_record_dump_larger_than_2048_bytes_parses() {
-        let mut dump = alloc::string::String::new();
-        let mut index = 0usize;
-        while dump.len() <= 2048 {
-            dump.push_str(&alloc::format!(
-                "h{index:04}.example.test A 192.0.2.1 300\n"
-            ));
-            index += 1;
-        }
-        while dump.len() < 4096 {
-            let line = alloc::format!("h{index:04}.example.test A 192.0.2.1 300\n");
-            if dump.len() + line.len() > 4096 {
-                break;
-            }
-            dump.push_str(&line);
-            index += 1;
-        }
-        assert!(dump.len() > 2048, "len {}", dump.len());
-        assert!(dump.len() <= 4096, "len {}", dump.len());
-        let records = super::parse_record_lines(&dump);
-        assert_eq!(records.len(), index);
-        assert_eq!(records[0].name, "h0000.example.test");
-        assert_eq!(records[0].kind, "A");
-        assert_eq!(records[0].value, "192.0.2.1");
-        let last = records.last().unwrap();
-        assert_eq!(last.kind, "A");
-        assert_eq!(
-            super::parse_rdata(&last.kind, &last.value),
-            Some(dns_protocol::RData::A([192, 0, 2, 1]))
-        );
-    }
 }

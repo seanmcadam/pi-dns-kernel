@@ -1,3 +1,7 @@
+/// Parse a configured IPv6 address.
+///
+/// `dns-protocol::parse_rdata` copies this helper because that crate cannot
+/// depend on the EL0 DNS binary. Host tests pin the same texts.
 pub(super) fn parse_ipv6(text: &str) -> Option<[u8; 16]> {
     text.parse::<core::net::Ipv6Addr>()
         .ok()
