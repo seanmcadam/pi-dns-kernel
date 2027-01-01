@@ -2119,6 +2119,16 @@ pub fn contiguous_netmask(mask: [u8; 4]) -> bool {
     value.leading_ones() + value.trailing_zeros() == 32
 }
 
+/// Prefix length of a contiguous mask. A holey mask is not a prefix: keep
+/// the usual LAN length rather than treating the leading run as the prefix.
+pub fn prefix_len(mask: [u8; 4]) -> u8 {
+    if contiguous_netmask(mask) {
+        u32::from_be_bytes(mask).leading_ones() as u8
+    } else {
+        24
+    }
+}
+
 /// Static mode requires valid IPv4 `ip`, `netmask`, and `gateway`.
 /// DHCP may omit those keys or leave them empty; a present non-empty
 /// value is still checked, and `netmask` must be contiguous.
@@ -3951,6 +3961,40 @@ mod tests {
         assert!(!contiguous_netmask([255, 0, 255, 0]));
         assert!(!contiguous_netmask([0, 255, 255, 0]));
         assert!(!contiguous_netmask([255, 255, 0, 255]));
+    }
+
+    fn mask_for_prefix(prefix: u8) -> [u8; 4] {
+        if prefix == 0 {
+            [0, 0, 0, 0]
+        } else {
+            (u32::MAX << (32 - prefix)).to_be_bytes()
+        }
+    }
+
+    #[test]
+    fn contiguous_netmasks_become_their_prefix_length() {
+        assert_eq!(prefix_len([255, 255, 255, 0]), 24);
+        assert_eq!(prefix_len([255, 255, 0, 0]), 16);
+        assert_eq!(prefix_len([255, 0, 0, 0]), 8);
+        assert_eq!(prefix_len([255, 255, 255, 128]), 25);
+        assert_eq!(prefix_len([255, 255, 255, 252]), 30);
+        assert_eq!(prefix_len([255, 255, 255, 255]), 32);
+        assert_eq!(prefix_len([0, 0, 0, 0]), 0);
+        for prefix in 0..=32 {
+            let mask = mask_for_prefix(prefix);
+            assert!(contiguous_netmask(mask), "prefix {prefix}");
+            assert_eq!(prefix_len(mask), prefix, "mask {mask:?}");
+        }
+    }
+
+    #[test]
+    fn holey_netmasks_do_not_use_leading_ones() {
+        assert_eq!(prefix_len([255, 0, 255, 0]), 24);
+        assert_eq!(prefix_len([0, 255, 255, 0]), 24);
+        assert_eq!(prefix_len([255, 255, 0, 255]), 24);
+        assert_ne!(prefix_len([255, 0, 255, 0]), 8);
+        assert_eq!(prefix_len([255, 255, 255, 1]), 24);
+        assert_eq!(prefix_len([255, 0, 0, 255]), 24);
     }
 
     fn without_static_addrs(text: &str) -> String {

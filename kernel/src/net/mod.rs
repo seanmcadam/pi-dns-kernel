@@ -10,6 +10,7 @@ use smoltcp::socket::dhcpv4;
 use smoltcp::time::{Duration, Instant};
 
 pub use crate::board::Nic as EthernetDevice;
+use crate::eth_frame::{classify_eth, FrameKind};
 pub use stack::NetworkStack;
 
 pub(crate) struct NetworkState {
@@ -444,7 +445,7 @@ pub fn arp_counters() -> (u64, u64, u64, u64) {
 /// Count one transmitted Ethernet frame. Gratuitous ARP (target equals
 /// source) is the `network.arp_secs` announce and is not a cache miss.
 pub fn note_tx_frame(frame: &[u8]) {
-    match classify_frame(frame) {
+    match classify_eth(frame) {
         FrameKind::ArpRequest => {
             ARP_REQUESTS_TX.fetch_add(1, Ordering::Relaxed);
             ARP_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
@@ -459,39 +460,9 @@ pub fn note_tx_frame(frame: &[u8]) {
 /// Count one received Ethernet frame. The synthetic gateway reply is not
 /// passed here; it did not arrive on the wire.
 pub fn note_rx_frame(frame: &[u8]) {
-    if classify_frame(frame) == FrameKind::ArpReply {
+    if classify_eth(frame) == FrameKind::ArpReply {
         ARP_REPLIES_RX.fetch_add(1, Ordering::Relaxed);
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FrameKind {
-    ArpRequest,
-    ArpReply,
-    Ipv4Unicast,
-    Other,
-}
-
-fn classify_frame(frame: &[u8]) -> FrameKind {
-    if frame.len() >= 42 && frame[12] == 0x08 && frame[13] == 0x06 {
-        let spa = [frame[28], frame[29], frame[30], frame[31]];
-        let tpa = [frame[38], frame[39], frame[40], frame[41]];
-        if frame[20] == 0 && frame[21] == 1 && tpa != spa {
-            return FrameKind::ArpRequest;
-        }
-        if frame[20] == 0 && frame[21] == 2 {
-            return FrameKind::ArpReply;
-        }
-        return FrameKind::Other;
-    }
-    if frame.len() >= 14 && frame[12] == 0x08 && frame[13] == 0x00 && unicast_mac(&frame[..6]) {
-        return FrameKind::Ipv4Unicast;
-    }
-    FrameKind::Other
-}
-
-fn unicast_mac(mac: &[u8]) -> bool {
-    mac.len() == 6 && mac[0] & 1 == 0 && mac != [0xff; 6]
 }
 
 fn forget_gateway() {
